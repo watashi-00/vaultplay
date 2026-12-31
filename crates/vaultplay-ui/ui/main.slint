@@ -1005,6 +1005,9 @@ export component AppWindow inherits Window {
     in property <string> sb-cpu-error: "";
     in property <string> sb-mem-error: "";
     in property <bool> sb-saved: false;
+    // Max CPU/RAM this computer can offer, shown on the Use max buttons.
+    in property <string> host-cpu-max: "";
+    in property <string> host-mem-max: "";
 
     // settings
     in property <bool> set-net: false;
@@ -1075,10 +1078,14 @@ export component AppWindow inherits Window {
     callback sb-write-toggled(bool);
     callback sb-limits-edited(string, string);
     callback sb-limits-commit(string, string);
+    callback sb-cpu-max();
+    callback sb-mem-max();
     callback set-net-toggled(bool);
     callback steam-toggled(bool);
     callback set-limits-edited(string, string);
     callback set-limits-commit(string, string);
+    callback set-cpu-max();
+    callback set-mem-max();
     callback doctor-refresh();
     callback doctor-clicked();
     callback open-url(string);
@@ -1921,21 +1928,34 @@ export component AppWindow inherits Window {
                                             spacing: 6px;
                                             horizontal-stretch: 1;
                                             FieldLabel { text: "CPU limit (e.g. 400%)"; }
-                                            sb-cpu-edit := LineEdit {
-                                                height: 38px;
-                                                enabled: !root.d-removing;
-                                                text <=> root.sb-cpu;
-                                                accessible-label: "CPU limit";
-                                                edited(t) => {
-                                                    root.sb-limits-edited(t, root.sb-mem);
-                                                }
-                                                accepted(t) => {
-                                                    root.sb-limits-commit(t, root.sb-mem);
-                                                }
-                                                changed has-focus => {
-                                                    if (!self.has-focus) {
-                                                        root.sb-limits-commit(root.sb-cpu, root.sb-mem);
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                sb-cpu-edit := LineEdit {
+                                                    horizontal-stretch: 1;
+                                                    height: 38px;
+                                                    enabled: !root.d-removing;
+                                                    text <=> root.sb-cpu;
+                                                    accessible-label: "CPU limit";
+                                                    edited(t) => {
+                                                        root.sb-limits-edited(t, root.sb-mem);
                                                     }
+                                                    accepted(t) => {
+                                                        root.sb-limits-commit(t, root.sb-mem);
+                                                    }
+                                                    changed has-focus => {
+                                                        if (!self.has-focus) {
+                                                            root.sb-limits-commit(root.sb-cpu, root.sb-mem);
+                                                        }
+                                                    }
+                                                }
+                                                Btn {
+                                                    text: "Use max (" + root.host-cpu-max + ")";
+                                                    width: 160px;
+                                                    height: 38px;
+                                                    btn-enabled: !root.d-removing;
+                                                    tooltip: "Set CPU limit to all logical CPUs (" + root.host-cpu-max + ")";
+                                                    a11y-label: "Use maximum CPU limit " + root.host-cpu-max;
+                                                    clicked => { root.sb-cpu-max(); }
                                                 }
                                             }
                                             if root.sb-cpu-error != "": Text {
@@ -1951,21 +1971,34 @@ export component AppWindow inherits Window {
                                             spacing: 6px;
                                             horizontal-stretch: 1;
                                             FieldLabel { text: "RAM limit (e.g. 8G)"; }
-                                            sb-mem-edit := LineEdit {
-                                                height: 38px;
-                                                enabled: !root.d-removing;
-                                                text <=> root.sb-mem;
-                                                accessible-label: "RAM limit";
-                                                edited(t) => {
-                                                    root.sb-limits-edited(root.sb-cpu, t);
-                                                }
-                                                accepted(t) => {
-                                                    root.sb-limits-commit(root.sb-cpu, t);
-                                                }
-                                                changed has-focus => {
-                                                    if (!self.has-focus) {
-                                                        root.sb-limits-commit(root.sb-cpu, root.sb-mem);
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                sb-mem-edit := LineEdit {
+                                                    horizontal-stretch: 1;
+                                                    height: 38px;
+                                                    enabled: !root.d-removing;
+                                                    text <=> root.sb-mem;
+                                                    accessible-label: "RAM limit";
+                                                    edited(t) => {
+                                                        root.sb-limits-edited(root.sb-cpu, t);
                                                     }
+                                                    accepted(t) => {
+                                                        root.sb-limits-commit(root.sb-cpu, t);
+                                                    }
+                                                    changed has-focus => {
+                                                        if (!self.has-focus) {
+                                                            root.sb-limits-commit(root.sb-cpu, root.sb-mem);
+                                                        }
+                                                    }
+                                                }
+                                                Btn {
+                                                    text: "Use max (" + root.host-mem-max + ")";
+                                                    width: 160px;
+                                                    height: 38px;
+                                                    btn-enabled: !root.d-removing;
+                                                    tooltip: "Set RAM limit to all physical RAM (" + root.host-mem-max + ")";
+                                                    a11y-label: "Use maximum RAM limit " + root.host-mem-max;
+                                                    clicked => { root.sb-mem-max(); }
                                                 }
                                             }
                                             if root.sb-mem-error != "": Text {
@@ -2121,20 +2154,32 @@ export component AppWindow inherits Window {
                                             spacing: 6px;
                                             horizontal-stretch: 1;
                                             FieldLabel { text: "CPU limit (e.g. 400%)"; }
-                                            LineEdit {
-                                                height: 38px;
-                                                text <=> root.set-cpu;
-                                                accessible-label: "Default CPU limit";
-                                                edited(t) => {
-                                                    root.set-limits-edited(t, root.set-mem);
-                                                }
-                                                accepted(t) => {
-                                                    root.set-limits-commit(t, root.set-mem);
-                                                }
-                                                changed has-focus => {
-                                                    if (!self.has-focus) {
-                                                        root.set-limits-commit(root.set-cpu, root.set-mem);
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                LineEdit {
+                                                    horizontal-stretch: 1;
+                                                    height: 38px;
+                                                    text <=> root.set-cpu;
+                                                    accessible-label: "Default CPU limit";
+                                                    edited(t) => {
+                                                        root.set-limits-edited(t, root.set-mem);
                                                     }
+                                                    accepted(t) => {
+                                                        root.set-limits-commit(t, root.set-mem);
+                                                    }
+                                                    changed has-focus => {
+                                                        if (!self.has-focus) {
+                                                            root.set-limits-commit(root.set-cpu, root.set-mem);
+                                                        }
+                                                    }
+                                                }
+                                                Btn {
+                                                    text: "Use max (" + root.host-cpu-max + ")";
+                                                    width: 160px;
+                                                    height: 38px;
+                                                    tooltip: "Set default CPU limit to all logical CPUs (" + root.host-cpu-max + ")";
+                                                    a11y-label: "Use maximum default CPU limit " + root.host-cpu-max;
+                                                    clicked => { root.set-cpu-max(); }
                                                 }
                                             }
                                             if root.set-cpu-error != "": Text {
@@ -2150,20 +2195,32 @@ export component AppWindow inherits Window {
                                             spacing: 6px;
                                             horizontal-stretch: 1;
                                             FieldLabel { text: "RAM limit (e.g. 8G)"; }
-                                            LineEdit {
-                                                height: 38px;
-                                                text <=> root.set-mem;
-                                                accessible-label: "Default RAM limit";
-                                                edited(t) => {
-                                                    root.set-limits-edited(root.set-cpu, t);
-                                                }
-                                                accepted(t) => {
-                                                    root.set-limits-commit(root.set-cpu, t);
-                                                }
-                                                changed has-focus => {
-                                                    if (!self.has-focus) {
-                                                        root.set-limits-commit(root.set-cpu, root.set-mem);
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                LineEdit {
+                                                    horizontal-stretch: 1;
+                                                    height: 38px;
+                                                    text <=> root.set-mem;
+                                                    accessible-label: "Default RAM limit";
+                                                    edited(t) => {
+                                                        root.set-limits-edited(root.set-cpu, t);
                                                     }
+                                                    accepted(t) => {
+                                                        root.set-limits-commit(root.set-cpu, t);
+                                                    }
+                                                    changed has-focus => {
+                                                        if (!self.has-focus) {
+                                                            root.set-limits-commit(root.set-cpu, root.set-mem);
+                                                        }
+                                                    }
+                                                }
+                                                Btn {
+                                                    text: "Use max (" + root.host-mem-max + ")";
+                                                    width: 160px;
+                                                    height: 38px;
+                                                    tooltip: "Set default RAM limit to all physical RAM (" + root.host-mem-max + ")";
+                                                    a11y-label: "Use maximum default RAM limit " + root.host-mem-max;
+                                                    clicked => { root.set-mem-max(); }
                                                 }
                                             }
                                             if root.set-mem-error != "": Text {

@@ -25,7 +25,9 @@ cgroup.
   while it is off, nothing is sent anywhere.
 - **Per-game sandbox settings**: network on/off, write access to the
   game folder, CPU and RAM cgroup limits, grouping profile and
-  category, with visible validation.
+  category, with visible validation. A **Use max** button fills each
+  limit with what the computer can offer (all logical CPUs / total
+  physical RAM), in both the game panel and the defaults in Settings.
 - **Busy state with Stop**, streaming execution log, playtime credited
   while the game runs.
 - **CLI included**: the same isolation engine is available as the

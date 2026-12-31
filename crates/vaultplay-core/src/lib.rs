@@ -278,6 +278,63 @@ pub fn validate_limits(cpu: &str, mem: &str) -> Result<(String, String)> {
     Ok((format!("{cpu_val}%"), mem_norm))
 }
 
+/// Maximum the host can offer: every logical CPU, capped at the 6400%
+/// validation ceiling. Respects CPU affinity/cgroup quotas where the
+/// platform reports them.
+pub fn host_max_cpu_limit() -> String {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    format_cpu_limit(cpus)
+}
+
+fn format_cpu_limit(logical_cpus: usize) -> String {
+    let percent = logical_cpus.saturating_mul(100).clamp(100, 6400);
+    format!("{percent}%")
+}
+
+/// Maximum the host can offer: total usable physical RAM, floored to
+/// 0.1 GiB and capped at the 1T validation ceiling.
+pub fn host_max_mem_limit() -> String {
+    match total_physical_memory() {
+        Some(bytes) => format_ram_limit(bytes),
+        None => "1T".to_string(),
+    }
+}
+
+fn total_physical_memory() -> Option<u64> {
+    #[cfg(unix)]
+    unsafe {
+        let pages = libc::sysconf(libc::_SC_PHYS_PAGES);
+        let page_size = libc::sysconf(libc::_SC_PAGE_SIZE);
+        if pages > 0 && page_size > 0 {
+            return Some((pages as u64).saturating_mul(page_size as u64));
+        }
+    }
+    None
+}
+
+fn format_ram_limit(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    const MAX_GIB: u64 = 1024; // validation ceiling: 1T
+    if bytes >= MAX_GIB * GIB {
+        return "1T".to_string();
+    }
+    if bytes >= GIB {
+        // Floor to 0.1 GiB so the limit never exceeds physical RAM.
+        let tenths = bytes / (GIB / 10);
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        if frac == 0 {
+            return format!("{whole}G");
+        }
+        return format!("{whole}.{frac}G");
+    }
+    let mib = (bytes / MIB).max(1);
+    format!("{mib}M")
+}
+
 // ---------------------------------------------------------------------------
 // Model types
 // ---------------------------------------------------------------------------

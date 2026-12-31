@@ -299,6 +299,28 @@ fn limits_normalized_and_invalid_rejected() {
 }
 
 #[test]
+fn host_max_limits_are_valid_and_formatted() {
+    assert_eq!(format_cpu_limit(0), "100%");
+    assert_eq!(format_cpu_limit(1), "100%");
+    assert_eq!(format_cpu_limit(16), "1600%");
+    assert_eq!(format_cpu_limit(64), "6400%");
+    assert_eq!(format_cpu_limit(256), "6400%");
+
+    let gib = 1024u64 * 1024 * 1024;
+    assert_eq!(format_ram_limit(gib / 2), "512M");
+    assert_eq!(format_ram_limit(8 * gib), "8G");
+    assert_eq!(format_ram_limit(16 * gib), "16G");
+    assert_eq!(format_ram_limit(8 * gib + 200 * 1024 * 1024), "8.1G");
+    assert_eq!(format_ram_limit(30 * gib + 384 * 1024 * 1024), "30.3G");
+    assert_eq!(format_ram_limit(1024 * gib), "1T");
+    assert_eq!(format_ram_limit(2 * 1024 * gib), "1T");
+
+    let cpu = host_max_cpu_limit();
+    let mem = host_max_mem_limit();
+    assert!(validate_limits(&cpu, &mem).is_ok(), "{cpu} {mem}");
+}
+
+#[test]
 fn remove_deletes_cached_covers() {
     let td = TempDir::new();
     let mut lib = open(&td);

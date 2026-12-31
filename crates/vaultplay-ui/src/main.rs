@@ -128,6 +128,8 @@ fn main() -> std::process::ExitCode {
         }
     };
     ui.set_version(env!("CARGO_PKG_VERSION").into());
+    ui.set_host_cpu_max(vaultplay_core::host_max_cpu_limit().into());
+    ui.set_host_mem_max(vaultplay_core::host_max_mem_limit().into());
 
     let state = Rc::new(RefCell::new(app::AppState::new(lib)));
     app::install(&ui, state.clone());
@@ -370,6 +372,8 @@ fn wire_callbacks(ui: &AppWindow) {
         let (cpu, mem) = (cpu.to_string(), mem.to_string());
         app::with_app(move |ui, st| app::sb_limits_commit(ui, st, &cpu, &mem));
     });
+    ui.on_sb_cpu_max(|| app::with_app(app::sb_cpu_max));
+    ui.on_sb_mem_max(|| app::with_app(app::sb_mem_max));
     ui.on_set_net_toggled(|on| {
         app::with_app(move |ui, st| app::set_net_toggled(ui, st, on));
     });
@@ -382,6 +386,8 @@ fn wire_callbacks(ui: &AppWindow) {
         let (cpu, mem) = (cpu.to_string(), mem.to_string());
         app::with_app(move |ui, st| app::set_limits_commit(ui, st, &cpu, &mem));
     });
+    ui.on_set_cpu_max(|| app::with_app(app::set_cpu_max));
+    ui.on_set_mem_max(|| app::with_app(app::set_mem_max));
     ui.on_doctor_refresh(|| app::with_app(app::doctor_refresh));
     ui.on_doctor_clicked(|| {
         app::with_app(|ui, st| {

@@ -2132,6 +2132,18 @@ pub fn sb_limits_edited(ui: &AppWindow, _state: &mut AppState, cpu: &str, mem: &
     let _ = set_limit_errors(ui, cpu, mem, false);
 }
 
+pub fn sb_cpu_max(ui: &AppWindow, state: &mut AppState) {
+    let cpu = vaultplay_core::host_max_cpu_limit();
+    let mem = ui.get_sb_mem().to_string();
+    sb_limits_commit(ui, state, &cpu, &mem);
+}
+
+pub fn sb_mem_max(ui: &AppWindow, state: &mut AppState) {
+    let cpu = ui.get_sb_cpu().to_string();
+    let mem = vaultplay_core::host_max_mem_limit();
+    sb_limits_commit(ui, state, &cpu, &mem);
+}
+
 pub fn sb_limits_commit(ui: &AppWindow, state: &mut AppState, cpu: &str, mem: &str) {
     let Some(entry_id) = state.detail_id.clone() else {
         return;
@@ -2203,6 +2215,18 @@ pub fn steam_toggled(ui: &AppWindow, state: &mut AppState, on: bool) {
 
 pub fn set_limits_edited(ui: &AppWindow, _state: &mut AppState, cpu: &str, mem: &str) {
     let _ = set_limit_errors(ui, cpu, mem, true);
+}
+
+pub fn set_cpu_max(ui: &AppWindow, state: &mut AppState) {
+    let cpu = vaultplay_core::host_max_cpu_limit();
+    let mem = ui.get_set_mem().to_string();
+    set_limits_commit(ui, state, &cpu, &mem);
+}
+
+pub fn set_mem_max(ui: &AppWindow, state: &mut AppState) {
+    let cpu = ui.get_set_cpu().to_string();
+    let mem = vaultplay_core::host_max_mem_limit();
+    set_limits_commit(ui, state, &cpu, &mem);
 }
 
 pub fn set_limits_commit(ui: &AppWindow, state: &mut AppState, cpu: &str, mem: &str) {
