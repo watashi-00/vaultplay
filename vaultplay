@@ -18,7 +18,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sandbox_library import (Library, CATEGORIES, find_steam_cover,
-                             extract_exe_icon_bytes)  # noqa: E402
+                             extract_exe_icon_bytes,
+                             validate_limits)  # noqa: E402
 
 import gi  # noqa: E402
 gi.require_version("Gtk", "4.0")
@@ -30,125 +31,115 @@ IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 COVER_NAMES = ("cover", "poster", "boxart", "folder", "artwork", "banner")
 
 CSS = """
-window { background: #000000; color: #f5f5f5; }
-headerbar.topbar { background: #050505; color: #f5f5f5;
-  border-bottom: 1px solid #1c1c1c; padding: 6px 14px; }
+window, window.dialog, window.messagedialog {
+  background: #050505; color: #f2f2f2; }
+headerbar.topbar, window.dialog headerbar, window.messagedialog headerbar {
+  background: #0a0a0a; color: #f2f2f2;
+  border-bottom: 1px solid #242424; padding: 6px 14px; }
+window.dialog headerbar title, window.messagedialog headerbar title {
+  color: #f2f2f2; font-weight: 800; }
+window.dialog headerbar button, window.messagedialog headerbar button {
+  background: #171717; color: #f2f2f2; border: 1px solid #303030; }
+window.dialog .dialog-vbox, window.messagedialog .dialog-vbox {
+  background: #0a0a0a; }
+window.dialog button, window.messagedialog button { min-width: 92px; }
 .brand { font-size: 17px; font-weight: 800; }
-.brand-cube { font-size: 22px; color: #ffffff;
-  text-shadow: 0 0 10px rgba(255,255,255,0.9), 0 0 26px rgba(255,255,255,0.45); }
-.icon-btn { background: transparent; border: none; color: #cfcfcf;
+.brand-cube { font-size: 22px; color: #e8e8e8; }
+.icon-btn { background: transparent; border: none; color: #c8c8c8;
   padding: 5px 9px; border-radius: 8px; font-size: 15px; }
-.icon-btn:hover { background: #1a1a1a; color: #ffffff;
-  box-shadow: 0 0 12px rgba(255,255,255,0.25); }
-.sidebar { background: #050505; border-right: 1px solid #1c1c1c;
+.icon-btn:hover { background: #1b1b1b; color: #ffffff; }
+.sidebar { background: #070707; border-right: 1px solid #202020;
   padding: 16px 12px; }
-.rightbar { background: #050505; border-left: 1px solid #1c1c1c;
+.rightbar { background: #070707; border-left: 1px solid #202020;
   padding: 16px 14px; }
-.user-card { background: #0d0d0d; border: 1px solid #222222;
-  border-radius: 12px; padding: 10px 12px; }
-.avatar { background: #f5f5f5; color: #000000; font-weight: 800;
-  border-radius: 8px; padding: 8px 11px;
-  box-shadow: 0 0 16px rgba(255,255,255,0.35); }
 .nav { background: transparent; }
 .nav row { padding: 8px 12px; border-radius: 9px; margin: 1px 0; }
-.nav row:hover { background: #161616; }
-.nav row:selected { background: #f5f5f5;
-  box-shadow: 0 0 18px rgba(255,255,255,0.45); }
-.nav row label { color: #d9d9d9; font-size: 13px; }
-.nav row:selected label { color: #000000; font-weight: 800; }
-.section-label { color: #8f8f8f; font-size: 11px; font-weight: 700; }
-.quick { background: transparent; border: none; color: #d9d9d9;
+.nav row:hover { background: #171717; }
+.nav row:selected { background: #262626; }
+.nav row label { color: #d6d6d6; font-size: 13px; }
+.nav row:selected label { color: #ffffff; font-weight: 800; }
+.section-label { color: #9a9a9a; font-size: 11px; font-weight: 700; }
+.quick { background: transparent; border: none; color: #d6d6d6;
   padding: 6px 12px; border-radius: 9px; font-size: 13px; }
-.quick:hover { background: #161616; color: #ffffff; }
-.service-card { background: #0d0d0d; border: 1px solid #262626;
-  border-radius: 12px; padding: 12px;
-  box-shadow: inset 0 0 24px rgba(255,255,255,0.04); }
-.spark { color: #ffffff; font-size: 18px;
-  text-shadow: 0 0 10px rgba(255,255,255,0.8); }
-.dot-on { color: #ffffff; text-shadow: 0 0 8px rgba(255,255,255,0.95); }
-.dim { color: #9a9a9a; font-size: 12px; }
+.quick:hover { background: #171717; color: #ffffff; }
+.service-card { background: #101010; border: 1px solid #262626;
+  border-radius: 12px; padding: 12px; }
+.dot-on { color: #d8d8d8; }
+.dim { color: #a3a3a3; font-size: 12px; }
 .small { font-size: 11px; }
 .h-title { font-size: 25px; font-weight: 800; }
-.h-sub { color: #9a9a9a; font-size: 12px; }
-button { background: #161616; color: #f5f5f5; border: 1px solid #2c2c2c;
+.h-sub { color: #a3a3a3; font-size: 12px; }
+button { background: #171717; color: #f2f2f2; border: 1px solid #303030;
   border-radius: 9px; padding: 6px 14px; font-size: 13px; }
-button:hover { background: #202020; border-color: #555555;
-  box-shadow: 0 0 14px rgba(255,255,255,0.18); }
-button.accent { background: #f5f5f5; color: #000000; font-weight: 800;
-  border: 1px solid #ffffff;
-  box-shadow: 0 0 20px rgba(255,255,255,0.45); }
-button.accent:hover { background: #ffffff;
-  box-shadow: 0 0 28px rgba(255,255,255,0.65); }
-button.danger { color: #ff8a7a; }
-button.chip { border-radius: 999px; padding: 4px 16px; background: #101010;
-  border: 1px solid #262626; }
-button.chip:checked { background: #f5f5f5; color: #000000; font-weight: 800;
-  border-color: #ffffff; box-shadow: 0 0 16px rgba(255,255,255,0.45); }
-button.view-toggle:checked { background: #f5f5f5; color: #000000;
-  box-shadow: 0 0 14px rgba(255,255,255,0.45); }
-entry, searchentry, textview { background: #0d0d0d; color: #f5f5f5;
-  border: 1px solid #2a2a2a; border-radius: 10px; }
-searchentry:focus-within { border-color: #888888;
-  box-shadow: 0 0 16px rgba(255,255,255,0.25); }
-textview text { background: #080808; color: #cfcfcf; font-family: monospace;
+button:hover { background: #202020; border-color: #4a4a4a; }
+button:focus-visible, entry:focus-visible, searchentry:focus-within {
+  outline: 2px solid #8a8a8a; outline-offset: 1px; }
+button.accent { background: #ededed; color: #000000; font-weight: 800;
+  border: 1px solid #ededed; }
+button.accent:hover { background: #ffffff; border-color: #ffffff; }
+button.danger { color: #ff9a8a; }
+button.chip { border-radius: 999px; padding: 4px 16px; background: #111111;
+  border: 1px solid #2b2b2b; }
+button.chip:checked { background: #e8e8e8; color: #000000; font-weight: 800;
+  border-color: #e8e8e8; }
+button.view-toggle:checked { background: #e8e8e8; color: #000000; }
+entry, searchentry, textview { background: #101010; color: #f2f2f2;
+  border: 1px solid #303030; border-radius: 10px; padding: 6px 9px; }
+entry placeholder { color: #8f8f8f; }
+searchentry:focus-within { border-color: #6f6f6f; }
+textview text { background: #0a0a0a; color: #d6d6d6; font-family: monospace;
   font-size: 12px; }
-switch:checked { background: #f5f5f5; }
+switch { background: #2a2a2a; }
+switch slider { background: #bdbdbd; }
+switch:checked { background: #e8e8e8; }
 switch:checked slider { background: #000000; }
-button:disabled { opacity: 0.4; box-shadow: none; }
-dropdown button { background: #101010; }
+button:disabled { opacity: 0.42; }
+dropdown button { background: #111111; }
+popover, popover contents, popover arrow { background: #111111; color: #f2f2f2;
+  border: 1px solid #303030; }
+popover listview row { padding: 7px 10px; color: #e8e8e8; }
+popover listview row:hover, popover listview row:selected {
+  background: #262626; color: #ffffff; }
+listbox { background: #0d0d0d; color: #f2f2f2; }
+listbox row { padding: 8px 10px; }
+listbox row:selected { background: #2a2a2a; color: #ffffff; }
 flowboxchild { padding: 0; border-radius: 12px; }
 flowboxchild:selected { background: transparent; }
-.profile-card { background: #0b0b0b; border: 1px solid #262626;
+.profile-card { background: #0d0d0d; border: 1px solid #2a2a2a;
   border-radius: 14px; padding: 14px 16px; }
-.profile-card:hover { border-color: #666666;
-  box-shadow: 0 0 18px rgba(255,255,255,0.16); }
-.profile-card.active { border: 1px solid #ffffff; background: #111111;
-  box-shadow: 0 0 24px rgba(255,255,255,0.35),
-              inset 0 0 30px rgba(255,255,255,0.05); }
-.profile-icon { font-size: 26px; color: #ffffff;
-  text-shadow: 0 0 14px rgba(255,255,255,0.7); }
+.profile-card:hover { border-color: #4d4d4d; background: #111111; }
+.profile-card.active { border: 1px solid #8a8a8a; background: #151515; }
+.profile-icon { font-size: 26px; color: #e8e8e8; }
 .profile-name { font-weight: 800; font-size: 14px; }
-.active-pill { background: #f5f5f5; color: #000000; font-size: 10px;
-  font-weight: 800; border-radius: 999px; padding: 1px 9px;
-  box-shadow: 0 0 12px rgba(255,255,255,0.5); }
-.card { background: #0b0b0b; border: 1px solid #242424; border-radius: 12px;
+.active-pill { background: #e8e8e8; color: #000000; font-size: 10px;
+  font-weight: 800; border-radius: 999px; padding: 1px 9px; }
+.card { background: #0d0d0d; border: 1px solid #282828; border-radius: 12px;
   padding: 7px; }
-.card:hover { border-color: #ffffff;
-  box-shadow: 0 0 22px rgba(255,255,255,0.35); }
+.card:hover { border-color: #5a5a5a; background: #111111; }
 .card-title { font-weight: 700; font-size: 13px; }
-.badge { background: rgba(0,0,0,0.72); color: #ffffff; font-size: 10px;
+.badge { background: rgba(0,0,0,0.78); color: #ffffff; font-size: 10px;
   font-weight: 700; border-radius: 6px; padding: 2px 7px;
-  border: 1px solid rgba(255,255,255,0.35); }
+  border: 1px solid rgba(255,255,255,0.28); }
 .status { font-size: 10px; border-radius: 999px; padding: 1px 8px;
-  background: #1c1c1c; color: #cfcfcf; border: 1px solid #333333; }
-.status.ready { background: #f5f5f5; color: #000000; font-weight: 800;
-  box-shadow: 0 0 10px rgba(255,255,255,0.4); }
-.panel { background: #0b0b0b; border: 1px solid #262626; border-radius: 14px;
-  padding: 16px; }
-.panel-glow { background: #0d0d0d; border: 1px solid #3a3a3a;
-  border-radius: 14px; padding: 16px;
-  box-shadow: 0 0 26px rgba(255,255,255,0.14),
-              inset 0 0 36px rgba(255,255,255,0.04); }
-.big-cube { font-size: 54px; color: #ffffff;
-  text-shadow: 0 0 18px rgba(255,255,255,0.95),
-               0 0 48px rgba(255,255,255,0.5); }
-.kv-key { color: #bdbdbd; font-size: 12px; }
+  background: #1d1d1d; color: #d6d6d6; border: 1px solid #383838; }
+.status.ready { background: #e8e8e8; color: #000000; font-weight: 800; }
+.panel { background: #0d0d0d; border: 1px solid #2a2a2a;
+  border-radius: 14px; padding: 16px; }
+.big-cube { font-size: 54px; color: #e8e8e8; }
+.kv-key { color: #c4c4c4; font-size: 12px; }
 .kv-val { font-weight: 700; font-size: 12px; }
-.detail-hero { background: #070707; border-bottom: 1px solid #222222;
+.detail-hero { background: #090909; border-bottom: 1px solid #242424;
   padding: 20px 24px; }
 .ph { border-radius: 8px; padding: 12px 10px;
-  background-image: linear-gradient(160deg, #1a1a1a, #050505 70%); }
-.ph-gear { color: #f5f5f5; font-size: 72px; font-weight: 400;
-  text-shadow: 0 0 16px rgba(255,255,255,0.85),
-               0 0 44px rgba(255,255,255,0.4); }
+  background-image: linear-gradient(160deg, #191919, #070707 70%); }
+.ph-gear { color: #e8e8e8; font-size: 72px; font-weight: 400; }
 .ph-tag { color: #bdbdbd; font-size: 10px; font-weight: 700;
   letter-spacing: 2px; }
 .sky { background: #3d3d3d; border-radius: 2px 2px 0 0; }
-.sky-lit { background: #f5f5f5; border-radius: 2px 2px 0 0;
-  box-shadow: 0 0 10px rgba(255,255,255,0.7); }
+.sky-lit { background: #d8d8d8; border-radius: 2px 2px 0 0; }
 .ph-title { font-weight: 800; font-size: 16px; }
-.ph-gear-small { color: #f5f5f5; font-size: 22px;
-  text-shadow: 0 0 10px rgba(255,255,255,0.8); }
+.ph-gear-small { color: #e8e8e8; font-size: 22px; }
+.error { color: #ff9a8a; font-size: 12px; }
 """
 
 
@@ -341,7 +332,8 @@ class App(Gtk.Application):
                 else:
                     for exe in (snapshot.get("installed_exe"),
                                 snapshot.get("source_exe")):
-                        if exe and Path(exe).is_file():
+                        if exe and Path(exe).is_file() and \
+                                Path(exe).stat().st_size <= 256 * 1024 * 1024:
                             ico = extract_exe_icon_bytes(
                                 Path(exe).read_bytes())
                             if ico:
@@ -387,8 +379,9 @@ class App(Gtk.Application):
         self.rightbar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
                                 spacing=14)
         self.rightbar.add_css_class("rightbar")
-        self.rightbar.set_size_request(272, -1)
+        self.rightbar.set_size_request(320, -1)
         self.rightbar.set_hexpand(False)
+        self.rightbar.set_halign(Gtk.Align.END)
         root.append(self.rightbar)
 
         win.set_child(root)
@@ -401,18 +394,27 @@ class App(Gtk.Application):
                 self.open_detail(self.library.entries[0]["id"])
             elif page == "settings":
                 self.show_settings()
+            elif page == "new-profile":
+                self.new_profile_dialog()
             GLib.timeout_add(int(os.environ.get(
                 "VAULTPLAY_SCREENSHOT_DELAY_MS", "900")),
                 self._take_screenshot, shot)
 
     def _take_screenshot(self, path):
-        paintable = Gtk.WidgetPaintable.new(self.win)
-        width = self.win.get_allocated_width()
-        height = self.win.get_allocated_height()
+        target = self.win
+        toplevels = Gtk.Window.get_toplevels()
+        for i in range(toplevels.get_n_items()):
+            candidate = toplevels.get_item(i)
+            if (candidate is not self.win and candidate.get_visible()
+                    and candidate.get_allocated_width() > 0):
+                target = candidate
+        paintable = Gtk.WidgetPaintable.new(target)
+        width = target.get_allocated_width()
+        height = target.get_allocated_height()
         snapshot = Gtk.Snapshot()
         paintable.snapshot(snapshot, width, height)
         node = snapshot.to_node()
-        renderer = self.win.get_renderer()
+        renderer = target.get_renderer()
         rect = Graphene.Rect()
         rect.init(0, 0, width, height)
         texture = renderer.render_texture(node, rect)
@@ -430,8 +432,7 @@ class App(Gtk.Application):
         brand.add_css_class("brand")
         bar.append(brand)
         for symbol, tip, handler in (
-                ("←", "Back", lambda *_: self.show_library()),
-                ("→", "Forward", lambda *_: None)):
+                ("←", "Back to library", lambda *_: self.show_library()),):
             btn = Gtk.Button(label=symbol)
             btn.add_css_class("icon-btn")
             btn.set_tooltip_text(tip)
@@ -473,27 +474,11 @@ class App(Gtk.Application):
     def build_sidebar(self):
         side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         side.add_css_class("sidebar")
-        side.set_size_request(212, -1)
-
-        user = Gtk.Box(spacing=10)
-        user.add_css_class("user-card")
-        avatar = Gtk.Label(label="W")
-        avatar.add_css_class("avatar")
-        user.append(avatar)
-        who = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        who.set_valign(Gtk.Align.CENTER)
-        who.set_hexpand(True)
-        name = Gtk.Label(label="Watashi00", xalign=0)
-        name.add_css_class("profile-name")
-        who.append(name)
-        role = Gtk.Label(label="Owner", xalign=0)
-        role.add_css_class("dim")
-        who.append(role)
-        user.append(who)
-        chevron = Gtk.Label(label="⌄")
-        chevron.add_css_class("dim")
-        user.append(chevron)
-        side.append(user)
+        # Fixed on every page: descendant hexpand flags must not let the
+        # sidebar steal width from the center stack when the right bar hides.
+        side.set_size_request(240, -1)
+        side.set_hexpand(False)
+        side.set_halign(Gtk.Align.START)
 
         self.nav = Gtk.ListBox()
         self.nav.add_css_class("nav")
@@ -537,12 +522,11 @@ class App(Gtk.Application):
         svc.add_css_class("profile-name")
         head.append(svc)
         service.append(head)
-        state = Gtk.Label(label="Running", xalign=0)
+        ready = Path(SANDBOX_CMD).is_file() and os.access(SANDBOX_CMD, os.X_OK)
+        state = Gtk.Label(
+            label="Ready" if ready else "sandbox command not found", xalign=0)
         state.add_css_class("dim")
         service.append(state)
-        spark = Gtk.Label(label="∿∿╱╲∿∿╱╲∿", xalign=0)
-        spark.add_css_class("spark")
-        service.append(spark)
         side.append(service)
 
         foot_name = Gtk.Label(label=APP_NAME, xalign=0)
@@ -569,17 +553,21 @@ class App(Gtk.Application):
         page.set_margin_end(26)
         page.set_margin_bottom(16)
 
-        title = Gtk.Label(label="Profiles", xalign=0)
-        title.add_css_class("h-title")
-        page.append(title)
-        sub = Gtk.Label(
+        self.page_title = Gtk.Label(label="Profiles", xalign=0)
+        self.page_title.add_css_class("h-title")
+        page.append(self.page_title)
+        self.page_sub = Gtk.Label(
             label="Organize your games into isolated profiles to run them "
                   "in sandbox environments.", xalign=0)
-        sub.add_css_class("h-sub")
-        page.append(sub)
+        self.page_sub.add_css_class("h-sub")
+        page.append(self.page_sub)
 
         self.profile_row = Gtk.Box(spacing=14)
-        page.append(self.profile_row)
+        profile_scroll = Gtk.ScrolledWindow(child=self.profile_row)
+        profile_scroll.set_policy(Gtk.PolicyType.AUTOMATIC,
+                                  Gtk.PolicyType.NEVER)
+        profile_scroll.set_min_content_height(92)
+        page.append(profile_scroll)
 
         lib_head = Gtk.Box(spacing=10)
         lib_head.set_margin_top(10)
@@ -630,7 +618,7 @@ class App(Gtk.Application):
         self.grid.set_column_spacing(8)
         self.grid.set_row_spacing(16)
         self.grid.set_selection_mode(Gtk.SelectionMode.NONE)
-        self.grid.set_homogeneous(True)
+        self.grid.set_homogeneous(False)
         self.grid.set_halign(Gtk.Align.START)
         scroll = Gtk.ScrolledWindow(child=self.grid)
         scroll.set_vexpand(True)
@@ -652,7 +640,7 @@ class App(Gtk.Application):
         if profile is None:
             return
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        card.add_css_class("panel-glow")
+        card.add_css_class("panel")
         cube = Gtk.Label(label="⬡")
         cube.add_css_class("big-cube")
         card.append(cube)
@@ -672,9 +660,14 @@ class App(Gtk.Application):
         cfg_head.add_css_class("profile-name")
         cfg_head.set_margin_top(8)
         card.append(cfg_head)
+        profile_entries = [e for e in self.library.entries
+                           if e.get("sandbox_profile", "default") == profile["id"]]
+        network = ("On for some games" if any(e.get("net")
+                                              for e in profile_entries)
+                   else "Off by default")
         for icon, key, value in (
-                ("⬡", "Isolation Level", "High"),
-                ("▤", "Storage Quota", "Unlimited"),
+                ("⬡", "Games", str(len(profile_entries))),
+                ("▤", "Network", network),
                 ("⚙", "Runtime", "Proton")):
             row = Gtk.Box(spacing=8)
             row.append(Gtk.Label(label=icon))
@@ -717,7 +710,7 @@ class App(Gtk.Application):
             self.rightbar.append(row)
 
         ready = Gtk.Box(spacing=12)
-        ready.add_css_class("panel-glow")
+        ready.add_css_class("panel")
         bolt = Gtk.Label(label="⚡")
         bolt.add_css_class("profile-icon")
         ready.append(bolt)
@@ -876,11 +869,13 @@ class App(Gtk.Application):
     def on_defaults(self, *_a):
         if self._loading:
             return
-        self.library.settings = {
-            "net": self.def_net.get_active(),
-            "cpu": self.def_cpu.get_text().strip() or "400%",
-            "mem": self.def_mem.get_text().strip() or "8G",
-        }
+        try:
+            cpu, mem = validate_limits(self.def_cpu.get_text(),
+                                       self.def_mem.get_text())
+        except ValueError:
+            return  # keep last valid defaults while the user is typing
+        self.library.settings = {"net": self.def_net.get_active(),
+                                 "cpu": cpu, "mem": mem}
         self.library.save()
 
     def show_settings(self):
@@ -890,6 +885,7 @@ class App(Gtk.Application):
         self.def_mem.set_text(self.library.settings.get("mem", "8G"))
         self._loading = False
         self._select_nav("settings")
+        self.rightbar.set_visible(False)
         self.stack.set_visible_child_name("settings")
 
     # -- refresh -------------------------------------------------------------
@@ -901,18 +897,24 @@ class App(Gtk.Application):
         if self.nav_key == "downloads":
             entries = [e for e in entries
                        if e["kind"] == "setup" and not e.get("installed_exe")]
-        else:
+        elif self.nav_key in ("library", "profiles"):
             entries = [e for e in entries
                        if e.get("sandbox_profile", "default")
                        == self.library.active_profile]
+        # Home and Sandboxes intentionally span every profile.
         if self.category != "All":
             entries = [e for e in entries
                        if e.get("category", "Games") == self.category]
         query = self.search.get_text().strip().lower()
         if query:
+            profile_names = {p["id"]: p["name"].lower()
+                             for p in self.library.profiles}
             entries = [e for e in entries
                        if query in e["name"].lower()
-                       or query in e["source_exe"].lower()]
+                       or query in e["source_exe"].lower()
+                       or query in (e.get("installed_exe") or "").lower()
+                       or query in profile_names.get(
+                           e.get("sandbox_profile", "default"), "")]
         if self.sort_key == 0:
             entries.sort(key=lambda e: (e.get("last_run") or 0,
                                         e.get("created") or 0), reverse=True)
@@ -931,11 +933,11 @@ class App(Gtk.Application):
     def refresh_profiles(self):
         while (child := self.profile_row.get_first_child()):
             self.profile_row.remove(child)
-        for profile in self.library.profiles[:4]:
+        for profile in self.library.profiles:
             self.profile_row.append(self.build_profile_card(profile))
         new_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         new_card.add_css_class("profile-card")
-        new_card.set_hexpand(True)
+        new_card.set_size_request(190, -1)
         plus = Gtk.Label(label="＋")
         plus.add_css_class("profile-icon")
         new_card.append(plus)
@@ -956,7 +958,7 @@ class App(Gtk.Application):
         card.add_css_class("profile-card")
         if active:
             card.add_css_class("active")
-        card.set_hexpand(True)
+        card.set_size_request(210, -1)
         top = Gtk.Box(spacing=10)
         icon = Gtk.Label(label=profile.get("icon", "⬡"))
         icon.add_css_class("profile-icon")
@@ -972,8 +974,10 @@ class App(Gtk.Application):
         desc.add_css_class("dim")
         texts.append(desc)
         top.append(texts)
-        dots = Gtk.Label(label="⋮")
-        dots.add_css_class("dim")
+        dots = Gtk.Button(label="⋮")
+        dots.add_css_class("icon-btn")
+        dots.set_tooltip_text("Manage profiles")
+        dots.connect("clicked", lambda *_: self.manage_profiles())
         top.append(dots)
         card.append(top)
         if active:
@@ -992,12 +996,27 @@ class App(Gtk.Application):
         self.refresh_all()
 
     def refresh_grid(self):
+        headings = {
+            "home": ("Home", "Recent games across every sandbox profile."),
+            "library": ("Profiles", "Organize your games into isolated "
+                        "profiles to run them in sandbox environments."),
+            "downloads": ("Downloads", "Installers that still need setup."),
+            "sandboxes": ("Sandboxes", "Every isolated game profile."),
+            "profiles": ("Profiles", "Choose a profile, then manage its games."),
+        }
+        title, sub = headings.get(self.nav_key, headings["library"])
+        self.page_title.set_label(title)
+        self.page_sub.set_label(sub)
         while (child := self.grid.get_first_child()):
             self.grid.remove(child)
         entries = self.visible_entries()
+        self.empty_label.set_label(
+            "No matches.\nTry another search or category."
+            if self.search.get_text().strip() or self.category != "All"
+            else "Nothing here yet.\nUse ＋ to add a game or setup .exe.")
         self.empty_label.set_visible(not entries)
-        self.grid.set_max_children_per_line(1 if self.list_view else 6)
-        self.grid.set_min_children_per_line(1 if self.list_view else 6)
+        self.grid.set_max_children_per_line(1 if self.list_view else 10)
+        self.grid.set_min_children_per_line(1)
         for entry in entries:
             self.grid.append(self.build_card(entry))
 
@@ -1071,10 +1090,12 @@ class App(Gtk.Application):
     def open_detail(self, entry_id):
         self.current_id = entry_id
         self.refresh_detail()
+        self.rightbar.set_visible(False)
         self.stack.set_visible_child_name("detail")
 
     def show_library(self):
         self.refresh_all()
+        self.rightbar.set_visible(True)
         self.stack.set_visible_child_name("library")
 
     def refresh_detail(self):
@@ -1164,12 +1185,24 @@ class App(Gtk.Application):
         box.set_margin_start(16)
         box.set_margin_end(16)
         box.set_margin_bottom(6)
+        intro = Gtk.Label(
+            label="Games in this profile share its sandbox defaults.",
+            xalign=0, wrap=True)
+        intro.add_css_class("dim")
+        box.append(intro)
         name_entry = Gtk.Entry(placeholder_text="Profile name")
-        desc_entry = Gtk.Entry(placeholder_text="Description")
+        desc_entry = Gtk.Entry(placeholder_text="Description (optional)")
         box.append(name_entry)
         box.append(desc_entry)
         dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
-        dialog.add_button("Create", Gtk.ResponseType.OK)
+        create = dialog.add_button("Create", Gtk.ResponseType.OK)
+        create.add_css_class("accent")
+        create.set_sensitive(False)
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        name_entry.set_activates_default(True)
+        desc_entry.set_activates_default(True)
+        name_entry.connect(
+            "changed", lambda e: create.set_sensitive(bool(e.get_text().strip())))
 
         def _response(dlg, response):
             if response == Gtk.ResponseType.OK and name_entry.get_text().strip():
@@ -1179,6 +1212,7 @@ class App(Gtk.Application):
             dlg.destroy()
         dialog.connect("response", _response)
         dialog.present()
+        name_entry.grab_focus()
 
     def manage_profiles(self):
         profile = self.library.get_profile(self.library.active_profile)
@@ -1216,7 +1250,12 @@ class App(Gtk.Application):
         box.append(desc_entry)
         dialog.add_button("New Profile", Gtk.ResponseType.APPLY)
         dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
-        dialog.add_button("Save", Gtk.ResponseType.OK)
+        save = dialog.add_button("Save", Gtk.ResponseType.OK)
+        save.add_css_class("accent")
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        name_entry.set_activates_default(True)
+        name_entry.connect(
+            "changed", lambda e: save.set_sensitive(bool(e.get_text().strip())))
 
         def _response(dlg, response):
             if response == Gtk.ResponseType.OK:
@@ -1255,8 +1294,11 @@ class App(Gtk.Application):
             entry["category"] = CATEGORIES[cat_idx]
         entry["net"] = self.net_switch.get_active()
         entry["write_game_dir"] = self.write_switch.get_active()
-        entry["cpu"] = self.cpu_entry.get_text().strip() or "400%"
-        entry["mem"] = self.mem_entry.get_text().strip() or "8G"
+        try:
+            entry["cpu"], entry["mem"] = validate_limits(
+                self.cpu_entry.get_text(), self.mem_entry.get_text())
+        except ValueError:
+            pass  # keep last valid limits while the user is typing
         self.library.save()
 
     def on_add(self, _btn):
@@ -1299,7 +1341,12 @@ class App(Gtk.Application):
                 covers = self.library.base / "covers"
                 covers.mkdir(parents=True, exist_ok=True)
                 dst = covers / f"{entry['id']}{src.suffix.lower()}"
-                shutil.copyfile(src, dst)
+                try:
+                    shutil.copyfile(src, dst)
+                except OSError as exc:
+                    self.log_line(f"Could not copy cover: {exc}")
+                    dlg.destroy()
+                    return
                 entry["cover"] = str(dst)
                 self.library.save()
                 self.refresh_all()
@@ -1307,15 +1354,23 @@ class App(Gtk.Application):
         dialog.connect("response", _response)
         dialog.show()
 
-    def run_command(self, cmd, entry, on_done):
+    def run_command(self, cmd, entry, on_done, count_playtime=False):
+        if self.proc is not None:
+            self.log_line("Another sandbox process is already running.")
+            return False
         self.log_line("$ " + " ".join(cmd))
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                     stderr=subprocess.STDOUT, text=True,
-                                     bufsize=1)
-        self.proc_started = time.time()
+        try:
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT, text=True,
+                                         bufsize=1)
+        except OSError as exc:
+            self.log_line(f"Could not start sandbox: {exc}")
+            return False
+        self.proc_started = time.time() if count_playtime else None
         self.refresh_detail()
         GLib.io_add_watch(self.proc.stdout, GLib.IO_IN | GLib.IO_HUP,
                           self._on_output, entry, on_done)
+        return True
 
     def _on_output(self, source, condition, entry, on_done):
         line = source.readline()
@@ -1347,15 +1402,25 @@ class App(Gtk.Application):
         self._touch(entry)
         self.log_line("Installing inside the sandbox (network "
                       + ("on" if entry.get("net") else "off") + ")…")
-        self.run_command(self.library.install_command(entry, SANDBOX_CMD),
-                         entry, lambda _c: self.detect_and_save(entry))
+        try:
+            cmd = self.library.install_command(entry, SANDBOX_CMD)
+        except ValueError as exc:
+            self.log_line(f"Invalid sandbox settings: {exc}")
+            return
+        self.run_command(cmd, entry,
+                         lambda _c: self.detect_and_save(entry))
 
     def on_play(self, _btn):
         entry = self.current()
         if entry:
             self._touch(entry)
-            self.run_command(self.library.play_command(entry, SANDBOX_CMD),
-                             entry, lambda _c: None)
+            try:
+                cmd = self.library.play_command(entry, SANDBOX_CMD)
+            except ValueError as exc:
+                self.log_line(f"Invalid sandbox settings: {exc}")
+                return
+            self.run_command(cmd, entry, lambda _c: None,
+                             count_playtime=True)
 
     def on_detect(self, _btn):
         entry = self.current()
@@ -1374,6 +1439,15 @@ class App(Gtk.Application):
         dialog = Gtk.Dialog(title="Which executable is the game?",
                             transient_for=self.win, modal=True)
         box = dialog.get_content_area()
+        box.set_spacing(10)
+        box.set_margin_top(14)
+        box.set_margin_start(16)
+        box.set_margin_end(16)
+        box.set_margin_bottom(6)
+        hint = Gtk.Label(label="Choose the executable that starts the game.",
+                         xalign=0)
+        hint.add_css_class("dim")
+        box.append(hint)
         listbox = Gtk.ListBox()
         for cand in candidates:
             label = Gtk.Label(
@@ -1382,9 +1456,16 @@ class App(Gtk.Application):
             row.candidate = cand
             listbox.append(row)
         listbox.select_row(listbox.get_row_at_index(0))
-        box.append(listbox)
+        scroll = Gtk.ScrolledWindow(child=listbox)
+        scroll.set_min_content_height(180)
+        scroll.set_min_content_width(520)
+        box.append(scroll)
         dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
-        dialog.add_button("Use this", Gtk.ResponseType.OK)
+        use = dialog.add_button("Use this", Gtk.ResponseType.OK)
+        use.add_css_class("accent")
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        listbox.connect("row-activated",
+                        lambda *_: dialog.response(Gtk.ResponseType.OK))
 
         def _response(dlg, response):
             if response == Gtk.ResponseType.OK:
@@ -1416,8 +1497,15 @@ class App(Gtk.Application):
         def _done(_dlg, result):
             try:
                 if dialog.choose_finish(result) == 1:
-                    subprocess.run([SANDBOX_CMD, "rm", entry["profile"],
-                                    "--yes"], capture_output=True)
+                    result_rm = subprocess.run(
+                        [SANDBOX_CMD, "rm", entry["profile"], "--yes"],
+                        capture_output=True, text=True)
+                    if result_rm.returncode != 0:
+                        self.log_line("Sandbox profile was not removed: " +
+                                      (result_rm.stderr.strip() or
+                                       result_rm.stdout.strip() or
+                                       f"exit {result_rm.returncode}"))
+                        return
                     self.library.remove(entry["id"])
                     self.current_id = None
                     self.show_library()

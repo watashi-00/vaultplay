@@ -31,6 +31,19 @@ DEFAULT_PROFILES = [
      "icon": "⚗"},
 ]
 CATEGORIES = ("Games", "Tools", "Apps", "Others")
+CPU_RE = re.compile(r"^(?:[1-9][0-9]{0,3})%$")
+MEM_RE = re.compile(r"^[1-9][0-9]*(?:\.[0-9]+)?[KMGT]$", re.IGNORECASE)
+
+
+def validate_limits(cpu, mem):
+    """Return normalized (cpu, mem) or raise ValueError with a UI message."""
+    cpu = str(cpu or "").strip()
+    mem = str(mem or "").strip().upper()
+    if not CPU_RE.fullmatch(cpu) or int(cpu[:-1]) > 6400:
+        raise ValueError("CPU limit must look like 400% (1% to 6400%).")
+    if not MEM_RE.fullmatch(mem):
+        raise ValueError("RAM limit must look like 8G, 512M or 1.5G.")
+    return cpu, mem
 
 
 def slugify(name):
@@ -50,12 +63,34 @@ class Library:
         if self.file.is_file():
             try:
                 data = json.loads(self.file.read_text())
-                self.entries = data.get("entries", [])
-                if data.get("profiles"):
-                    self.profiles = data["profiles"]
+                if not isinstance(data, dict):
+                    raise ValueError("library root is not an object")
+                entries = data.get("entries", [])
+                profiles = data.get("profiles") or []
+                if not isinstance(entries, list) or not all(
+                        isinstance(e, dict) and e.get("id") and
+                        e.get("name") and e.get("source_exe") and
+                        e.get("profile") and e.get("kind") in ("game", "setup")
+                        for e in entries):
+                    raise ValueError("library entries are malformed")
+                if profiles and (not isinstance(profiles, list) or not all(
+                        isinstance(pr, dict) and pr.get("id") and pr.get("name")
+                        for pr in profiles)):
+                    raise ValueError("library profiles are malformed")
+                self.entries = entries
+                if profiles:
+                    self.profiles = profiles
                 self.active_profile = data.get("active_profile", "default")
-                self.settings.update(data.get("settings") or {})
+                if isinstance(data.get("settings"), dict):
+                    self.settings.update(data["settings"])
             except (ValueError, OSError):
+                # Never silently replace a damaged library on the next save.
+                backup = self.file.with_name(
+                    f"library.json.corrupt-{int(time.time())}")
+                try:
+                    self.file.replace(backup)
+                except OSError:
+                    pass
                 self.entries = []
         if not any(p["id"] == self.active_profile for p in self.profiles):
             self.active_profile = self.profiles[0]["id"]
@@ -67,10 +102,15 @@ class Library:
     def save(self):
         self.base.mkdir(parents=True, exist_ok=True)
         tmp = self.file.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(
+        payload = json.dumps(
             {"entries": self.entries, "profiles": self.profiles,
              "active_profile": self.active_profile,
-             "settings": self.settings}, indent=2))
+             "settings": self.settings}, indent=2)
+        with tmp.open("w") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        tmp.chmod(0o600)
         tmp.replace(self.file)
 
     # -- sandbox profiles (library grouping, not the per-game prefix) -------
@@ -121,6 +161,12 @@ class Library:
             raise ValueError(f"file does not exist: {exe}")
         if exe.suffix.lower() != ".exe":
             raise ValueError(f"expected a .exe file: {exe.name}")
+        duplicate = next((e for e in self.entries
+                          if Path(e["source_exe"]).resolve() == exe), None)
+        if duplicate:
+            raise ValueError(f"already in the library: {duplicate['name']}")
+        cpu, mem = validate_limits(self.settings.get("cpu", "400%"),
+                                   self.settings.get("mem", "8G"))
         stem = exe.parent.name if exe.stem.lower() in ("setup", "install", "installer") else exe.stem
         name = name or stem
         base_id = slugify(name)
@@ -136,8 +182,8 @@ class Library:
             "source_exe": str(exe),
             "kind": "setup" if is_setup else "game",
             "installed_exe": None,      # host path inside the profile
-            "cpu": self.settings.get("cpu", "400%"),
-            "mem": self.settings.get("mem", "8G"),
+            "cpu": cpu,
+            "mem": mem,
             "net": bool(self.settings.get("net", False)),
             "write_game_dir": False,
             "exe_snapshot": {},
@@ -152,7 +198,21 @@ class Library:
         return entry
 
     def remove(self, entry_id):
+        entry = self.get(entry_id)
         self.entries = [e for e in self.entries if e["id"] != entry_id]
+        if entry:
+            covers = self.base / "covers"
+            for path in covers.glob(f"{entry_id}*"):
+                if path.is_file():
+                    path.unlink(missing_ok=True)
+            picked = entry.get("cover")
+            if picked:
+                picked_path = Path(picked)
+                try:
+                    if picked_path.resolve().is_relative_to(covers.resolve()):
+                        picked_path.unlink(missing_ok=True)
+                except (OSError, ValueError):
+                    pass
         self.save()
 
     # -- executable detection -------------------------------------------------
@@ -198,9 +258,10 @@ class Library:
 
     # -- commands -------------------------------------------------------------
     def _base_cmd(self, entry, sandbox_cmd):
+        cpu, mem = validate_limits(entry.get("cpu", "400%"),
+                                   entry.get("mem", "8G"))
         cmd = [str(sandbox_cmd), "run", "--name", entry["profile"],
-               "--proton", "--cpu", entry.get("cpu", "400%"),
-               "--mem", entry.get("mem", "8G")]
+               "--proton", "--cpu", cpu, "--mem", mem]
         if entry.get("net"):
             cmd.append("--net")
         return cmd
@@ -212,8 +273,11 @@ class Library:
                  "--", f"{GAME_BIND_DST}/{exe.name}"])
 
     def host_to_sandbox(self, entry, host_path):
-        prof = self.profile_dir(entry)
-        rel = Path(host_path).resolve().relative_to(prof.resolve())
+        prof = self.profile_dir(entry).resolve()
+        target = Path(host_path).resolve()
+        if not target.is_relative_to(prof):
+            raise ValueError(f"path outside profile: {host_path}")
+        rel = target.relative_to(prof)
         parts = rel.parts
         if parts[0] == "home":
             return "/home/sandbox/" + "/".join(parts[1:])

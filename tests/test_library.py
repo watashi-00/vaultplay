@@ -6,12 +6,21 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from sandbox_library import (Library, GAME_BIND_DST, find_steam_cover,
-                             extract_exe_icon_bytes, normalize_game_name)  # noqa: E402
+                             extract_exe_icon_bytes, normalize_game_name,
+                             validate_limits)  # noqa: E402
 
 
 def check(name, cond, detail=""):
     print(f"{'PASS' if cond else 'FAIL'}  {name}  {detail}")
     return bool(cond)
+
+
+def _raises(fn):
+    try:
+        fn()
+    except ValueError:
+        return True
+    return False
 
 
 def main():
@@ -81,6 +90,41 @@ def main():
         results.append(check("profiles persist, active profile saved",
                              reloaded2.get_profile(prof["id"])["name"] == "Retro"
                              and reloaded2.active_profile == "gaming"))
+
+        try:
+            lib.add(src / "setup.exe")
+            duplicate_rejected = False
+        except ValueError:
+            duplicate_rejected = True
+        results.append(check("duplicate source exe rejected", duplicate_rejected))
+        results.append(check("limits normalized and invalid limits rejected",
+                             validate_limits("400%", "8g") == ("400%", "8G")
+                             and all(_raises(lambda: validate_limits(cpu, mem))
+                                     for cpu, mem in [("0%", "8G"),
+                                                      ("400", "8G"),
+                                                      ("400%", "8"),
+                                                      ("99999%", "8G")])))
+        cover = td / "data/covers" / f"{setup['id']}-steam.jpg"
+        cover.parent.mkdir(parents=True, exist_ok=True)
+        cover.write_bytes(b"cover")
+        lib.remove(setup["id"])
+        results.append(check("remove also deletes cached covers",
+                             not cover.exists()))
+        corrupt_dir = td / "corrupt"
+        corrupt_dir.mkdir()
+        (corrupt_dir / "library.json").write_text("{not json")
+        corrupt = Library(base=corrupt_dir)
+        corrupt.save()
+        results.append(check("corrupt library backed up, not silently lost",
+                             corrupt.entries == []
+                             and list(corrupt_dir.glob("library.json.corrupt-*"))))
+        try:
+            lib.host_to_sandbox(setup, td / "outside.exe")
+            escape_rejected = False
+        except ValueError:
+            escape_rejected = True
+        results.append(check("host path outside profile rejected",
+                             escape_rejected))
 
     class FakeResp:
         def __init__(self, blob): self.blob = blob

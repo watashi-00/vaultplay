@@ -106,7 +106,17 @@ sandbox doctor
 
 Useful flags: `--cpu 400%`, `--mem 8G`, `--pids 1024`, `--net`
 (opt-in, with a warning), `--gui`, `--audio`, `--input`, `--proton`,
-`--bind SRC:DST[:ro|rw]`, `--env KEY=VALUE`, `--print-cmd`.
+`--bind SRC:DST[:ro|rw]`, `--env KEY=VALUE`, `--print-cmd`. CPU/RAM
+limits are validated before a profile is created. Bind destinations
+cannot shadow protected system, home, runtime or Proton paths, and
+`--env` cannot replace the sandbox home, PATH, loader or Proton
+variables. A profile cannot be removed while its sandbox scope is
+running.
+
+The library JSON is written atomically with private permissions. If
+it is damaged or malformed, VaultPlay moves it aside as
+`library.json.corrupt-<timestamp>` instead of silently overwriting it
+on the next save.
 
 ## Cover art lookup
 
@@ -127,7 +137,7 @@ python3 tests/test_sandbox.py   # isolation: home, network, cgroup limits
 
 ## Layout
 
-- `vaultplay` — GTK 4 library GUI (English, black with white glow)
+- `vaultplay` — GTK 4 library GUI (English, restrained black-and-white theme)
 - `sandbox` — isolation CLI (cgroup + bubblewrap + Proton)
 - `sandbox_library.py` — library model, install/play commands,
   post-setup executable detection, cover lookup, PE icon extraction
