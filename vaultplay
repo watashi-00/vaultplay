@@ -128,10 +128,23 @@ flowboxchild:selected { background: transparent; }
 .big-cube { font-size: 54px; color: #e8e8e8; }
 .kv-key { color: #c4c4c4; font-size: 12px; }
 .kv-val { font-weight: 700; font-size: 12px; }
-.detail-hero { background: #090909; border-bottom: 1px solid #242424;
-  padding: 20px 24px; }
-.ph { border-radius: 8px; padding: 12px 10px;
-  background-image: linear-gradient(160deg, #191919, #070707 70%); }
+.detail-hero { background: #0d0d0d; border: 1px solid #2a2a2a;
+  border-radius: 16px; padding: 22px; }
+.detail-cover { background: #050505; border: 1px solid #262626;
+  border-radius: 12px; padding: 10px; }
+.detail-title { font-size: 34px; font-weight: 800; }
+.detail-meta { color: #a3a3a3; font-size: 12px; }
+.meta-key { color: #8f8f8f; font-size: 11px; font-weight: 700; }
+.meta-val { color: #e8e8e8; font-size: 12px; }
+button.primary { background: #ededed; color: #000000; font-weight: 800;
+  border: 1px solid #ededed; padding: 9px 22px; font-size: 14px; }
+button.primary:hover { background: #ffffff; border-color: #ffffff; }
+button.secondary { padding: 9px 16px; }
+button.danger-outline { background: transparent; color: #ff9a8a;
+  border: 1px solid #5a2d28; padding: 9px 16px; }
+button.danger-outline:hover { background: #241210; border-color: #8a453c; }
+.ph { border-radius: 8px; padding: 12px 10px; background: #101010;
+  border: 1px solid #262626; }
 .ph-gear { color: #e8e8e8; font-size: 72px; font-weight: 400; }
 .ph-tag { color: #bdbdbd; font-size: 10px; font-weight: 700;
   letter-spacing: 2px; }
@@ -170,9 +183,9 @@ def placeholder_cover(name, width, height):
     """Generated black cover: elegant white gear, skyline, title."""
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
     box.set_size_request(width, height)
-    box.set_hexpand(True)
+    box.set_hexpand(False)
     box.set_vexpand(False)
-    box.set_halign(Gtk.Align.FILL)
+    box.set_halign(Gtk.Align.START)
     box.set_valign(Gtk.Align.START)
     box.set_css_classes(["ph"])
     if height < 100:
@@ -243,9 +256,9 @@ def cover_widget(library, entry, width, height, app=None, fill=True):
             pic.set_content_fit(Gtk.ContentFit.FILL)
             pic.set_can_shrink(True)
             pic.set_size_request(width, height)
-            pic.set_hexpand(fill)
+            pic.set_hexpand(False)
             pic.set_vexpand(False)
-            pic.set_halign(Gtk.Align.FILL if fill else Gtk.Align.START)
+            pic.set_halign(Gtk.Align.START)
             pic.set_valign(Gtk.Align.START)
             return pic
         except Exception:
@@ -285,9 +298,10 @@ def ago_label(ts):
 
 
 class App(Gtk.Application):
-    NAV = [("home", "⌂", "Home"), ("library", "▦", "Library"),
-           ("downloads", "↓", "Downloads"), ("sandboxes", "⬡", "Sandboxes"),
-           ("profiles", "◉", "Profiles"), ("settings", "⚙", "Settings")]
+    # Only screens with a distinct purpose get a nav entry. The library
+    # page already holds the profile selector and the game grid, so
+    # Home/Downloads/Sandboxes/Profiles were the same screen renamed.
+    NAV = [("library", "▦", "Library"), ("settings", "⚙", "Settings")]
     CATS = ["All"] + list(CATEGORIES)
 
     def __init__(self):
@@ -297,7 +311,6 @@ class App(Gtk.Application):
         self.current_id = None
         self.proc = None
         self.proc_started = None
-        self.nav_key = "library"
         self.category = "All"
         self.sort_key = 0  # 0 recently played, 1 title, 2 status
         self.list_view = False
@@ -448,7 +461,6 @@ class App(Gtk.Application):
         spacer2 = Gtk.Box(hexpand=True)
         bar.append(spacer2)
         for symbol, tip, handler in (
-                ("⚙", "Settings", lambda *_: self.show_settings()),
                 ("＋", "Add game / setup", self.on_add),
                 ("—", "Minimize", lambda *_: self.win.minimize()),
                 ("□", "Maximize", self._toggle_maximize),
@@ -493,20 +505,6 @@ class App(Gtk.Application):
         self._select_nav("library")
         self.nav.connect("row-selected", self.on_nav)
         side.append(self.nav)
-
-        tools_label = Gtk.Label(label="Quick Tools", xalign=0)
-        tools_label.add_css_class("section-label")
-        tools_label.set_margin_top(14)
-        side.append(tools_label)
-        for icon, label, handler in (
-                ("＋", "Create Sandbox", self.on_add),
-                ("◉", "Manage Profiles", lambda *_: self.manage_profiles()),
-                ("☰", "View Logs", lambda *_: self.view_logs())):
-            btn = Gtk.Button(label=f"{icon}   {label}")
-            btn.add_css_class("quick")
-            btn.get_child().set_xalign(0)
-            btn.connect("clicked", handler)
-            side.append(btn)
 
         spacer = Gtk.Box()
         spacer.set_vexpand(True)
@@ -553,12 +551,12 @@ class App(Gtk.Application):
         page.set_margin_end(26)
         page.set_margin_bottom(16)
 
-        self.page_title = Gtk.Label(label="Profiles", xalign=0)
+        self.page_title = Gtk.Label(label="Library", xalign=0)
         self.page_title.add_css_class("h-title")
         page.append(self.page_title)
         self.page_sub = Gtk.Label(
-            label="Organize your games into isolated profiles to run them "
-                  "in sandbox environments.", xalign=0)
+            label="Games in the active sandbox profile. "
+                  "Pick a profile, then play or install.", xalign=0)
         self.page_sub.add_css_class("h-sub")
         page.append(self.page_sub)
 
@@ -571,12 +569,6 @@ class App(Gtk.Application):
 
         lib_head = Gtk.Box(spacing=10)
         lib_head.set_margin_top(10)
-        cube = Gtk.Label(label="⬡")
-        cube.add_css_class("profile-icon")
-        lib_head.append(cube)
-        lib_title = Gtk.Label(label="Library")
-        lib_title.add_css_class("h-title")
-        lib_head.append(lib_title)
         self.cat_buttons = {}
         first = None
         for cat in self.CATS:
@@ -728,63 +720,84 @@ class App(Gtk.Application):
 
 
     def build_detail_page(self):
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        hero = Gtk.Box(spacing=22)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        page.set_margin_top(20)
+        page.set_margin_start(24)
+        page.set_margin_end(24)
+        page.set_margin_bottom(20)
+
+        hero = Gtk.Box(spacing=26)
         hero.add_css_class("detail-hero")
+        cover_frame = Gtk.Box()
+        cover_frame.add_css_class("detail-cover")
+        cover_frame.set_valign(Gtk.Align.START)
+        cover_frame.set_hexpand(False)
         self.hero_cover_box = Gtk.Box()
-        hero.append(self.hero_cover_box)
-        hero_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        hero_text.set_valign(Gtk.Align.CENTER)
+        self.hero_cover_box.set_size_request(200, 280)
+        self.hero_cover_box.set_hexpand(False)
+        cover_frame.append(self.hero_cover_box)
+        hero.append(cover_frame)
+
+        hero_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        hero_text.set_valign(Gtk.Align.START)
         hero_text.set_hexpand(True)
         back = Gtk.Button(label="← Library")
+        back.add_css_class("quick")
         back.set_halign(Gtk.Align.START)
         back.connect("clicked", lambda *_: self.show_library())
         hero_text.append(back)
         self.name_label = Gtk.Label(label="", xalign=0, wrap=True)
-        self.name_label.add_css_class("h-title")
+        self.name_label.add_css_class("detail-title")
         hero_text.append(self.name_label)
+        status_row = Gtk.Box(spacing=10)
         self.status_label = Gtk.Label(label="", xalign=0)
-        self.status_label.set_halign(Gtk.Align.START)
-        hero_text.append(self.status_label)
-        self.info_label = Gtk.Label(label="", xalign=0, wrap=True,
-                                    selectable=True)
-        self.info_label.add_css_class("dim")
-        hero_text.append(self.info_label)
-        actions = Gtk.Box(spacing=8)
-        actions.set_margin_top(8)
+        self.status_label.set_valign(Gtk.Align.CENTER)
+        status_row.append(self.status_label)
+        self.meta_label = Gtk.Label(label="", xalign=0)
+        self.meta_label.add_css_class("detail-meta")
+        self.meta_label.set_valign(Gtk.Align.CENTER)
+        status_row.append(self.meta_label)
+        hero_text.append(status_row)
+
+        self.info_grid = Gtk.Grid(column_spacing=18, row_spacing=6)
+        self.info_grid.set_margin_top(6)
+        hero_text.append(self.info_grid)
+
+        actions = Gtk.Box(spacing=10)
+        actions.set_margin_top(14)
         self.play_btn = Gtk.Button(label="▶ Play")
-        self.play_btn.add_css_class("accent")
         self.install_btn = Gtk.Button(label="Install (setup)")
         self.detect_btn = Gtk.Button(label="Detect executable")
         self.cover_btn = Gtk.Button(label="Change cover")
         self.remove_btn = Gtk.Button(label="Remove")
-        self.remove_btn.add_css_class("danger")
+        self.remove_btn.add_css_class("danger-outline")
         self.play_btn.connect("clicked", self.on_play)
         self.install_btn.connect("clicked", self.on_install)
         self.detect_btn.connect("clicked", self.on_detect)
         self.cover_btn.connect("clicked", self.on_pick_cover)
         self.remove_btn.connect("clicked", self.on_remove)
         for b in (self.play_btn, self.install_btn, self.detect_btn,
-                  self.cover_btn, self.remove_btn):
+                  self.cover_btn):
             actions.append(b)
+        spacer = Gtk.Box(hexpand=True)
+        actions.append(spacer)
+        actions.append(self.remove_btn)
         hero_text.append(actions)
         hero.append(hero_text)
         page.append(hero)
 
         body = Gtk.Box(spacing=16)
-        body.set_margin_top(16)
-        body.set_margin_start(24)
-        body.set_margin_end(24)
-        body.set_margin_bottom(18)
+        body.set_vexpand(True)
         settings_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
-                                 spacing=10)
+                                 spacing=12)
         settings_panel.add_css_class("panel")
         settings_panel.set_size_request(380, -1)
+        settings_panel.set_hexpand(False)
         settings_panel.set_valign(Gtk.Align.START)
         head = Gtk.Label(label="Sandbox", xalign=0)
         head.add_css_class("profile-name")
         settings_panel.append(head)
-        settings = Gtk.Grid(column_spacing=12, row_spacing=10)
+        settings = Gtk.Grid(column_spacing=14, row_spacing=12)
         self.net_switch = Gtk.Switch()
         self.write_switch = Gtk.Switch()
         self.cpu_entry = Gtk.Entry(text="400%")
@@ -798,28 +811,46 @@ class App(Gtk.Application):
                 ("Write to game folder", self.write_switch),
                 ("CPU limit (cgroup)", self.cpu_entry),
                 ("RAM limit (cgroup)", self.mem_entry)]):
-            settings.attach(Gtk.Label(label=label, xalign=0), 0, i, 1, 1)
+            key = Gtk.Label(label=label, xalign=0)
+            key.add_css_class("kv-key")
+            key.set_valign(Gtk.Align.CENTER)
+            settings.attach(key, 0, i, 1, 1)
             settings.attach(widget, 1, i, 1, 1)
         for w in (self.net_switch, self.write_switch):
             w.set_halign(Gtk.Align.START)
+            w.set_hexpand(False)
             w.connect("notify::active", self.on_settings)
         for w in (self.cpu_entry, self.mem_entry):
             w.set_size_request(120, -1)
             w.set_halign(Gtk.Align.START)
+            w.set_hexpand(False)
             w.connect("changed", self.on_settings)
         self.profile_drop.connect("notify::selected", self.on_settings)
         self.category_drop.connect("notify::selected", self.on_settings)
         settings_panel.append(settings)
+        note = Gtk.Label(
+            label="Network off and the real home folder stays invisible "
+                  "unless you change it here.",
+            xalign=0, wrap=True)
+        note.add_css_class("dim")
+        settings_panel.append(note)
         body.append(settings_panel)
 
-        log_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        log_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         log_panel.add_css_class("panel")
         log_panel.set_hexpand(True)
+        log_panel.set_vexpand(True)
         log_head = Gtk.Label(label="Execution log", xalign=0)
         log_head.add_css_class("profile-name")
         log_panel.append(log_head)
         self.log = Gtk.TextView(editable=False, monospace=True)
+        self.log.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.log.set_left_margin(10)
+        self.log.set_right_margin(10)
+        self.log.set_top_margin(8)
+        self.log.set_bottom_margin(8)
         log_scroll = Gtk.ScrolledWindow(child=self.log)
+        log_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         log_scroll.set_vexpand(True)
         log_panel.append(log_scroll)
         body.append(log_panel)
@@ -893,15 +924,9 @@ class App(Gtk.Application):
         return self.library.get(self.current_id) if self.current_id else None
 
     def visible_entries(self):
-        entries = list(self.library.entries)
-        if self.nav_key == "downloads":
-            entries = [e for e in entries
-                       if e["kind"] == "setup" and not e.get("installed_exe")]
-        elif self.nav_key in ("library", "profiles"):
-            entries = [e for e in entries
-                       if e.get("sandbox_profile", "default")
-                       == self.library.active_profile]
-        # Home and Sandboxes intentionally span every profile.
+        entries = [e for e in self.library.entries
+                   if e.get("sandbox_profile", "default")
+                   == self.library.active_profile]
         if self.category != "All":
             entries = [e for e in entries
                        if e.get("category", "Games") == self.category]
@@ -996,17 +1021,6 @@ class App(Gtk.Application):
         self.refresh_all()
 
     def refresh_grid(self):
-        headings = {
-            "home": ("Home", "Recent games across every sandbox profile."),
-            "library": ("Profiles", "Organize your games into isolated "
-                        "profiles to run them in sandbox environments."),
-            "downloads": ("Downloads", "Installers that still need setup."),
-            "sandboxes": ("Sandboxes", "Every isolated game profile."),
-            "profiles": ("Profiles", "Choose a profile, then manage its games."),
-        }
-        title, sub = headings.get(self.nav_key, headings["library"])
-        self.page_title.set_label(title)
-        self.page_sub.set_label(sub)
         while (child := self.grid.get_first_child()):
             self.grid.remove(child)
         entries = self.visible_entries()
@@ -1103,32 +1117,60 @@ class App(Gtk.Application):
         busy = self.proc is not None
         while (child := self.hero_cover_box.get_first_child()):
             self.hero_cover_box.remove(child)
+        while (child := self.info_grid.get_first_child()):
+            self.info_grid.remove(child)
         if not entry:
             self.name_label.set_label("No game selected")
             self.status_label.set_label("")
-            self.info_label.set_label("")
+            self.meta_label.set_label("")
             for b in (self.install_btn, self.play_btn, self.detect_btn,
                       self.cover_btn, self.remove_btn):
                 b.set_sensitive(False)
             return
-        self.hero_cover_box.append(cover_widget(self.library, entry, 170, 255, self))
+        self.hero_cover_box.append(
+            cover_widget(self.library, entry, 200, 280, self, fill=False))
         self.name_label.set_label(entry["name"])
         label, css = status_of(entry)
         self.status_label.set_label(label)
         self.status_label.set_css_classes(["status", css])
-        lines = [f"Source: {entry['source_exe']}",
-                 f"Isolated profile: {entry['profile']}"]
+        profile_name = next(
+            (p["name"] for p in self.library.profiles
+             if p["id"] == entry.get("sandbox_profile", "default")),
+            entry.get("sandbox_profile", "default"))
+        self.meta_label.set_label(
+            f"{entry.get('category', 'Games')} · {profile_name} profile · "
+            f"{playtime_label(entry)}")
+        rows = [("SOURCE", entry["source_exe"]),
+                ("ISOLATED PROFILE", entry["profile"])]
         if entry.get("installed_exe"):
-            lines.append(f"Executable: {entry['installed_exe']}")
+            rows.append(("EXECUTABLE", entry["installed_exe"]))
         if entry.get("last_run"):
-            lines.append("Last run: " + time.strftime(
-                "%Y-%m-%d %H:%M", time.localtime(entry["last_run"])))
-        self.info_label.set_label("\n".join(lines))
+            rows.append(("LAST RUN", time.strftime(
+                "%Y-%m-%d %H:%M", time.localtime(entry["last_run"]))))
+        for i, (key, value) in enumerate(rows):
+            key_label = Gtk.Label(label=key, xalign=0)
+            key_label.add_css_class("meta-key")
+            key_label.set_valign(Gtk.Align.START)
+            self.info_grid.attach(key_label, 0, i, 1, 1)
+            val_label = Gtk.Label(label=value, xalign=0, wrap=True,
+                                  selectable=True)
+            val_label.add_css_class("meta-val")
+            val_label.set_hexpand(True)
+            self.info_grid.attach(val_label, 1, i, 1, 1)
+        playable = self.library.playable(entry)
         self.install_btn.set_sensitive(not busy and entry["kind"] == "setup")
-        self.play_btn.set_sensitive(not busy and self.library.playable(entry))
+        self.play_btn.set_sensitive(not busy and playable)
         self.detect_btn.set_sensitive(not busy)
         self.cover_btn.set_sensitive(not busy)
         self.remove_btn.set_sensitive(not busy)
+        # One primary action: Play when there is something to play,
+        # Install while the setup is still pending.
+        self.play_btn.set_css_classes(
+            ["primary"] if playable else ["secondary"])
+        self.install_btn.set_css_classes(
+            ["secondary"] if playable else ["primary"])
+        self.detect_btn.set_css_classes(["secondary"])
+        self.cover_btn.set_css_classes(["secondary"])
         self._loading = True
         names = [p["name"] for p in self.library.profiles]
         self.profile_drop.set_model(Gtk.StringList.new(names))
@@ -1155,8 +1197,7 @@ class App(Gtk.Application):
     def on_nav(self, _box, row):
         if not row:
             return
-        self.nav_key = row.nav_key
-        if self.nav_key == "settings":
+        if row.nav_key == "settings":
             self.show_settings()
         else:
             self.show_library()
@@ -1268,16 +1309,6 @@ class App(Gtk.Application):
                 self.new_profile_dialog()
         dialog.connect("response", _response)
         dialog.present()
-
-    def view_logs(self):
-        recent = sorted((e for e in self.library.entries if e.get("last_run")),
-                        key=lambda e: e["last_run"], reverse=True)
-        if recent:
-            self.open_detail(recent[0]["id"])
-        elif self.library.entries:
-            self.open_detail(self.library.entries[0]["id"])
-        else:
-            self.show_library()
 
     # -- actions ---------------------------------------------------------------
     def on_settings(self, *_a):
