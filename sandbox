@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""sandbox: run untrusted commands/apps isolated on this machine.
+
+Layers (defense in depth, not a VM):
+  1. systemd-run --user --scope  -> dedicated cgroup v2 with CPUQuota,
+     MemoryMax, MemorySwapMax=0 and TasksMax (pids) limits.
+  2. bubblewrap                  -> user/mount/pid/ipc/uts namespaces,
+     network namespace WITHOUT connectivity by default, read-only system
+     dirs, isolated HOME and /work per profile, all capabilities dropped,
+     no access to the real home (no SSH keys, browser profile, tokens).
+
+Usage:
+  sandbox run [options] -- <command> [args...]
+  sandbox shell [options]
+  sandbox list
+  sandbox rm <name> [--yes]
+  sandbox doctor
+
+Run options:
+  --name NAME     profile name (default: default). Each profile keeps its
+                  own home/ and work/ under ~/.local/share/sandbox-manager/
+  --cpu PERCENT   CPU quota, e.g. 50% or 200% for two cores (default 200%)
+  --mem SIZE      memory cap, e.g. 512M, 4G (default 4G)
+  --pids N        max processes/threads (default 512)
+  --net           share host network (default: NO network at all)
+  --gui           expose Wayland/X11 display sockets and GPU (/dev/dri, NVIDIA)
+  --audio         expose PipeWire/Pulse socket (implies runtime sockets)
+  --input         expose joystick devices only (/dev/input/js*); keyboard and
+                  mouse arrive through the display socket, never raw evdev
+  --proton        run a Windows .exe through Proton: implies --gui --audio
+                  --input, mounts Proton read-only at /proton, keeps the
+                  Wine prefix inside the profile, network still OFF
+  --proton-dir DIR
+                  Proton build to use (default: newest found under Steam's
+                  compatibilitytools.d / steamapps/common, or $SANDBOX_PROTON_DIR)
+  --bind SRC:DST[:ro|rw]
+                  extra bind mount; DST is absolute inside the sandbox.
+                  Repeatable. Example: --bind ~/Downloads/game:/work/game:ro
+  --env KEY=VAL   extra environment variable. Repeatable.
+
+Examples:
+  sandbox run -- ./untrusted-binary
+  sandbox run --name simcity --gui --audio --mem 8G --cpu 400% \\
+      --bind ~/Downloads/SimCity:/work/game:ro -- wine /work/game/SimCity.exe
+  sandbox shell --name test
+"""
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+BASE = Path(os.environ.get("SANDBOX_MANAGER_HOME",
+                           Path.home() / ".local/share/sandbox-manager"))
+PROFILES = BASE / "profiles"
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+MEM_RE = re.compile(r"^[0-9]+(\.[0-9]+)?[KMGT]?B?$", re.I)
+CPU_RE = re.compile(r"^[0-9]+(\.[0-9]+)?%$")
+
+
+def die(msg):
+    print(f"sandbox: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def profile_dir(name):
+    if not NAME_RE.match(name):
+        die(f"invalid profile name: {name!r}")
+    return PROFILES / name
+
+
+def ensure_profile(name):
+    d = profile_dir(name)
+    for sub in ("home", "work", "work/game", "work/steamapps/common/game",
+                "home/proton-compat", "home/steam-client"):
+        (d / sub).mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def find_proton(explicit=None):
+    candidates = []
+    if explicit:
+        candidates.append(Path(os.path.expanduser(explicit)))
+    elif os.environ.get("SANDBOX_PROTON_DIR"):
+        candidates.append(Path(os.path.expanduser(os.environ["SANDBOX_PROTON_DIR"])))
+    else:
+        home = Path.home()
+        for base in (home / ".local/share/Steam", home / ".steam/steam",
+                     home / ".steam/root",
+                     home / ".var/app/com.valvesoftware.Steam/.local/share/Steam"):
+            for pattern in ("compatibilitytools.d/*", "steamapps/common/Proton*"):
+                candidates += sorted(base.glob(pattern))
+    valid = [c for c in candidates if (c / "proton").is_file()]
+    if not valid:
+        die("no Proton build found (looked in Steam compatibilitytools.d and "
+            "steamapps/common); pass --proton-dir DIR")
+    # newest build wins when auto-discovering
+    return max(valid, key=lambda c: (c / "proton").stat().st_mtime)
+
+
+def parse_bind(spec):
+    parts = spec.rsplit(":", 1)
+    mode = "ro"
+    if len(parts) == 2 and parts[1] in ("ro", "rw"):
+        spec, mode = parts
+    if ":" not in spec:
+        die(f"--bind expects SRC:DST[:ro|rw], got {spec!r}")
+    src, dst = spec.split(":", 1)
+    src = Path(os.path.expanduser(src)).resolve()
+    if not src.exists():
+        die(f"--bind source does not exist: {src}")
+    if not dst.startswith("/"):
+        die(f"--bind destination must be absolute inside sandbox: {dst!r}")
+    return src, dst, mode
+
+
+def build_command(opts, command):
+    if opts.proton:
+        opts.gui = opts.audio = opts.input = True
+        if opts.cpu is None: opts.cpu = "400%"
+        if opts.mem is None: opts.mem = "8G"
+        if opts.pids is None: opts.pids = 1024
+    opts.cpu = opts.cpu or "200%"
+    opts.mem = opts.mem or "4G"
+    opts.pids = opts.pids or 512
+    prof = ensure_profile(opts.name)
+    if not CPU_RE.match(opts.cpu):
+        die(f"--cpu expects a percent like 200%, got {opts.cpu!r}")
+    if not MEM_RE.match(opts.mem):
+        die(f"--mem expects a size like 4G, got {opts.mem!r}")
+    if opts.pids < 8:
+        die("--pids must be at least 8")
+
+    unit = f"sandbox-{opts.name}-{os.getpid()}.scope"
+    systemd = [
+        "systemd-run", "--user", "--scope", "--quiet",
+        f"--unit={unit}",
+        f"--description=Sandbox profile {opts.name}",
+        "-p", f"CPUQuota={opts.cpu}",
+        "-p", f"MemoryMax={opts.mem}",
+        "-p", "MemorySwapMax=0",
+        "-p", f"TasksMax={opts.pids}",
+    ]
+
+    bwrap = [
+        "bwrap",
+        "--die-with-parent",
+        "--new-session",
+        "--unshare-user", "--unshare-pid", "--unshare-ipc",
+        "--unshare-uts", "--unshare-cgroup",
+        "--cap-drop", "ALL",
+        "--hostname", "sandbox",
+        # read-only system
+        "--ro-bind", "/usr", "/usr",
+        "--symlink", "usr/lib", "/lib",
+        "--symlink", "usr/lib64", "/lib64",
+        "--symlink", "usr/bin", "/bin",
+        "--symlink", "usr/sbin", "/sbin",
+        "--ro-bind", "/etc", "/etc",
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "--tmpfs", "/tmp",
+        "--tmpfs", "/run",
+        # isolated, persistent per profile
+        "--bind", str(prof / "home"), "/home/sandbox",
+        "--bind", str(prof / "work"), "/work",
+        "--chdir", "/work",
+        "--clearenv",
+        "--setenv", "HOME", "/home/sandbox",
+        "--setenv", "USER", "sandbox",
+        "--setenv", "LOGNAME", "sandbox",
+        "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
+        "--setenv", "TERM", os.environ.get("TERM", "xterm-256color"),
+        "--setenv", "LANG", os.environ.get("LANG", "C.UTF-8"),
+        "--setenv", "XDG_CACHE_HOME", "/home/sandbox/.cache",
+        "--setenv", "XDG_CONFIG_HOME", "/home/sandbox/.config",
+        "--setenv", "XDG_DATA_HOME", "/home/sandbox/.local/share",
+        "--setenv", "SANDBOX_PROFILE", opts.name,
+    ]
+    if Path("/opt").is_dir():
+        bwrap += ["--ro-bind", "/opt", "/opt"]
+    if not opts.net:
+        bwrap.append("--unshare-net")
+    else:
+        # DNS: /etc/resolv.conf usually symlinks into /run
+        resolve = Path("/run/systemd/resolve")
+        if resolve.is_dir():
+            bwrap += ["--ro-bind", str(resolve), str(resolve)]
+        print("sandbox: WARNING network is SHARED with host (--net)",
+              file=sys.stderr)
+
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    bwrap += ["--tmpfs", "/dev/shm"]
+    if opts.gui or opts.audio:
+        bwrap += ["--dir", "/run/sandbox-runtime",
+                  "--setenv", "XDG_RUNTIME_DIR", "/run/sandbox-runtime"]
+    if opts.gui:
+        wayland = os.environ.get("WAYLAND_DISPLAY") or (
+            "wayland-0" if (runtime / "wayland-0").exists() else None)
+        sock = runtime / wayland if wayland else None
+        if sock and sock.exists():
+            bwrap += ["--bind", str(sock), f"/run/sandbox-runtime/{wayland}",
+                      "--setenv", "WAYLAND_DISPLAY", wayland]
+        display = os.environ.get("DISPLAY") or (
+            ":0" if Path("/tmp/.X11-unix/X0").exists() else None)
+        if display and Path("/tmp/.X11-unix").is_dir():
+            bwrap += ["--ro-bind", "/tmp/.X11-unix", "/tmp/.X11-unix",
+                      "--setenv", "DISPLAY", display]
+            xauth = Path(os.environ.get("XAUTHORITY", Path.home() / ".Xauthority"))
+            if not xauth.is_file():
+                # GNOME Wayland keeps the Xwayland cookie in the runtime dir
+                found = sorted(runtime.glob(".mutter-Xwaylandauth.*"),
+                               key=lambda f: f.stat().st_mtime)
+                if found:
+                    xauth = found[-1]
+            if xauth.is_file():
+                # only this cookie file, read-only; nothing else from real home
+                bwrap += ["--ro-bind", str(xauth), "/home/sandbox/.Xauthority",
+                          "--setenv", "XAUTHORITY", "/home/sandbox/.Xauthority"]
+        # GPU render nodes (games); /dev is a fresh devtmpfs subset in bwrap
+        if Path("/dev/dri").is_dir():
+            bwrap += ["--dev-bind", "/dev/dri", "/dev/dri"]
+        if Path("/sys").is_dir():
+            # GPU drivers (Mesa/NVIDIA/Vulkan) enumerate devices via sysfs
+            bwrap += ["--ro-bind", "/sys", "/sys"]
+        for dev in sorted(Path("/dev").glob("nvidia*")):
+            bwrap += ["--dev-bind", str(dev), str(dev)]
+        if Path("/proc/driver/nvidia").is_dir():
+            bwrap += ["--ro-bind", "/proc/driver/nvidia", "/proc/driver/nvidia"]
+    if opts.audio:
+        for sock_name in ("pipewire-0", "pulse/native"):
+            sock = runtime / sock_name
+            if sock.exists():
+                dst = f"/run/sandbox-runtime/{sock_name}"
+                bwrap += ["--dir", str(Path(dst).parent),
+                          "--bind", str(sock), dst]
+
+    if opts.input:
+        # Joysticks only. Raw keyboard/mouse evdev is never exposed: it would
+        # let the game keylog everything typed outside its window.
+        joysticks = sorted(Path("/dev/input").glob("js*"))
+        if joysticks:
+            bwrap += ["--dir", "/dev/input"]
+            for dev in joysticks:
+                bwrap += ["--dev-bind", str(dev), str(dev)]
+
+    if opts.proton:
+        proton_dir = find_proton(opts.proton_dir)
+        bwrap += [
+            "--dir", "/proton",
+            "--ro-bind", str(proton_dir), "/proton",
+            "--setenv", "STEAM_COMPAT_DATA_PATH", "/home/sandbox/proton-compat",
+            "--setenv", "STEAM_COMPAT_CLIENT_INSTALL_PATH", "/home/sandbox/steam-client",
+            # Proton validates the game-drive library: path must end in
+            # "steamapps", parent writable, same device. /work is the
+            # profile bind, so this layout passes; bind the game at
+            # /work/steamapps/common/game (or anywhere under /work).
+            "--setenv", "STEAM_COMPAT_INSTALL_PATH", "/work/steamapps/common/game",
+            "--setenv", "STEAM_COMPAT_LIBRARY_PATHS", "/work/steamapps",
+            "--setenv", "STEAM_COMPAT_APP_ID", "0",
+            "--setenv", "WINEPREFIX", "/home/sandbox/proton-compat/pfx",
+            # WoW64: 32-bit .exe runs on 64-bit Wine unix libs, so amd64
+            # libfreetype loads; without it Wine wants i386 FreeType,
+            # absent on hosts without the i386 architecture enabled.
+            "--setenv", "PROTON_USE_WOW64", "1",
+        ]
+        # 32-bit Wine (old setup.exe) dlopens libfreetype.so.6; Ubuntu
+        # without i386 arch only ships amd64. Provisioned i386 libs live
+        # in ~/.local/share/sandbox-manager/host-libs/i386 (extracted .debs,
+        # nothing installed system-wide) and are mounted read-only.
+        host_libs = BASE / "host-libs" / "i386"
+        if (host_libs / "libfreetype.so.6").exists():
+            bwrap += ["--ro-bind", str(host_libs), "/sandbox-libs/i386",
+                      "--setenv", "LD_LIBRARY_PATH", "/sandbox-libs/i386"]
+        print(f"sandbox: Proton {proton_dir} (read-only), prefix in profile "
+              f"{opts.name}, network {'SHARED' if opts.net else 'off'}",
+              file=sys.stderr)
+        if getattr(opts, "wrap_proton", True):
+            command = ["/proton/proton", "run"] + command
+
+    for spec in opts.bind:
+        src, dst, mode = parse_bind(spec)
+        bwrap += ["--ro-bind" if mode == "ro" else "--bind", str(src), dst]
+    for kv in opts.env:
+        if "=" not in kv:
+            die(f"--env expects KEY=VAL, got {kv!r}")
+        key, val = kv.split("=", 1)
+        bwrap += ["--setenv", key, val]
+
+    return systemd + bwrap + ["--"] + command
+
+
+def cmd_run(opts, command):
+    if not command:
+        die("no command given (use: sandbox run [options] -- <command>)")
+    argv = build_command(opts, command)
+    if opts.print_cmd:
+        print(" ".join(map(repr, argv)))
+        return 0
+    return subprocess.run(argv).returncode
+
+
+def cmd_list(_opts):
+    if not PROFILES.is_dir() or not any(PROFILES.iterdir()):
+        print("no profiles yet")
+        return 0
+    for d in sorted(PROFILES.iterdir()):
+        if d.is_dir():
+            size = subprocess.run(["du", "-sh", str(d)],
+                                  capture_output=True, text=True).stdout.split()[0]
+            print(f"{d.name}\t{size}\t{d}")
+    return 0
+
+
+def cmd_rm(opts):
+    d = profile_dir(opts.name)
+    if not d.is_dir():
+        die(f"profile does not exist: {opts.name}")
+    if not opts.yes:
+        answer = input(f"Delete profile {opts.name} and all its files in {d}? [y/N] ")
+        if answer.strip().lower() not in ("y", "yes", "s", "sim"):
+            print("aborted")
+            return 1
+    shutil.rmtree(d)
+    print(f"removed {d}")
+    return 0
+
+
+def cmd_doctor(_opts):
+    ok = True
+    for tool in ("bwrap", "systemd-run", "systemctl"):
+        path = shutil.which(tool)
+        print(f"{tool}: {path or 'MISSING'}")
+        ok = ok and bool(path)
+    controllers = Path("/sys/fs/cgroup/cgroup.controllers")
+    print("cgroup v2 controllers:",
+          controllers.read_text().strip() if controllers.exists() else "none")
+    probe = subprocess.run(
+        [sys.executable, os.path.abspath(__file__), "run", "--name", "doctor",
+         "--", "/bin/sh", "-c",
+         "echo home=$HOME; ls /home; ip -o link 2>/dev/null | cut -d: -f2 || true"],
+        capture_output=True, text=True)
+    print("probe output:\n" + probe.stdout.strip())
+    print("probe exit:", probe.returncode)
+    return 0 if ok and probe.returncode == 0 else 1
+
+
+def add_run_options(p):
+    p.add_argument("--name", default="default")
+    p.add_argument("--cpu", default=None)
+    p.add_argument("--mem", default=None)
+    p.add_argument("--pids", type=int, default=None)
+    p.add_argument("--net", action="store_true")
+    p.add_argument("--gui", action="store_true")
+    p.add_argument("--audio", action="store_true")
+    p.add_argument("--input", action="store_true")
+    p.add_argument("--proton", action="store_true")
+    p.add_argument("--proton-dir", default=None)
+    p.add_argument("--bind", action="append", default=[])
+    p.add_argument("--env", action="append", default=[])
+    p.add_argument("--print-cmd", action="store_true",
+                   help="print the systemd-run/bwrap command and exit")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="sandbox", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    p_run = sub.add_parser("run", help="run a command isolated")
+    add_run_options(p_run)
+    p_run.add_argument("command", nargs=argparse.REMAINDER)
+
+    p_shell = sub.add_parser("shell", help="open a shell isolated")
+    add_run_options(p_shell)
+
+    sub.add_parser("list", help="list profiles")
+
+    p_rm = sub.add_parser("rm", help="delete a profile")
+    p_rm.add_argument("name")
+    p_rm.add_argument("--yes", action="store_true")
+
+    sub.add_parser("doctor", help="check tools and run an isolation probe")
+
+    opts = parser.parse_args()
+    if opts.action == "run":
+        command = opts.command[1:] if opts.command[:1] == ["--"] else opts.command
+        return cmd_run(opts, command)
+    if opts.action == "shell":
+        opts.wrap_proton = False
+        shell = "/bin/bash" if Path("/bin/bash").exists() else "/bin/sh"
+        return cmd_run(opts, [shell, "-l"])
+    if opts.action == "list":
+        return cmd_list(opts)
+    if opts.action == "rm":
+        return cmd_rm(opts)
+    if opts.action == "doctor":
+        return cmd_doctor(opts)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=VaultPlay
+Comment=Isolated game library and Proton sandbox manager
+Exec=vaultplay
+Icon=application-x-executable
+Terminal=false
+Categories=Game;Utility;
