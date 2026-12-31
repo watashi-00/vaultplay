@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Provision native Windows DLLs from
+  `~/.local/share/sandbox-manager/host-dlls/{i386,x86_64}` into each
+  Proton prefix before runs; `sandbox doctor` reports the provisioned
+  count.
+- Add **Use max** buttons to CPU and RAM limits in the game Sandbox
+  panel and Settings defaults, filling all logical CPUs or total
+  physical RAM.
+
 ## 0.2.0 — Rust rewrite
 
 - Rewritten in Rust: `vaultplay-core`, `vaultplay-exec`, `vaultplay-cli`
