@@ -22,6 +22,7 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -460,6 +461,214 @@ fn host_libs_state(base: &Path) -> HostLibs {
 /// True when `path` equals `ancestor` or sits under it (component-wise).
 fn path_within(path: &Path, ancestor: &Path) -> bool {
     path == ancestor || path.starts_with(ancestor)
+}
+
+/// Operator-provisioned native Windows DLLs under `<base>/host-dlls`.
+/// `i386` goes to the 32-bit system directory (`syswow64`), `x86_64` to
+/// the 64-bit one (`system32`). Only regular `.dll` files are copied;
+/// symlinks anywhere in the source are refused.
+const HOST_DLL_ARCHES: &[(&str, &str)] = &[
+    ("i386", "home/proton-compat/pfx/drive_c/windows/syswow64"),
+    ("x86_64", "home/proton-compat/pfx/drive_c/windows/system32"),
+];
+
+struct HostDll {
+    src: PathBuf,
+    name: String,
+    target_rel: &'static str,
+}
+
+fn collect_host_dlls(base: &Path) -> Result<Vec<HostDll>> {
+    let root = base.join("host-dlls");
+    match fs::symlink_metadata(&root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return io_err("cannot inspect host-dlls directory", &root, &e),
+        Ok(md) if md.file_type().is_symlink() => {
+            return err(format!(
+                "host-dlls is a symlink, refusing to follow it: {}",
+                root.display()
+            ));
+        }
+        Ok(md) if !md.is_dir() => {
+            return err(format!("host-dlls is not a directory: {}", root.display()));
+        }
+        Ok(_) => {}
+    }
+    let mut out = Vec::new();
+    for (arch, target_rel) in HOST_DLL_ARCHES {
+        let dir = root.join(arch);
+        match fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return io_err("cannot inspect host-dlls directory", &dir, &e),
+            Ok(md) if md.file_type().is_symlink() => {
+                return err(format!(
+                    "host-dlls/{arch} is a symlink, refusing to follow it: {}",
+                    dir.display()
+                ));
+            }
+            Ok(md) if !md.is_dir() => {
+                return err(format!(
+                    "host-dlls/{arch} is not a directory: {}",
+                    dir.display()
+                ));
+            }
+            Ok(_) => {}
+        }
+        let entries = match fs::read_dir(&dir) {
+            Ok(v) => v,
+            Err(e) => return io_err("cannot list host-dlls directory", &dir, &e),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(v) => v,
+                Err(e) => return io_err("cannot read host-dlls directory", &dir, &e),
+            };
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if !name.to_ascii_lowercase().ends_with(".dll") {
+                continue;
+            }
+            let src = dir.join(&file_name);
+            let md = match fs::symlink_metadata(&src) {
+                Ok(v) => v,
+                Err(e) => return io_err("cannot inspect host DLL", &src, &e),
+            };
+            if md.file_type().is_symlink() {
+                return err(format!(
+                    "host DLL is a symlink, refusing to follow it: {}",
+                    src.display()
+                ));
+            }
+            if !md.is_file() {
+                continue;
+            }
+            names.push((name.to_string(), src));
+        }
+        names.sort();
+        for (name, src) in names {
+            out.push(HostDll {
+                src,
+                name,
+                target_rel,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Walk/create `rel` under the profile, refusing symlinked components so
+/// a planted link cannot redirect a host-side DLL write outside the
+/// profile. Call after `ensure_profile`.
+fn ensure_real_profile_dir(prof: &Path, rel: &str) -> Result<PathBuf> {
+    let mut current = prof.to_path_buf();
+    for comp in rel.split('/') {
+        current.push(comp);
+        match fs::symlink_metadata(&current) {
+            Ok(md) if md.file_type().is_symlink() => {
+                return err(format!(
+                    "profile directory is a symlink, refusing to follow it: {}",
+                    current.display()
+                ));
+            }
+            Ok(md) if !md.is_dir() => {
+                return err(format!(
+                    "profile path is not a directory: {}",
+                    current.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Err(e) = fs::create_dir(&current) {
+                    return io_err("cannot create profile directory", &current, &e);
+                }
+            }
+            Err(e) => return io_err("cannot inspect profile directory", &current, &e),
+        }
+    }
+    Ok(current)
+}
+
+/// Copy operator-provisioned native Windows DLLs from
+/// `<base>/host-dlls/{i386,x86_64}` into the profile's Proton prefix
+/// (`drive_c/windows/syswow64` and `system32`). Runs on the host before
+/// spawning Proton, after `ensure_profile`; creates the two system
+/// directories if the prefix does not exist yet (Proton's own default
+/// prefix copy fills in the rest on first run). Files already identical
+/// are left alone; changed sources are replaced atomically via rename, so
+/// a planted symlink at the destination is replaced, never written
+/// through. Returns the names copied or updated.
+pub fn provision_host_dlls(base: &Path, profile: &str) -> Result<Vec<String>> {
+    require_absolute_base(base)?;
+    let dlls = collect_host_dlls(base)?;
+    if dlls.is_empty() {
+        return Ok(Vec::new());
+    }
+    let prof = profile_dir(base, profile)?;
+    let mut changed = Vec::new();
+    for dll in dlls {
+        let target_dir = ensure_real_profile_dir(&prof, dll.target_rel)?;
+        let dst = target_dir.join(&dll.name);
+        match fs::symlink_metadata(&dst) {
+            Ok(md) if md.is_dir() => {
+                return err(format!(
+                    "host DLL destination is a directory: {}",
+                    dst.display()
+                ));
+            }
+            Ok(md) if md.is_file() => match (fs::read(&dll.src), fs::read(&dst)) {
+                (Ok(src_bytes), Ok(dst_bytes)) if src_bytes == dst_bytes => continue,
+                _ => {}
+            },
+            _ => {}
+        }
+        let src_bytes = match fs::read(&dll.src) {
+            Ok(v) => v,
+            Err(e) => return io_err("cannot read host DLL", &dll.src, &e),
+        };
+        let mut tmp = None;
+        for attempt in 0..100u32 {
+            let candidate = target_dir.join(format!(
+                ".{}.host-dll-{}-{attempt}.tmp",
+                dll.name,
+                std::process::id()
+            ));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(mut f) => {
+                    if let Err(e) = f.write_all(&src_bytes).and_then(|_| f.sync_all()) {
+                        let _ = fs::remove_file(&candidate);
+                        return io_err("cannot write host DLL", &candidate, &e);
+                    }
+                    tmp = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return io_err("cannot create temporary host DLL", &candidate, &e),
+            }
+        }
+        let Some(tmp) = tmp else {
+            return err(format!(
+                "could not create a temporary file for host DLL {}",
+                dll.name
+            ));
+        };
+        if let Err(e) = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)) {
+            let _ = fs::remove_file(&tmp);
+            return io_err("cannot set permissions on host DLL", &tmp, &e);
+        }
+        if let Err(e) = fs::rename(&tmp, &dst) {
+            let _ = fs::remove_file(&tmp);
+            return io_err("cannot install host DLL", &dst, &e);
+        }
+        changed.push(dll.name);
+    }
+    Ok(changed)
 }
 
 /// Home subdirectories that are credential/config stores. Binding any of
@@ -2491,6 +2700,34 @@ pub fn doctor(base: &Path, host: &HostEnv) -> Vec<DoctorCheck> {
         "replace the symlink with the real provisioned directory",
     ));
 
+    // Optional native Windows DLLs: copied into every Proton prefix
+    // before launch. Informational; a symlinked component is an error
+    // for actual runs, so doctor reports it with the fix.
+    match collect_host_dlls(base) {
+        Ok(dlls) => {
+            let i386 = dlls.iter().filter(|d| d.target_rel.ends_with("syswow64")).count();
+            let x86_64 = dlls.len() - i386;
+            let detail = if dlls.is_empty() {
+                format!(
+                    "none under {} (optional: 32-bit DLLs in host-dlls/i386, 64-bit in host-dlls/x86_64)",
+                    base.join("host-dlls").display()
+                )
+            } else {
+                format!(
+                    "{i386} i386, {x86_64} x86_64 under {}",
+                    base.join("host-dlls").display()
+                )
+            };
+            checks.push(check_opt("native host DLLs", true, detail, ""));
+        }
+        Err(e) => checks.push(check_opt(
+            "native host DLLs",
+            false,
+            e.to_string(),
+            "replace symlinks or non-directory entries under host-dlls with real directories and regular .dll files",
+        )),
+    }
+
     checks
 }
 
@@ -2957,6 +3194,119 @@ mod tests {
     }
 
     #[test]
+    fn provision_host_dlls_copies_regular_dlls_by_arch() {
+        let base = temp_base("hostdlls");
+        let prof = ensure_profile(&base, "game").expect("ensure");
+        // No host-dlls directory: no-op, prefix untouched.
+        assert!(provision_host_dlls(&base, "game")
+            .expect("missing dir is no-op")
+            .is_empty());
+        assert!(!prof.join("home/proton-compat/pfx").exists());
+
+        fs::create_dir_all(base.join("host-dlls/i386")).expect("mkdir i386");
+        fs::create_dir_all(base.join("host-dlls/x86_64")).expect("mkdir x86_64");
+        fs::write(base.join("host-dlls/i386/mfc42.dll"), b"mfc32").expect("write mfc");
+        fs::write(base.join("host-dlls/i386/notes.txt"), b"ignore").expect("write note");
+        fs::write(base.join("host-dlls/x86_64/runtime.DLL"), b"rt64").expect("write rt");
+        let changed = provision_host_dlls(&base, "game").expect("provision");
+        assert_eq!(changed, vec!["mfc42.dll", "runtime.DLL"]);
+        let syswow64 = prof.join("home/proton-compat/pfx/drive_c/windows/syswow64");
+        let system32 = prof.join("home/proton-compat/pfx/drive_c/windows/system32");
+        assert_eq!(
+            fs::read(syswow64.join("mfc42.dll")).expect("read"),
+            b"mfc32"
+        );
+        assert_eq!(
+            fs::read(system32.join("runtime.DLL")).expect("read"),
+            b"rt64"
+        );
+        assert!(!syswow64.join("notes.txt").exists());
+        assert!(!system32.join("mfc42.dll").exists());
+
+        // Identical sources are left alone (nothing reported as changed).
+        assert!(provision_host_dlls(&base, "game")
+            .expect("second run")
+            .is_empty());
+        // Changed source is replaced.
+        fs::write(base.join("host-dlls/i386/mfc42.dll"), b"mfc32-v2").expect("update src");
+        assert_eq!(
+            provision_host_dlls(&base, "game").expect("third run"),
+            vec!["mfc42.dll"]
+        );
+        assert_eq!(
+            fs::read(syswow64.join("mfc42.dll")).expect("read"),
+            b"mfc32-v2"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn provision_host_dlls_replaces_destination_symlink_without_following() {
+        let base = temp_base("hostdlls-dstlink");
+        let prof = ensure_profile(&base, "game").expect("ensure");
+        fs::create_dir_all(base.join("host-dlls/i386")).expect("mkdir host dlls");
+        fs::write(base.join("host-dlls/i386/mfc42.dll"), b"real-dll").expect("write dll");
+        let outside = temp_base("hostdlls-outside");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        fs::write(outside.join("victim.dll"), b"untouched").expect("write victim");
+        let syswow64 = prof.join("home/proton-compat/pfx/drive_c/windows/syswow64");
+        fs::create_dir_all(&syswow64).expect("mkdir syswow64");
+        std::os::unix::fs::symlink(outside.join("victim.dll"), syswow64.join("mfc42.dll"))
+            .expect("plant link");
+        assert_eq!(
+            provision_host_dlls(&base, "game").expect("provision"),
+            vec!["mfc42.dll"]
+        );
+        assert_eq!(
+            fs::read(outside.join("victim.dll")).expect("victim"),
+            b"untouched"
+        );
+        let md = fs::symlink_metadata(syswow64.join("mfc42.dll")).expect("meta");
+        assert!(md.is_file() && !md.file_type().is_symlink());
+        assert_eq!(
+            fs::read(syswow64.join("mfc42.dll")).expect("read"),
+            b"real-dll"
+        );
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn provision_host_dlls_refuses_symlinked_components() {
+        let base = temp_base("hostdlls-symlink");
+        let prof = ensure_profile(&base, "game").expect("ensure");
+        // Symlinked host-dlls root.
+        let outside = temp_base("hostdlls-symsrc");
+        fs::create_dir_all(outside.join("i386")).expect("mkdir outside");
+        fs::write(outside.join("i386/mfc42.dll"), b"x").expect("write");
+        std::os::unix::fs::symlink(&outside, base.join("host-dlls")).expect("link root");
+        assert!(provision_host_dlls(&base, "game").is_err());
+        fs::remove_file(base.join("host-dlls")).expect("unlink root");
+        fs::remove_dir_all(&outside).expect("rm outside");
+
+        // Symlinked DLL file inside host-dlls/i386.
+        fs::create_dir_all(base.join("host-dlls/i386")).expect("mkdir i386");
+        let target = temp_base("hostdlls-filetarget");
+        fs::write(&target, b"x").expect("write target");
+        std::os::unix::fs::symlink(&target, base.join("host-dlls/i386/mfc42.dll")).expect("link");
+        assert!(provision_host_dlls(&base, "game").is_err());
+        fs::remove_file(base.join("host-dlls/i386/mfc42.dll")).expect("unlink dll");
+        fs::write(base.join("host-dlls/i386/mfc42.dll"), b"x").expect("write real");
+
+        // Symlinked destination component inside the profile.
+        let outside_dir = temp_base("hostdlls-dstdir");
+        fs::create_dir_all(&outside_dir).expect("mkdir outside dir");
+        let windows = prof.join("home/proton-compat/pfx/drive_c/windows");
+        fs::create_dir_all(&windows).expect("mkdir windows");
+        std::os::unix::fs::symlink(&outside_dir, windows.join("syswow64")).expect("link dir");
+        assert!(provision_host_dlls(&base, "game").is_err());
+        assert!(!outside_dir.join("mfc42.dll").exists());
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&outside_dir);
+        let _ = fs::remove_file(&target);
+    }
+
+    #[test]
     fn list_profiles_ignores_symlinks() {
         let base = temp_base("list");
         ensure_profile(&base, "alpha").expect("ensure alpha");
@@ -2985,6 +3335,7 @@ mod tests {
         let checks = doctor(&base, &host());
         assert!(!checks.is_empty());
         assert!(checks.iter().any(|c| c.name == "bwrap"));
+        assert!(checks.iter().any(|c| c.name == "native host DLLs"));
         assert!(
             checks.iter().all(|c| c.ok || !c.fix.is_empty()),
             "every failure names a fix"

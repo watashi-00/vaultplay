@@ -108,6 +108,23 @@ pub fn start_run(ui: &AppWindow, state: &mut AppState, entry_id: &str, kind: Run
         show_error(ui, state, "the executor produced an empty command");
         return;
     }
+    let mut dll_note: Option<String> = None;
+    if request.proton {
+        match vaultplay_exec::provision_host_dlls(&state.base, &entry.profile) {
+            Ok(dlls) if !dlls.is_empty() => {
+                dll_note = Some(format!(
+                    "provisioned native host DLL(s): {}",
+                    dlls.join(", ")
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                show_error(ui, state, &format!("{e}"));
+                refresh_detail(ui, state, false);
+                return;
+            }
+        }
+    }
 
     // Pre-install snapshot so detection can diff afterwards. Persist
     // it (a discarded snapshot would diff against stale state) and
@@ -152,6 +169,9 @@ pub fn start_run(ui: &AppWindow, state: &mut AppState, entry_id: &str, kind: Run
     }
     if let Some(warning) = &snapshot_warning {
         header.push(format!("warning: {warning}"));
+    }
+    if let Some(note) = &dll_note {
+        header.push(note.clone());
     }
     state
         .logs

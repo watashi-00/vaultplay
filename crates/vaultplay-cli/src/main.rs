@@ -13,8 +13,8 @@ use std::process::{exit, Command};
 use vaultplay_core::{Bind, RunRequest};
 use vaultplay_exec::{
     base_dir, build_command, doctor, doctor_exit_code, ensure_profile, list_profiles, lock_profile,
-    profile_dir, remove_profile, running_scopes, validate_spawn_paths, ExecOptions, FsProbe,
-    HostEnv,
+    profile_dir, provision_host_dlls, remove_profile, running_scopes, validate_spawn_paths,
+    ExecOptions, FsProbe, HostEnv,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -69,6 +69,10 @@ Run/shell options:
                   compatibilitytools.d / steamapps/common, or
                   $SANDBOX_PROTON_DIR). An invalid explicit value is an
                   error, never a silent fallback.
+                  Native Windows DLLs placed in
+                  ~/.local/share/sandbox-manager/host-dlls/{i386,x86_64}
+                  are copied into every profile's prefix (syswow64 /
+                  system32) before each Proton run.
   --bind SRC:DST[:ro|rw]
                   extra bind mount; SRC must be absolute, DST absolute
                   inside the sandbox and may not shadow protected paths.
@@ -413,6 +417,17 @@ fn cmd_run(args: &[String], shell: bool) -> i32 {
     // skeleton exists, immediately before spawning.
     if let Err(e) = validate_spawn_paths(&base, &req) {
         die(&e.to_string());
+    }
+    if req.proton {
+        match provision_host_dlls(&base, &opts.name) {
+            Ok(dlls) if !dlls.is_empty() => eprintln!(
+                "sandbox: provisioned native DLL(s) into profile {}: {}",
+                opts.name,
+                dlls.join(", ")
+            ),
+            Ok(_) => {}
+            Err(e) => die(&e.to_string()),
+        }
     }
 
     let (program, rest) = match built.argv.split_first() {

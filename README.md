@@ -139,6 +139,21 @@ system, home, runtime or Proton paths, validated by path components.
 A profile cannot be removed while its sandbox scope is running, and
 removal fails closed if that cannot be verified.
 
+## Native Windows DLLs
+
+Some installers and games need native Windows runtime DLLs that Wine
+does not ship (for example `mfc42.dll` for Inno Setup skins). Put 32-bit
+DLLs in `~/.local/share/sandbox-manager/host-dlls/i386/` and 64-bit DLLs
+in `~/.local/share/sandbox-manager/host-dlls/x86_64/`. Before every
+Proton run they are copied into that profile's prefix —
+`drive_c/windows/syswow64` and `drive_c/windows/system32` respectively.
+Only regular `.dll` files are copied; symlinks in `host-dlls` or in the
+destination profile are refused, and destination names that already
+exist as Wine builtin links are replaced by the native copy. Changed
+sources overwrite the prefix copy; removing a file from `host-dlls` does
+not delete copies already inside a prefix. `sandbox doctor` reports how
+many DLLs are provisioned.
+
 ## Data
 
 The library lives in `~/.local/share/sandbox-manager/library.json`
