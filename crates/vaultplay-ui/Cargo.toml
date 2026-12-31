@@ -1,0 +1,32 @@
+[package]
+name = "vaultplay-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vaultplay"
+path = "src/main.rs"
+
+[dependencies]
+vaultplay-core = { path = "../vaultplay-core" }
+vaultplay-exec = { path = "../vaultplay-exec" }
+slint = { version = "1.19", default-features = false, features = [
+    "std",
+    "backend-winit",
+    "renderer-femtovg",
+    "renderer-software",
+    "accessibility",
+    "compat-1-2",
+] }
+rfd = "0.17"
+# Cover decoding, including .ico icons Slint cannot load from path.
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+    "webp",
+    "ico",
+] }
+
+[build-dependencies]
+slint-build = "1.19"

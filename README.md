@@ -2,7 +2,8 @@
 
 **Play isolated. Stay in control.**
 
-VaultPlay is an isolated game library for Linux. Add a Windows game or
+VaultPlay is an isolated game library for Linux, written in Rust with a
+native [Slint](https://slint.dev) interface. Add a Windows game or
 `setup.exe`, install it through Proton inside its own sandbox profile,
 and launch it from the library afterwards — with the network off, your
 real home folder invisible, and hard CPU/RAM caps from a dedicated
@@ -10,30 +11,26 @@ cgroup.
 
 ![VaultPlay library](docs/screenshot.png)
 
-## Why
-
-Running an untrusted installer or game binary on your main system gives
-it your browser profile, SSH keys, documents and network. VaultPlay
-gives each game the opposite: a private home, a private Wine prefix,
-no network unless you turn it on, and resource limits the kernel
-enforces. The game gets a display, GPU, audio and a controller — and
-nothing else.
-
 ## Features
 
-- **Game library** with profiles (Default, Gaming, Work, Research, or
-  your own), categories, search, sorting and grid/list views.
-- **One-click install**: pick a `setup.exe`; it runs through Proton in
-  the game's isolated profile. When the installer finishes, the game
-  executable is detected automatically and saved to the library.
-- **Real cover art**: exact-title Steam capsule lookup first, then the
-  icon embedded in the executable, then an elegant black-and-white
-  gear placeholder. You can also pick a cover manually.
+- **Game library** with grouping profiles, categories, search across
+  profiles, sorting, grid/list views and drag-and-drop add.
+- **Install flow**: pick a `setup.exe`; it runs through Proton in the
+  game's isolated profile. When the installer finishes successfully,
+  the game executable is detected and saved to the library (you choose
+  when several candidates are found).
+- **Cover art**: your own image first, then art next to the executable,
+  then the icon embedded in the executable, then a placeholder. Steam
+  capsule lookup is available as an opt-in setting, off by default —
+  while it is off, nothing is sent anywhere.
 - **Per-game sandbox settings**: network on/off, write access to the
-  game folder, CPU and RAM cgroup limits, profile and category.
-- **Playtime and recent activity** tracked per game.
+  game folder, CPU and RAM cgroup limits, grouping profile and
+  category, with visible validation.
+- **Busy state with Stop**, streaming execution log, playtime credited
+  while the game runs.
 - **CLI included**: the same isolation engine is available as the
   `sandbox` command for arbitrary untrusted binaries.
+- **Keyboard-complete UI** with visible focus and accessible labels.
 
 ## How isolation works
 
@@ -42,7 +39,7 @@ Two layers, no daemon:
 1. **cgroup v2** via `systemd-run --user --scope` — every run gets its
    own scope with `CPUQuota`, `MemoryMax`, `MemorySwapMax=0` and
    `TasksMax` (pids). Inspect live runs with `systemd-cgtop`.
-2. **bubblewrap** namespaces — user/mount/pid/ipc/uts, a network
+2. **bubblewrap** namespaces — user/mount/pid/ipc/uts/cgroup, a network
    namespace with no connectivity by default, read-only system
    directories, fresh `/proc`, `/dev` and `/tmp`, all capabilities
    dropped.
@@ -52,32 +49,58 @@ The real home is never mounted. Each game keeps its own `home/` and
 mounted as `/home/sandbox` and `/work`. Proton runs with its prefix
 inside the profile, the game folder mounted read-only at
 `/work/steamapps/common/game` (the layout Proton's game-drive
-validation expects), GPU via `/dev/dri` + NVIDIA nodes, Wayland/X11
-display, PipeWire/Pulse audio and joystick devices only — never raw
+validation expects), GPU render nodes only, one display transport
+(the single X11 socket with its cookie, or the Wayland socket — never
+both), one audio socket (Pulse preferred, else PipeWire)
+and joystick devices only — never raw
 keyboard/mouse evdev, never the session D-Bus.
 
-This is defense in depth, not a virtual machine: the guest shares the
-host kernel, the display socket can see other X11 windows, and audio
-exposes the sound server. For actively hostile code, a VM is still
+Honest limits: this is defense in depth, not a virtual machine. The
+guest shares the host kernel. An X11 client can observe and inject
+input into other X11 windows. The audio sockets can capture the
+microphone and monitor other sources, not just play sound. Turning
+the network on shares the host network namespace, including localhost
+services and your LAN. For actively hostile code, a VM is still
 stronger.
+
+Adding a game whose folder is a generic location (`~/Downloads`,
+`~/Desktop`, Documents, Pictures, …) asks for explicit confirmation
+naming the folder that will be exposed to the sandbox, because the
+whole folder is mounted, not just the `.exe`. The filesystem root
+and your home folder itself can never be exposed, confirmation or
+not; the guard is re-checked on every install/play, including for
+entries added by older versions.
 
 ## Requirements
 
 - Linux with systemd (user scopes + cgroup v2) and bubblewrap (`bwrap`)
-- Python 3 with PyGObject / GTK 4 for the GUI
-- Proton (auto-discovered from Steam's `compatibilitytools.d`, or set
-  `--proton-dir` / `$SANDBOX_PROTON_DIR`)
+- Proton for Windows games (auto-discovered from Steam's
+  `compatibilitytools.d`, or set `--proton-dir` / `$SANDBOX_PROTON_DIR`)
+- Runtime libraries: fontconfig, libxkbcommon, Wayland client, OpenGL
+- `curl` only if you enable the opt-in Steam cover lookup
+
+`sandbox doctor` checks each prerequisite and names the fix for
+anything missing, without creating profiles or changing state.
 
 ## Install
 
+From a release `.deb`:
+
 ```bash
-git clone <this-repo> vaultplay
-cd vaultplay
-install -Dm755 sandbox    ~/.local/bin/sandbox
-install -Dm755 vaultplay  ~/.local/bin/vaultplay
-install -Dm644 sandbox_library.py ~/.local/bin/sandbox_library.py
-install -Dm644 vaultplay.desktop ~/.local/share/applications/vaultplay.desktop
+sudo apt install ./vaultplay_0.2.0_amd64.deb
 ```
+
+From source (Rust stable; build dependencies on Debian/Ubuntu:
+`libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev
+libgl1-mesa-dev`):
+
+```bash
+cargo build --workspace --release
+./install.sh
+sandbox doctor
+```
+
+Build the `.deb` with `packaging/build-deb.sh` after the release build.
 
 ## Usage
 
@@ -87,9 +110,10 @@ GUI:
 vaultplay
 ```
 
-Add a game or setup with **＋**, click **Install (setup)**, and the
-detected executable is saved for **▶ Play**. Network is off by default;
-toggle it per game on the game's page.
+Add a game or setup with **+ Add** (or drop `.exe` files on the
+library), open it, click **Install**, and the detected executable is
+saved for **Play**. Network is off by default; toggle it per game on
+the game's page.
 
 CLI:
 
@@ -105,40 +129,43 @@ sandbox doctor
 ```
 
 Useful flags: `--cpu 400%`, `--mem 8G`, `--pids 1024`, `--net`
-(opt-in, with a warning), `--gui`, `--audio`, `--input`, `--proton`,
-`--bind SRC:DST[:ro|rw]`, `--env KEY=VALUE`, `--print-cmd`. CPU/RAM
-limits are validated before a profile is created. Bind destinations
-cannot shadow protected system, home, runtime or Proton paths, and
-`--env` cannot replace the sandbox home, PATH, loader or Proton
-variables. A profile cannot be removed while its sandbox scope is
-running.
+(host network namespace, with a warning), `--gui`, `--audio`,
+`--input`, `--proton`, `--bind SRC:DST[:ro|rw]`,
+`--mount SRC DST ro|rw` (for paths containing `:`),
+`--env KEY=VALUE` (allowlisted keys only), `--print-cmd` (pure, creates
+nothing), `--version`. Defaults are 200%/4G/512 without Proton and
+400%/8G/1024 with it. Bind destinations cannot shadow protected
+system, home, runtime or Proton paths, validated by path components.
+A profile cannot be removed while its sandbox scope is running, and
+removal fails closed if that cannot be verified.
 
-The library JSON is written atomically with private permissions. If
-it is damaged or malformed, VaultPlay moves it aside as
-`library.json.corrupt-<timestamp>` instead of silently overwriting it
-on the next save.
+## Data
 
-## Cover art lookup
+The library lives in `~/.local/share/sandbox-manager/library.json`
+(schema v2; v1 libraries migrate in place). Writes are atomic with
+private permissions and protected by a lock; a library changed on disk
+by another instance is reported instead of silently overwritten.
+Damaged entries are quarantined individually with a visible notice;
+a fully corrupt file is moved aside as
+`library.json.corrupt-<timestamp>` instead of being overwritten.
 
-When a game has no local cover, VaultPlay queries the public Steam
-store search with the game's name and downloads the capsule art only on
-an exact title match (a wrong edition is worse than no cover). If that
-fails, the icon embedded in the executable is extracted with a pure
-PE resource parser — the binary is read, never executed. Results are
-cached under `~/.local/share/sandbox-manager/covers/` and retried at
-most once a week.
-
-## Tests
+## Development
 
 ```bash
-python3 tests/test_library.py   # library, profiles, cover lookup, icon parser
-python3 tests/test_sandbox.py   # isolation: home, network, cgroup limits
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
-## Layout
+The isolation integration tests use a throwaway home/profile and skip
+with a named reason when the host has no systemd user bus or bubblewrap.
+Visual fixture: `tests/visual/make-fixture.py <dir> [count]` seeds a
+deterministic library; baselines live in `tests/visual/baseline/`.
+Design and audit history: `docs/rust-rewrite-spec.md`,
+`docs/quality-audit-2026-12-31.md`, `docs/audit-disposition.md`.
 
-- `vaultplay` — GTK 4 library GUI (English, restrained black-and-white theme)
-- `sandbox` — isolation CLI (cgroup + bubblewrap + Proton)
-- `sandbox_library.py` — library model, install/play commands,
-  post-setup executable detection, cover lookup, PE icon extraction
-- `tests/` — unit and isolation tests
+## License
+
+MIT for VaultPlay code; see [LICENSE](LICENSE). The interface is built
+with Slint under its royalty-free desktop license, with attribution in
+the About dialog.

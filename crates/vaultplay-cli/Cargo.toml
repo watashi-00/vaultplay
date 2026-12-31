@@ -1,0 +1,13 @@
+[package]
+name = "vaultplay-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sandbox"
+path = "src/main.rs"
+
+[dependencies]
+vaultplay-core = { path = "../vaultplay-core" }
+vaultplay-exec = { path = "../vaultplay-exec" }

@@ -1,0 +1,9 @@
+[package]
+name = "vaultplay-exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vaultplay-core = { path = "../vaultplay-core" }
+thiserror.workspace = true

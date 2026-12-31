@@ -1,0 +1,2863 @@
+// VaultPlay main window. Flat dark design: #121212 background, gray
+// surfaces, white primary action, red only for destructive actions.
+// No gradients, no glow, no decorative shadows.
+
+import { LineEdit, ComboBox, ListView, ScrollView, TextEdit, AboutSlint, Palette } from "std-widgets.slint";
+
+export global Theme {
+    out property <color> bg: #121212;
+    out property <color> surface: #1a1a1a;
+    out property <color> surface-2: #222222;
+    out property <color> surface-3: #2c2c2c;
+    out property <color> border: #333333;
+    out property <color> text: #f2f2f2;
+    out property <color> muted: #a8a8a8;
+    out property <color> faint: #9a9a9a; // >=4.5:1 on #121212 at 12px
+    out property <color> primary: #ffffff;
+    out property <color> on-primary: #000000;
+    out property <color> danger: #e5484d;
+    out property <color> danger-bg: #2a1517;
+    out property <color> ok: #46a758;
+    out property <color> warn: #f5b544;
+}
+
+export struct ProfileItem {
+    id: string,
+    name: string,
+    description: string,
+    count: int,
+    active: bool,
+    is-new: bool,
+}
+
+export struct ProfileRow {
+    items: [ProfileItem],
+}
+
+export struct CardItem {
+    id: string,
+    name: string,
+    status: string,
+    meta: string,
+    playtime: string,
+    cover: image,
+    has-cover: bool,
+    running: bool,
+    selected: bool,
+}
+
+export struct CardRow {
+    cards: [CardItem],
+}
+
+export struct DoctorItem {
+    name: string,
+    ok: bool,
+    detail: string,
+    fix: string,
+}
+
+export struct CandidateItem {
+    label: string,
+    detail: string,
+    selected: bool,
+}
+
+// Flat button with visible keyboard focus. Used for every action so Tab
+// reaches primaries and Enter/Space always work.
+component Btn inherits FocusScope {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> flat: false;
+    in property <bool> btn-enabled: true;
+    in property <string> tooltip: "";
+    in property <string> a11y-label: "";
+    in property <int> focus-slot: -1;
+    callback clicked();
+    callback focused(int);
+    changed has-focus => {
+        if (root.has-focus && root.focus-slot >= 0) {
+            root.focused(root.focus-slot);
+        }
+    }
+    // Focus trap / restore plumbing: when focus-active is true and
+    // focus-token changes (or at creation), this element takes focus.
+    in property <bool> focus-active: false;
+    in property <int> focus-token: 0;
+    changed focus-token => {
+        if (root.focus-active) {
+            root.focus();
+        }
+    }
+    init => {
+        if (root.focus-active) {
+            root.focus();
+        }
+    }
+
+    height: 36px;
+    accessible-role: button;
+    accessible-label: root.a11y-label != "" ? root.a11y-label
+        : (root.text != "" ? root.text : root.tooltip);
+    enabled: root.btn-enabled;
+
+    key-pressed(event) => {
+        if (event.text == Key.Return) {
+            if (root.btn-enabled) {
+                root.clicked();
+            }
+            return accept;
+        }
+        if (event.text == " ") {
+            // Activate on release so a held Space cannot repeat.
+            return accept;
+        }
+        return reject;
+    }
+    key-released(event) => {
+        if (event.text == " " && root.btn-enabled) {
+            root.clicked();
+            return accept;
+        }
+        return reject;
+    }
+
+    rect := Rectangle {
+        border-radius: 8px;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus ? #ffffff
+            : (root.danger ? Theme.danger
+            : (root.flat ? transparent : Theme.border));
+        background: root.primary ? (touch.has-hover && root.btn-enabled ? #e6e6e6 : Theme.primary)
+            : (root.danger ? (touch.has-hover && root.btn-enabled ? #3a1a1d : Theme.danger-bg)
+            : (touch.has-hover && root.btn-enabled ? Theme.surface-3
+            : (root.flat ? transparent : Theme.surface-2)));
+        opacity: root.btn-enabled ? 1.0 : 0.45;
+
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            spacing: 8px;
+            alignment: center;
+            if root.has-icon: VerticalLayout {
+                alignment: center;
+                Image {
+                    source: root.icon;
+                    width: 16px;
+                    height: 16px;
+                    colorize: root.primary ? Theme.on-primary
+                        : (root.danger ? Theme.danger : Theme.text);
+                }
+            }
+            if root.text != "": VerticalLayout {
+                alignment: center;
+                Text {
+                    text: root.text;
+                    color: root.primary ? Theme.on-primary
+                        : (root.danger ? Theme.danger : Theme.text);
+                    font-size: 14px;
+                    font-weight: root.primary ? 700 : 500;
+                    overflow: elide;
+                }
+            }
+        }
+
+        touch := TouchArea {
+            enabled: root.btn-enabled;
+            mouse-cursor: root.btn-enabled ? pointer : default;
+            clicked => { root.clicked(); }
+        }
+    }
+
+    if root.tooltip != "" && touch.has-hover: Rectangle {
+        x: (root.width - self.width) / 2;
+        y: -34px;
+        width: tip-text.preferred-width + 16px;
+        height: 26px;
+        background: Theme.surface-3;
+        border-color: Theme.border;
+        border-width: 1px;
+        border-radius: 6px;
+        tip-text := Text {
+            text: root.tooltip;
+            color: Theme.text;
+            font-size: 12px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Selectable chip (categories, sort is a combo, view toggle uses Btn).
+component Chip inherits FocusScope {
+    in property <string> text;
+    in property <bool> selected: false;
+    in property <bool> chip-enabled: true;
+    callback clicked();
+    callback arrow(int);
+    // Focus trap / restore plumbing: when focus-active is true and
+    // focus-token changes (or at creation), this element takes focus.
+    in property <bool> focus-active: false;
+    in property <int> focus-token: 0;
+    changed focus-token => {
+        if (root.focus-active) {
+            root.focus();
+        }
+    }
+    init => {
+        if (root.focus-active) {
+            root.focus();
+        }
+    }
+
+    height: 32px;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+    enabled: root.chip-enabled;
+    opacity: root.chip-enabled ? 1.0 : 0.45;
+
+    key-pressed(event) => {
+        if (event.text == Key.Return) {
+            if (root.chip-enabled) {
+                root.clicked();
+            }
+            return accept;
+        }
+        if (event.text == " ") {
+            return accept;
+        }
+        if (event.text == Key.LeftArrow) {
+            root.arrow(-1);
+            return accept;
+        }
+        if (event.text == Key.RightArrow) {
+            root.arrow(1);
+            return accept;
+        }
+        return reject;
+    }
+    key-released(event) => {
+        if (event.text == " " && root.chip-enabled) {
+            root.clicked();
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        border-radius: 16px;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus ? #ffffff
+            : (root.selected ? #ffffff : Theme.border);
+        background: root.selected ? Theme.primary
+            : (touch.has-hover ? Theme.surface-3 : Theme.surface-2);
+        Text {
+            text: root.text;
+            color: root.selected ? Theme.on-primary : Theme.text;
+            font-size: 13px;
+            font-weight: root.selected ? 700 : 500;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        touch := TouchArea {
+            enabled: root.chip-enabled;
+            mouse-cursor: root.chip-enabled ? pointer : default;
+            clicked => { root.clicked(); }
+        }
+    }
+}
+
+// Label + switch row. The whole row is the checkbox for assistive tech.
+component ToggleRow inherits FocusScope {
+    in property <string> label;
+    in property <string> hint: "";
+    in property <bool> checked: false;
+    in property <bool> row-enabled: true;
+    callback toggled(bool);
+    // Focus trap / restore plumbing: when focus-active is true and
+    // focus-token changes (or at creation), this element takes focus.
+    in property <bool> focus-active: false;
+    in property <int> focus-token: 0;
+    changed focus-token => {
+        if (root.focus-active) {
+            root.focus();
+        }
+    }
+    init => {
+        if (root.focus-active) {
+            root.focus();
+        }
+    }
+
+    height: root.hint == "" ? 36px : 52px;
+    accessible-role: checkbox;
+    accessible-label: root.hint == "" ? root.label : root.label + ". " + root.hint;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    enabled: root.row-enabled;
+
+    key-pressed(event) => {
+        if (event.text == Key.Return) {
+            if (root.row-enabled) {
+                root.toggled(!root.checked);
+            }
+            return accept;
+        }
+        if (event.text == " ") {
+            return accept;
+        }
+        return reject;
+    }
+    key-released(event) => {
+        if (event.text == " " && root.row-enabled) {
+            root.toggled(!root.checked);
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        border-radius: 8px;
+        border-width: root.has-focus ? 2px : 0px;
+        border-color: #ffffff;
+        background: touch.has-hover && root.row-enabled ? Theme.surface-2 : transparent;
+        opacity: root.row-enabled ? 1.0 : 0.45;
+
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            spacing: 12px;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Text {
+                    text: root.label;
+                    color: Theme.text;
+                    font-size: 14px;
+                    overflow: elide;
+                }
+                if root.hint != "": Text {
+                    text: root.hint;
+                    color: Theme.muted;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 44px;
+                    height: 24px;
+                    border-radius: 12px;
+                    background: root.checked ? Theme.primary : Theme.surface-3;
+                    border-width: 1px;
+                    border-color: root.checked ? #ffffff : Theme.border;
+                    Rectangle {
+                        x: root.checked ? 22px : 2px;
+                        y: 2px;
+                        width: 18px;
+                        height: 18px;
+                        border-radius: 9px;
+                        background: root.checked ? #000000 : Theme.muted;
+                    }
+                }
+            }
+        }
+        touch := TouchArea {
+            enabled: root.row-enabled;
+            mouse-cursor: root.row-enabled ? pointer : default;
+            clicked => { root.toggled(!root.checked); }
+        }
+    }
+}
+
+// Checkbox row used for explicit acknowledgements in dialogs.
+component CheckRow inherits FocusScope {
+    in property <string> label;
+    in-out property <bool> checked: false;
+    in property <int> focus-slot: -1;
+    callback focused(int);
+    changed has-focus => {
+        if (root.has-focus && root.focus-slot >= 0) {
+            root.focused(root.focus-slot);
+        }
+    }
+    // Focus trap / restore plumbing: when focus-active is true and
+    // focus-token changes (or at creation), this element takes focus.
+    in property <bool> focus-active: false;
+    in property <int> focus-token: 0;
+    changed focus-token => {
+        if (root.focus-active) {
+            root.focus();
+        }
+    }
+    init => {
+        if (root.focus-active) {
+            root.focus();
+        }
+    }
+
+    height: 36px;
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+
+    key-pressed(event) => {
+        if (event.text == Key.Return) {
+            root.checked = !root.checked;
+            return accept;
+        }
+        if (event.text == " ") {
+            return accept;
+        }
+        return reject;
+    }
+    key-released(event) => {
+        if (event.text == " ") {
+            root.checked = !root.checked;
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        border-radius: 8px;
+        border-width: root.has-focus ? 2px : 0px;
+        border-color: #ffffff;
+        background: touch.has-hover ? Theme.surface-2 : transparent;
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 20px;
+                    height: 20px;
+                    border-radius: 5px;
+                    background: root.checked ? Theme.primary : Theme.surface-2;
+                    border-width: 1px;
+                    border-color: root.checked ? #ffffff : Theme.border;
+                    if root.checked: Image {
+                        source: @image-url("../assets/check.svg");
+                        width: 14px;
+                        height: 14px;
+                        x: 3px;
+                        y: 3px;
+                        colorize: #000000;
+                    }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Text {
+                    text: root.label;
+                    color: Theme.text;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.checked = !root.checked; }
+        }
+    }
+}
+
+component SectionTitle inherits Text {
+    color: Theme.text;
+    font-size: 16px;
+    font-weight: 700;
+}
+
+component FieldLabel inherits Text {
+    color: Theme.muted;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+// Small status pill. Text comes from core (Installed / Setup pending /
+// Ready); color only distinguishes pending from playable.
+component StatusChip inherits Rectangle {
+    in property <string> text;
+    in property <bool> running: false;
+    width: label.preferred-width + 18px;
+    height: 22px;
+    border-radius: 11px;
+    background: root.running ? Theme.primary : Theme.surface-3;
+    border-width: 1px;
+    border-color: root.running ? #ffffff : Theme.border;
+    label := Text {
+        text: root.running ? "Running" : root.text;
+        color: root.running ? Theme.on-primary : Theme.muted;
+        font-size: 11px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// One library entry. Grid mode is a cover card; list mode is a wide row.
+// The cover is always contained, never stretched.
+component Card inherits Rectangle {
+    in property <CardItem> item;
+    in property <bool> list-mode: false;
+    callback clicked(string);
+
+    border-radius: 10px;
+    border-width: root.item.selected ? 2px : 1px;
+    border-color: root.item.selected ? #ffffff : Theme.border;
+    background: touch.has-hover ? Theme.surface-2 : Theme.surface;
+    clip: true;
+    accessible-role: button;
+    accessible-label: root.item.name + ", " + root.item.status
+        + (root.item.running ? ", running" : "")
+        + (root.item.selected ? ", selected" : "")
+        + ", " + root.item.meta + ", " + root.item.playtime;
+    accessible-checkable: true;
+    accessible-checked: root.item.selected;
+
+    if !root.list-mode: VerticalLayout {
+        padding: 10px;
+        spacing: 8px;
+        Rectangle {
+            height: 150px;
+            background: Theme.surface-2;
+            border-radius: 6px;
+            clip: true;
+            Image {
+                // Real covers fill the card (crop); the placeholder
+                // icon stays small and centred instead of stretching.
+                width: root.item.has-cover ? parent.width : 64px;
+                height: root.item.has-cover ? parent.height : 64px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                source: root.item.cover;
+                image-fit: root.item.has-cover ? cover : contain;
+            }
+            if root.item.running: Rectangle {
+                x: parent.width - self.width - 8px;
+                y: 8px;
+                width: 64px;
+                height: 22px;
+                border-radius: 11px;
+                background: Theme.primary;
+                Text {
+                    text: "Running";
+                    color: Theme.on-primary;
+                    font-size: 11px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        Text {
+            text: root.item.name;
+            color: Theme.text;
+            font-size: 15px;
+            font-weight: 600;
+            overflow: elide;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            StatusChip {
+                text: root.item.status;
+                running: false;
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Text {
+                    text: root.item.playtime;
+                    color: Theme.faint;
+                    font-size: 12px;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                }
+            }
+        }
+        Text {
+            text: root.item.meta;
+            color: Theme.muted;
+            font-size: 12px;
+            overflow: elide;
+        }
+    }
+
+    if root.list-mode: HorizontalLayout {
+        padding: 10px;
+        spacing: 14px;
+        Rectangle {
+            width: 52px;
+            background: Theme.surface-2;
+            border-radius: 6px;
+            clip: true;
+            Image {
+                width: root.item.has-cover ? parent.width : 28px;
+                height: root.item.has-cover ? parent.height : 28px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                source: root.item.cover;
+                image-fit: contain;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 3px;
+            horizontal-stretch: 1;
+            Text {
+                text: root.item.name;
+                color: Theme.text;
+                font-size: 15px;
+                font-weight: 600;
+                overflow: elide;
+            }
+            Text {
+                text: root.item.meta;
+                color: Theme.muted;
+                font-size: 12px;
+                overflow: elide;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            StatusChip {
+                text: root.item.status;
+                running: root.item.running;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            width: 90px;
+            Text {
+                text: root.item.playtime;
+                color: Theme.faint;
+                font-size: 12px;
+                horizontal-alignment: right;
+                overflow: elide;
+            }
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(root.item.id); }
+    }
+    if touch.has-hover: Rectangle {
+        x: 8px;
+        y: -30px;
+        width: min(parent.width - 16px, tip.preferred-width + 16px);
+        height: 24px;
+        background: Theme.surface-3;
+        border-color: Theme.border;
+        border-width: 1px;
+        border-radius: 6px;
+        tip := Text {
+            text: root.item.name;
+            color: Theme.text;
+            font-size: 12px;
+            overflow: elide;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Grouping-profile chip with its own menu button. The menu button reports
+// the clicked profile id; it never acts on the active profile instead.
+component ProfileChip inherits FocusScope {
+    in property <ProfileItem> item;
+    callback clicked(string);
+    callback menu(string);
+    callback arrow(string, int);
+
+    width: 184px;
+    height: 64px;
+    // Focus trap / restore plumbing: when focus-active is true and
+    // focus-token changes (or at creation), this element takes focus.
+    in property <bool> focus-active: false;
+    in property <int> focus-token: 0;
+    changed focus-token => {
+        if (root.focus-active) {
+            root.focus();
+        }
+    }
+    init => {
+        if (root.focus-active) {
+            root.focus();
+        }
+    }
+
+    accessible-role: button;
+    accessible-label: root.item.is-new ? "New profile"
+        : "Profile " + root.item.name + ", "
+            + (root.item.count == 1 ? "1 item" : root.item.count + " items")
+            + (root.item.active ? ", active" : "")
+            + (root.item.description != "" ? ". " + root.item.description : "");
+    accessible-checkable: true;
+    accessible-checked: root.item.active;
+
+    key-pressed(event) => {
+        if (event.text == Key.Return) {
+            root.clicked(root.item.id);
+            return accept;
+        }
+        if (event.text == " ") {
+            return accept;
+        }
+        if (event.text == Key.LeftArrow) {
+            root.arrow(root.item.id, -1);
+            return accept;
+        }
+        if (event.text == Key.RightArrow) {
+            root.arrow(root.item.id, 1);
+            return accept;
+        }
+        return reject;
+    }
+    key-released(event) => {
+        if (event.text == " ") {
+            root.clicked(root.item.id);
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        border-radius: 10px;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus ? #ffffff
+            : (root.item.active ? #ffffff : Theme.border);
+        background: root.item.active ? Theme.surface-3
+            : (touch.has-hover ? Theme.surface-2 : Theme.surface);
+
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 6px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 6px;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                spacing: 2px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    if root.item.is-new: Image {
+                        source: @image-url("../assets/plus.svg");
+                        width: 15px;
+                        height: 15px;
+                        colorize: Theme.text;
+                    }
+                    Text {
+                        text: root.item.name;
+                        color: Theme.text;
+                        font-size: 14px;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+                }
+                Text {
+                    text: root.item.is-new ? "Create a grouping"
+                        : ((root.item.count == 1 ? "1 item"
+                            : root.item.count + " items")
+                            + (root.item.description != ""
+                                ? " · " + root.item.description : ""));
+                    color: Theme.muted;
+                    font-size: 12px;
+                    overflow: elide;
+                }
+            }
+            if !root.item.is-new: VerticalLayout {
+                alignment: center;
+                Btn {
+                    width: 32px;
+                    height: 32px;
+                    flat: true;
+                    has-icon: true;
+                    icon: @image-url("../assets/dots.svg");
+                    tooltip: "Profile actions";
+                    a11y-label: "Actions for profile " + root.item.name;
+                    clicked => { root.menu(root.item.id); }
+                }
+            }
+        }
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            // Leave the menu button area to the button itself.
+            width: root.item.is-new ? parent.width : parent.width - 44px;
+            clicked => { root.clicked(root.item.id); }
+        }
+        if touch.has-hover && !root.item.is-new: Rectangle {
+            x: 0px;
+            y: -34px;
+            width: min(280px, chip-tip.preferred-width + 16px);
+            height: 26px;
+            background: Theme.surface-3;
+            border-color: Theme.border;
+            border-width: 1px;
+            border-radius: 6px;
+            chip-tip := Text {
+                text: root.item.description != ""
+                    ? root.item.name + " — " + root.item.description
+                    : root.item.name;
+                color: Theme.text;
+                font-size: 12px;
+                overflow: elide;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+component NavItem inherits FocusScope {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: 42px;
+    // Focus trap / restore plumbing: when focus-active is true and
+    // focus-token changes (or at creation), this element takes focus.
+    in property <bool> focus-active: false;
+    in property <int> focus-token: 0;
+    changed focus-token => {
+        if (root.focus-active) {
+            root.focus();
+        }
+    }
+    init => {
+        if (root.focus-active) {
+            root.focus();
+        }
+    }
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+
+    key-pressed(event) => {
+        if (event.text == Key.Return) {
+            root.clicked();
+            return accept;
+        }
+        if (event.text == " ") {
+            return accept;
+        }
+        return reject;
+    }
+    key-released(event) => {
+        if (event.text == " ") {
+            root.clicked();
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        border-radius: 8px;
+        border-width: root.has-focus ? 2px : 0px;
+        border-color: #ffffff;
+        background: root.selected ? Theme.surface-3
+            : (touch.has-hover ? Theme.surface-2 : transparent);
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Image {
+                    source: root.icon;
+                    width: 18px;
+                    height: 18px;
+                    colorize: root.selected ? #ffffff : Theme.muted;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Text {
+                    text: root.text;
+                    color: root.selected ? Theme.text : Theme.muted;
+                    font-size: 14px;
+                    font-weight: root.selected ? 700 : 500;
+                }
+            }
+        }
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.clicked(); }
+        }
+    }
+}
+
+component MetaRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    spacing: 12px;
+    Text {
+        text: root.label;
+        color: Theme.faint;
+        font-size: 13px;
+        width: 150px;
+    }
+    Text {
+        text: root.value;
+        color: Theme.text;
+        font-size: 13px;
+        wrap: word-wrap;
+        horizontal-stretch: 1;
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "VaultPlay";
+    icon: @image-url("../assets/gamepad.svg");
+    preferred-width: 1280px;
+    preferred-height: 800px;
+    min-width: 1024px;
+    min-height: 640px;
+    background: Theme.bg;
+
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+    }
+
+    // --- state pushed from Rust ---
+    in property <string> version: "";
+    in property <int> page: 0; // 0 library, 1 detail, 2 settings
+    in property <string> banner: "";
+    in property <bool> banner-error: true;
+    in property <int> banner-more: 0;
+    in property <string> doctor-summary: "Doctor: not checked";
+    in property <bool> doctor-ok: false;
+    in property <int> doctor-state: 0; // 0 unknown/checking, 1 ok, 2 issues
+    in property <int> dlg-focus-index: 6;
+    in property <int> dlg-focus-token: 0;
+    in property <int> restore-focus-target: 1;
+    in property <int> restore-focus-token: 0;
+    in property <string> chip-focus-id: "";
+    in property <int> chip-focus-token: 0;
+    in property <int> cat-focus-index: -1;
+    in property <int> cat-focus-token: 0;
+    in-out property <length> grid-viewport-y: 0px;
+    in-out property <float> grid-visible-height: 0;
+
+    in property <[ProfileRow]> profile-rows;
+    in property <[string]> categories;
+    in-out property <int> category-index: 0;
+    in-out property <int> sort-index: 0;
+    in-out property <bool> view-list: false;
+    in-out property <string> search-text: "";
+    in property <[CardRow]> rows;
+    in property <int> empty-kind: 0; // 0 none, 1 empty library, 2 no matches
+    in property <int> result-count: 0;
+    in property <bool> searching: false;
+
+    // detail
+    in property <string> d-name: "";
+    in property <string> d-status: "";
+    in property <image> d-cover;
+    in property <bool> d-has-cover: false;
+    in property <string> d-source: "";
+    in property <string> d-isolated: "";
+    in property <string> d-exe: "";
+    in property <string> d-last: "";
+    in property <string> d-playtime: "";
+    in property <string> d-grouping: "";
+    in property <string> d-primary: "Play";
+    in property <bool> d-primary-enabled: false;
+    in property <bool> d-primary-install: false;
+    in property <string> d-hint: "";
+    in property <bool> d-can-clear: false;
+    in property <bool> d-running: false;
+    in property <bool> d-removing: false;
+    in property <bool> busy: false;
+    in property <bool> stopping: false;
+    in property <string> busy-label: "";
+    in property <string> log-text: "";
+    in property <string> log-title: "Execution log";
+    in-out property <bool> log-expanded: false;
+    in-out property <bool> log-autoscroll: true;
+    in property <int> log-count: 0;
+
+    // per-game sandbox panel
+    in property <[string]> profile-names;
+    in property <[string]> category-names;
+    in-out property <int> sb-profile-index: 0;
+    in-out property <int> sb-category-index: 0;
+    in property <bool> sb-net: false;
+    in property <bool> sb-write: false;
+    in-out property <string> sb-cpu: "";
+    in-out property <string> sb-mem: "";
+    in property <string> sb-error: "";
+    in property <string> sb-cpu-error: "";
+    in property <string> sb-mem-error: "";
+    in property <bool> sb-saved: false;
+
+    // settings
+    in property <bool> set-net: false;
+    in-out property <string> set-cpu: "";
+    in-out property <string> set-mem: "";
+    in property <string> set-error: "";
+    in property <string> set-cpu-error: "";
+    in property <string> set-mem-error: "";
+    in property <bool> set-saved: false;
+    in property <bool> steam-covers: false;
+    in property <[DoctorItem]> doctor;
+    in property <bool> doctor-loading: false;
+
+    // dialog overlay; kind 0 = none. 1 add, 2 new profile, 3 rename,
+    // 4 delete profile, 5 manage profile, 6 remove game, 7 network on,
+    // 8 executable chooser, 9 message, 10 close while running,
+    // 11 profile menu, 12 about.
+    in property <int> dialog-kind: 0;
+    in property <string> dlg-title: "";
+    in property <string> dlg-body: "";
+    in-out property <string> dlg-name: "";
+    in-out property <string> dlg-desc: "";
+    in property <string> dlg-path: "";
+    in property <string> dlg-warning: "";
+    in property <string> dlg-confirm: "OK";
+    in property <bool> dlg-danger: false;
+    in property <bool> dlg-confirm-enabled: true;
+    in-out property <bool> dlg-ack: false;
+    in-out property <int> dlg-profile-index: 0;
+    in-out property <int> dlg-category-index: 0;
+    in property <string> dlg-error: "";
+    in property <string> dlg-info: "";
+    in property <bool> dlg-info-warn: false;
+    in property <[CandidateItem]> candidates;
+    in property <string> menu-profile-name: "";
+
+    // --- callbacks into Rust ---
+    callback nav(int);
+    callback add-clicked();
+    callback about-clicked();
+    callback search-edited(string);
+    callback clear-search();
+    callback profile-clicked(string);
+    callback profile-menu(string);
+    callback profile-arrow(string, int);
+    callback category-changed(int);
+    callback category-arrow(int, int);
+    callback dialog-tab(bool);
+    callback dialog-focus-slot(int);
+    callback log-toggled(bool);
+    callback sort-changed(int);
+    callback view-changed(bool);
+    callback card-clicked(string);
+    callback grid-move(int, int);
+    callback grid-activate();
+    callback library-resized(float);
+    callback back();
+    callback primary-action();
+    callback stop-run();
+    callback detect();
+    callback change-cover();
+    callback browse-exe();
+    callback clear-installed();
+    callback remove-game();
+    callback sb-profile-changed(int);
+    callback sb-category-changed(int);
+    callback sb-net-toggled(bool);
+    callback sb-write-toggled(bool);
+    callback sb-limits-edited(string, string);
+    callback sb-limits-commit(string, string);
+    callback set-net-toggled(bool);
+    callback steam-toggled(bool);
+    callback set-limits-edited(string, string);
+    callback set-limits-commit(string, string);
+    callback doctor-refresh();
+    callback doctor-clicked();
+    callback open-url(string);
+    callback dialog-confirm();
+    callback dialog-cancel();
+    callback dialog-enter();
+    callback dialog-menu-action(int);
+    callback dialog-delete-profile();
+    callback dialog-browse();
+    callback candidate-clicked(int);
+    callback dismiss-banner();
+    pure callback can-drop-files(data-transfer) -> bool;
+    callback files-dropped(data-transfer);
+
+    VerticalLayout {
+        // ---------- top bar ----------
+        Rectangle {
+            height: 56px;
+            background: Theme.surface;
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 12px;
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Image {
+                            source: @image-url("../assets/gamepad.svg");
+                            width: 24px;
+                            height: 24px;
+                            colorize: #ffffff;
+                        }
+                        Text {
+                            text: "VaultPlay";
+                            color: Theme.text;
+                            font-size: 18px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                if root.page == 0: VerticalLayout {
+                    alignment: center;
+                    width: 340px;
+                    FocusScope {
+                        property <int> focus-token: root.restore-focus-token;
+                        changed focus-token => {
+                            if (root.restore-focus-target == 0) {
+                                search.focus();
+                            }
+                        }
+                        key-pressed(event) => {
+                            if (event.text == Key.Escape) {
+                                root.clear-search();
+                                return accept;
+                            }
+                            return reject;
+                        }
+                        search := LineEdit {
+                            placeholder-text: "Search name, profile, status, category…";
+                            text <=> root.search-text;
+                            accessible-label: "Search name, profile, status or category in all profiles";
+                            edited(text) => { root.search-edited(text); }
+                        }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Btn {
+                        text: "Add";
+                        has-icon: true;
+                        icon: @image-url("../assets/plus.svg");
+                        primary: true;
+                        width: 96px;
+                        focus-active: root.restore-focus-target == 2;
+                        focus-token: root.restore-focus-token;
+                        clicked => { root.add-clicked(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Btn {
+                        text: "About";
+                        flat: true;
+                        width: 84px;
+                        clicked => { root.about-clicked(); }
+                    }
+                }
+            }
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Theme.border;
+            }
+        }
+
+        HorizontalLayout {
+            // ---------- fixed 240px sidebar ----------
+            Rectangle {
+                width: 240px;
+                background: Theme.surface;
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 6px;
+                    NavItem {
+                        text: "Library";
+                        icon: @image-url("../assets/library.svg");
+                        selected: root.page == 0 || root.page == 1;
+                        clicked => { root.nav(0); }
+                    }
+                    NavItem {
+                        text: "Settings";
+                        icon: @image-url("../assets/settings.svg");
+                        selected: root.page == 2;
+                        focus-active: root.restore-focus-target == 4;
+                        focus-token: root.restore-focus-token;
+                        clicked => { root.nav(2); }
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                    if root.busy: VerticalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: root.busy-label;
+                            color: Theme.text;
+                            font-size: 13px;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                            accessible-role: text;
+                            accessible-label: root.busy-label;
+                        }
+                        Btn {
+                            text: root.stopping ? "Stopping…" : "Stop";
+                            has-icon: true;
+                            icon: @image-url("../assets/stop.svg");
+                            danger: true;
+                            btn-enabled: !root.stopping;
+                            clicked => { root.stop-run(); }
+                        }
+                    }
+                    Rectangle {
+                        height: 1px;
+                        background: Theme.border;
+                    }
+                    Btn {
+                        flat: true;
+                        height: 40px;
+                        has-icon: true;
+                        icon: root.doctor-state == 1
+                            ? @image-url("../assets/check.svg")
+                            : (root.doctor-state == 2
+                                ? @image-url("../assets/alert.svg")
+                                : @image-url("../assets/info.svg"));
+                        text: root.doctor-summary;
+                        tooltip: "Open Doctor in Settings";
+                        clicked => { root.doctor-clicked(); }
+                    }
+                    Text {
+                        text: "VaultPlay " + root.version;
+                        color: Theme.faint;
+                        font-size: 12px;
+                    }
+                }
+                Rectangle {
+                    x: parent.width - 1px;
+                    width: 1px;
+                    background: Theme.border;
+                }
+            }
+
+            // ---------- content ----------
+            Rectangle {
+                horizontal-stretch: 1;
+                background: Theme.bg;
+
+                VerticalLayout {
+                    // banner, visible on whichever screen is current
+                    if root.banner != "": Rectangle {
+                        background: root.banner-error ? Theme.danger-bg : Theme.surface-2;
+                        accessible-role: text;
+                        accessible-label: (root.banner-error ? "Error: " : "")
+                            + root.banner;
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 8px;
+                            padding-top: 8px;
+                            padding-bottom: 8px;
+                            spacing: 10px;
+                            VerticalLayout {
+                                alignment: center;
+                                Image {
+                                    source: root.banner-error
+                                        ? @image-url("../assets/alert.svg")
+                                        : @image-url("../assets/check.svg");
+                                    width: 18px;
+                                    height: 18px;
+                                    colorize: root.banner-error
+                                        ? Theme.danger : Theme.ok;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: root.banner
+                                        + (root.banner-more > 0
+                                            ? "  (+" + root.banner-more + " more)"
+                                            : "");
+                                    color: Theme.text;
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            Btn {
+                                flat: true;
+                                width: 36px;
+                                height: 36px;
+                                has-icon: true;
+                                icon: @image-url("../assets/x.svg");
+                                tooltip: "Dismiss";
+                                clicked => { root.dismiss-banner(); }
+                            }
+                        }
+                        Rectangle {
+                            y: parent.height - 1px;
+                            height: 1px;
+                            background: root.banner-error ? Theme.danger : Theme.border;
+                        }
+                    }
+
+                    // ================= Library =================
+                    if root.page == 0: Rectangle {
+                        vertical-stretch: 1;
+                        changed width => {
+                            root.library-resized(self.width / 1px);
+                        }
+
+                        VerticalLayout {
+                            padding: 24px;
+                            spacing: 16px;
+
+                            HorizontalLayout {
+                                spacing: 12px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    SectionTitle { text: "Profiles"; }
+                                }
+                                if root.searching: VerticalLayout {
+                                    alignment: center;
+                                    Text {
+                                        text: root.result-count == 1
+                                            ? "1 match in all profiles"
+                                            : root.result-count + " matches in all profiles";
+                                        color: Theme.muted;
+                                        font-size: 13px;
+                                    }
+                                }
+                            }
+
+                            // grouping profiles, wrapped rows; the area is
+                            // capped at two rows and scrolls beyond that
+                            // so many profiles cannot squeeze the grid.
+                            ScrollView {
+                                height: root.profile-rows.length <= 1 ? 64px
+                                    : (root.profile-rows.length == 2 ? 140px : 140px);
+                                VerticalLayout {
+                                    width: parent.visible-width;
+                                    spacing: 12px;
+                                    for row in root.profile-rows: HorizontalLayout {
+                                        spacing: 12px;
+                                        alignment: start;
+                                        for item in row.items: ProfileChip {
+                                            item: item;
+                                            focus-active: root.chip-focus-id == item.id;
+                                            focus-token: root.chip-focus-token;
+                                            clicked(id) => { root.profile-clicked(id); }
+                                            menu(id) => { root.profile-menu(id); }
+                                            arrow(id, dir) => { root.profile-arrow(id, dir); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Compact filter row: fits 1024px wide
+                            // (736px content) without overflow.
+                            HorizontalLayout {
+                                spacing: 8px;
+                                for cat[i] in root.categories: Chip {
+                                    text: cat;
+                                    width: 76px;
+                                    selected: root.category-index == i;
+                                    chip-enabled: root.empty-kind != 1;
+                                    focus-active: root.cat-focus-index == i;
+                                    focus-token: root.cat-focus-token;
+                                    clicked => { root.category-changed(i); }
+                                    arrow(dir) => { root.category-arrow(i, dir); }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                ComboBox {
+                                    width: 150px;
+                                    height: 36px;
+                                    enabled: root.empty-kind != 1;
+                                    model: ["Recently Played", "Title A-Z", "Status"];
+                                    current-index <=> root.sort-index;
+                                    accessible-label: "Sort items";
+                                    selected(value) => {
+                                        root.sort-changed(self.current-index);
+                                    }
+                                }
+                                Btn {
+                                    width: 38px;
+                                    height: 36px;
+                                    has-icon: true;
+                                    icon: @image-url("../assets/grid.svg");
+                                    primary: !root.view-list;
+                                    btn-enabled: root.empty-kind != 1;
+                                    tooltip: "Grid view";
+                                    clicked => { root.view-changed(false); }
+                                }
+                                Btn {
+                                    width: 38px;
+                                    height: 36px;
+                                    has-icon: true;
+                                    icon: @image-url("../assets/list.svg");
+                                    primary: root.view-list;
+                                    btn-enabled: root.empty-kind != 1;
+                                    tooltip: "List view";
+                                    clicked => { root.view-changed(true); }
+                                }
+                            }
+
+                            if root.empty-kind == 1: VerticalLayout {
+                                vertical-stretch: 1;
+                                alignment: center;
+                                spacing: 12px;
+                                HorizontalLayout {
+                                    alignment: center;
+                                    Image {
+                                        source: @image-url("../assets/gamepad.svg");
+                                        width: 56px;
+                                        height: 56px;
+                                        colorize: Theme.faint;
+                                    }
+                                }
+                                Text {
+                                    text: "Your library is empty";
+                                    color: Theme.text;
+                                    font-size: 20px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                }
+                                Text {
+                                    text: "Add a Windows game or setup executable. It runs in an isolated profile with your real home invisible; network and limits follow your Settings defaults, shown before each add.";
+                                    color: Theme.muted;
+                                    font-size: 14px;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: center;
+                                }
+                                HorizontalLayout {
+                                    alignment: center;
+                                    Btn {
+                                        text: "Add a game";
+                                        has-icon: true;
+                                        icon: @image-url("../assets/plus.svg");
+                                        primary: true;
+                                        width: 160px;
+                                        clicked => { root.add-clicked(); }
+                                    }
+                                }
+                                Text {
+                                    text: "You can also drop .exe files anywhere on this screen.";
+                                    color: Theme.faint;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                }
+                            }
+
+                            if root.empty-kind == 2: VerticalLayout {
+                                vertical-stretch: 1;
+                                alignment: center;
+                                spacing: 12px;
+                                HorizontalLayout {
+                                    alignment: center;
+                                    Image {
+                                        source: @image-url("../assets/search.svg");
+                                        width: 48px;
+                                        height: 48px;
+                                        colorize: Theme.faint;
+                                    }
+                                }
+                                Text {
+                                    text: "No matches";
+                                    color: Theme.text;
+                                    font-size: 20px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                }
+                                Text {
+                                    text: "Nothing in any profile matches this search and category.";
+                                    color: Theme.muted;
+                                    font-size: 14px;
+                                    horizontal-alignment: center;
+                                }
+                                HorizontalLayout {
+                                    alignment: center;
+                                    Btn {
+                                        text: "Clear search and category";
+                                        width: 210px;
+                                        clicked => { root.clear-search(); }
+                                    }
+                                }
+                            }
+
+                            if root.empty-kind == 3: VerticalLayout {
+                                vertical-stretch: 1;
+                                alignment: center;
+                                spacing: 12px;
+                                HorizontalLayout {
+                                    alignment: center;
+                                    Image {
+                                        source: @image-url("../assets/folder.svg");
+                                        width: 48px;
+                                        height: 48px;
+                                        colorize: Theme.faint;
+                                    }
+                                }
+                                Text {
+                                    text: "Nothing here yet";
+                                    color: Theme.text;
+                                    font-size: 20px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                }
+                                Text {
+                                    text: "No items in this profile and category yet. Add one, or switch profile or category.";
+                                    color: Theme.muted;
+                                    font-size: 14px;
+                                    horizontal-alignment: center;
+                                }
+                                HorizontalLayout {
+                                    alignment: center;
+                                    Btn {
+                                        text: "Add a game";
+                                        has-icon: true;
+                                        icon: @image-url("../assets/plus.svg");
+                                        primary: true;
+                                        width: 160px;
+                                        clicked => { root.add-clicked(); }
+                                    }
+                                }
+                            }
+
+                            if root.empty-kind == 0: grid-scope := FocusScope {
+                                vertical-stretch: 1;
+                                accessible-role: groupbox;
+                                accessible-label: "Library items. Use arrow keys to move the selection and Enter to open.";
+                                property <int> focus-token: root.restore-focus-token;
+                                changed focus-token => {
+                                    if (root.restore-focus-target == 1) {
+                                        self.focus();
+                                    }
+                                }
+                                key-pressed(event) => {
+                                    if (event.text == Key.LeftArrow) {
+                                        root.grid-move(-1, 0);
+                                        return accept;
+                                    }
+                                    if (event.text == Key.RightArrow) {
+                                        root.grid-move(1, 0);
+                                        return accept;
+                                    }
+                                    if (event.text == Key.UpArrow) {
+                                        root.grid-move(0, -1);
+                                        return accept;
+                                    }
+                                    if (event.text == Key.DownArrow) {
+                                        root.grid-move(0, 1);
+                                        return accept;
+                                    }
+                                    if (event.text == Key.Return) {
+                                        root.grid-activate();
+                                        return accept;
+                                    }
+                                    if (event.text == " ") {
+                                        return accept;
+                                    }
+                                    return reject;
+                                }
+                                key-released(event) => {
+                                    if (event.text == " ") {
+                                        root.grid-activate();
+                                        return accept;
+                                    }
+                                    return reject;
+                                }
+                                VerticalLayout {
+                                    spacing: 6px;
+                                    Text {
+                                        text: grid-scope.has-focus
+                                            ? "Arrow keys move the selection · Enter opens"
+                                            : "Tab here, then use arrow keys and Enter";
+                                        color: Theme.muted;
+                                        font-size: 12px;
+                                        height: 16px;
+                                    }
+                                    Rectangle {
+                                    vertical-stretch: 1;
+                                    border-width: grid-scope.has-focus ? 2px : 0px;
+                                    border-color: #ffffff;
+                                    border-radius: 10px;
+                                    ListView {
+                                        width: parent.width;
+                                        height: parent.height;
+                                        content-y <=> root.grid-viewport-y;
+                                        changed visible-height => {
+                                            root.grid-visible-height = self.visible-height / 1px;
+                                        }
+                                        for row in root.rows: Rectangle {
+                                            height: root.view-list ? 88px : 292px;
+                                            HorizontalLayout {
+                                                spacing: 16px;
+                                                padding-bottom: 16px;
+                                                alignment: start;
+                                                for card in row.cards: Card {
+                                                    item: card;
+                                                    list-mode: root.view-list;
+                                                    width: root.view-list
+                                                        ? parent.width
+                                                        : 204px;
+                                                    clicked(id) => {
+                                                        root.card-clicked(id);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // (drop area lives at window root so it works on
+                    // every page and queues behind dialogs)
+
+                    // ================= Detail =================
+                    if root.page == 1: FocusScope {
+                        vertical-stretch: 1;
+                        key-pressed(event) => {
+                            if (event.text == Key.Escape
+                                && root.dialog-kind == 0) {
+                                root.back();
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    ScrollView {
+                        width: parent.width;
+                        height: parent.height;
+                        VerticalLayout {
+                            width: parent.visible-width;
+                            padding: 24px;
+                            spacing: 18px;
+
+                            HorizontalLayout {
+                                Btn {
+                                    text: "Library";
+                                    has-icon: true;
+                                    icon: @image-url("../assets/back.svg");
+                                    flat: true;
+                                    width: 120px;
+                                    focus-active: root.restore-focus-target == 3;
+                                    focus-token: root.restore-focus-token;
+                                    clicked => { root.back(); }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 22px;
+                                Rectangle {
+                                    width: 160px;
+                                    height: 220px;
+                                    background: Theme.surface-2;
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    clip: true;
+                                    Image {
+                                        width: root.d-has-cover ? parent.width : 72px;
+                                        height: root.d-has-cover ? parent.height : 72px;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        source: root.d-cover;
+                                        image-fit: contain;
+                                    }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 10px;
+                                    Text {
+                                        text: root.d-name;
+                                        color: Theme.text;
+                                        font-size: 28px;
+                                        font-weight: 700;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        StatusChip {
+                                            text: root.d-status;
+                                            running: root.d-running;
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Text {
+                                                text: root.d-grouping;
+                                                color: Theme.muted;
+                                                font-size: 13px;
+                                            }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                    MetaRow { label: "Source"; value: root.d-source; }
+                                    MetaRow { label: "Isolated profile"; value: root.d-isolated; }
+                                    MetaRow { label: "Executable"; value: root.d-exe; }
+                                    MetaRow { label: "Last run"; value: root.d-last; }
+                                    MetaRow { label: "Playtime"; value: root.d-playtime; }
+                                    Rectangle { vertical-stretch: 1; }
+                                    if root.busy: HorizontalLayout {
+                                        spacing: 12px;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Text {
+                                                text: root.busy-label;
+                                                color: Theme.text;
+                                                font-size: 14px;
+                                                font-weight: 600;
+                                            }
+                                        }
+                                        Btn {
+                                            text: root.stopping
+                                                ? "Stopping…" : "Stop";
+                                            has-icon: true;
+                                            icon: @image-url("../assets/stop.svg");
+                                            danger: true;
+                                            btn-enabled: !root.stopping;
+                                            width: 130px;
+                                            clicked => { root.stop-run(); }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                    if !root.busy: HorizontalLayout {
+                                        spacing: 12px;
+                                        Btn {
+                                            text: root.d-primary;
+                                            has-icon: true;
+                                            icon: root.d-primary-install
+                                                ? @image-url("../assets/download.svg")
+                                                : @image-url("../assets/play.svg");
+                                            primary: true;
+                                            btn-enabled: root.d-primary-enabled;
+                                            width: 170px;
+                                            height: 44px;
+                                            clicked => { root.primary-action(); }
+                                        }
+                                        if root.d-hint != "": VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 1;
+                                            Text {
+                                                text: root.d-hint;
+                                                color: Theme.warn;
+                                                font-size: 13px;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                }
+                            }
+
+                            // secondary actions, split so Remove is
+                            // never pushed off at 1024px wide
+                            VerticalLayout {
+                                spacing: 10px;
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Btn {
+                                        text: "Detect executable";
+                                        has-icon: true;
+                                        icon: @image-url("../assets/search.svg");
+                                        btn-enabled: !root.busy && !root.d-removing;
+                                        width: 190px;
+                                        clicked => { root.detect(); }
+                                    }
+                                    Btn {
+                                        text: "Browse executable";
+                                        has-icon: true;
+                                        icon: @image-url("../assets/folder.svg");
+                                        btn-enabled: !root.busy && !root.d-removing;
+                                        width: 190px;
+                                        clicked => { root.browse-exe(); }
+                                    }
+                                    Btn {
+                                        text: "Change cover";
+                                        has-icon: true;
+                                        icon: @image-url("../assets/image.svg");
+                                        btn-enabled: !root.d-removing;
+                                        width: 160px;
+                                        clicked => { root.change-cover(); }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    if root.d-can-clear: Btn {
+                                        text: "Clear installed";
+                                        has-icon: true;
+                                        icon: @image-url("../assets/x.svg");
+                                        btn-enabled: !root.busy && !root.d-removing;
+                                        width: 170px;
+                                        clicked => { root.clear-installed(); }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Btn {
+                                        text: root.d-removing
+                                            ? "Removing…" : "Remove";
+                                        has-icon: true;
+                                        icon: @image-url("../assets/trash.svg");
+                                        danger: true;
+                                        btn-enabled: !root.busy && !root.d-removing;
+                                        width: 150px;
+                                        clicked => { root.remove-game(); }
+                                    }
+                                }
+                                if root.busy && !root.d-running: Text {
+                                    text: "Another game is running, so install actions are disabled. VaultPlay runs one sandbox at a time.";
+                                    color: Theme.warn;
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                }
+                                if root.d-removing: Text {
+                                    text: "Removing this game's isolated profile… actions unlock when it finishes.";
+                                    color: Theme.warn;
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            // sandbox panel
+                            Rectangle {
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                border-radius: 10px;
+                                VerticalLayout {
+                                    padding: 18px;
+                                    spacing: 12px;
+                                    HorizontalLayout {
+                                        SectionTitle { text: "Sandbox"; }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        if root.sb-saved: HorizontalLayout {
+                                            spacing: 6px;
+                                            Image {
+                                                source: @image-url("../assets/check.svg");
+                                                width: 15px;
+                                                height: 15px;
+                                                colorize: Theme.ok;
+                                            }
+                                            Text {
+                                                text: "Saved";
+                                                color: Theme.ok;
+                                                font-size: 13px;
+                                                font-weight: 600;
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 16px;
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            horizontal-stretch: 1;
+                                            FieldLabel { text: "Grouping profile"; }
+                                            ComboBox {
+                                                height: 38px;
+                                                enabled: !root.d-removing;
+                                                model: root.profile-names;
+                                                current-index <=> root.sb-profile-index;
+                                                accessible-label: "Grouping profile";
+                                                selected(value) => {
+                                                    root.sb-profile-changed(self.current-index);
+                                                }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            horizontal-stretch: 1;
+                                            FieldLabel { text: "Category"; }
+                                            ComboBox {
+                                                height: 38px;
+                                                enabled: !root.d-removing;
+                                                model: root.category-names;
+                                                current-index <=> root.sb-category-index;
+                                                accessible-label: "Category";
+                                                selected(value) => {
+                                                    root.sb-category-changed(self.current-index);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ToggleRow {
+                                        label: "Network access";
+                                        hint: root.busy
+                                            ? "Changes apply from the next run. On: shares the host network, including localhost and your LAN."
+                                            : "Off: no network namespace. On: shares the host network, including localhost and your LAN.";
+                                        checked: root.sb-net;
+                                        row-enabled: !root.d-removing;
+                                        toggled(v) => { root.sb-net-toggled(v); }
+                                    }
+                                    ToggleRow {
+                                        label: "Write to game folder";
+                                        hint: root.busy
+                                            ? "Changes apply from the next run. On: the game can modify its own folder (you will be asked to confirm the folder)."
+                                            : "Off: the source folder is mounted read-only. On: the game can modify its own folder (you will be asked to confirm the folder).";
+                                        checked: root.sb-write;
+                                        row-enabled: !root.d-removing;
+                                        toggled(v) => { root.sb-write-toggled(v); }
+                                    }
+                                    if root.busy: Text {
+                                        text: "Sandbox changes apply from the next run; the current run keeps its settings.";
+                                        color: Theme.muted;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 16px;
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            horizontal-stretch: 1;
+                                            FieldLabel { text: "CPU limit (e.g. 400%)"; }
+                                            sb-cpu-edit := LineEdit {
+                                                height: 38px;
+                                                enabled: !root.d-removing;
+                                                text <=> root.sb-cpu;
+                                                accessible-label: "CPU limit";
+                                                edited(t) => {
+                                                    root.sb-limits-edited(t, root.sb-mem);
+                                                }
+                                                accepted(t) => {
+                                                    root.sb-limits-commit(t, root.sb-mem);
+                                                }
+                                                changed has-focus => {
+                                                    if (!self.has-focus) {
+                                                        root.sb-limits-commit(root.sb-cpu, root.sb-mem);
+                                                    }
+                                                }
+                                            }
+                                            if root.sb-cpu-error != "": Text {
+                                                text: root.sb-cpu-error;
+                                                color: Theme.danger;
+                                                font-size: 12px;
+                                                wrap: word-wrap;
+                                                accessible-role: text;
+                                                accessible-label: "CPU limit error: " + root.sb-cpu-error;
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            horizontal-stretch: 1;
+                                            FieldLabel { text: "RAM limit (e.g. 8G)"; }
+                                            sb-mem-edit := LineEdit {
+                                                height: 38px;
+                                                enabled: !root.d-removing;
+                                                text <=> root.sb-mem;
+                                                accessible-label: "RAM limit";
+                                                edited(t) => {
+                                                    root.sb-limits-edited(root.sb-cpu, t);
+                                                }
+                                                accepted(t) => {
+                                                    root.sb-limits-commit(root.sb-cpu, t);
+                                                }
+                                                changed has-focus => {
+                                                    if (!self.has-focus) {
+                                                        root.sb-limits-commit(root.sb-cpu, root.sb-mem);
+                                                    }
+                                                }
+                                            }
+                                            if root.sb-mem-error != "": Text {
+                                                text: root.sb-mem-error;
+                                                color: Theme.danger;
+                                                font-size: 12px;
+                                                wrap: word-wrap;
+                                                accessible-role: text;
+                                                accessible-label: "RAM limit error: " + root.sb-mem-error;
+                                            }
+                                        }
+                                    }
+                                    if root.sb-error != "": HorizontalLayout {
+                                        spacing: 8px;
+                                        Image {
+                                            source: @image-url("../assets/alert.svg");
+                                            width: 16px;
+                                            height: 16px;
+                                            colorize: Theme.danger;
+                                        }
+                                        Text {
+                                            text: root.sb-error;
+                                            color: Theme.danger;
+                                            font-size: 13px;
+                                            wrap: word-wrap;
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // execution log
+                            Rectangle {
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                border-radius: 10px;
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 10px;
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Btn {
+                                            flat: true;
+                                            text: root.log-expanded
+                                                ? "Hide log" : "Show log";
+                                            width: 120px;
+                                            clicked => {
+                                                root.log-expanded = !root.log-expanded;
+                                                root.log-toggled(root.log-expanded);
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Text {
+                                                text: root.log-title;
+                                                color: Theme.muted;
+                                                font-size: 12px;
+                                                overflow: elide;
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 1;
+                                            Text {
+                                                text: root.log-count == 0
+                                                    ? "No output yet"
+                                                    : root.log-count + " lines";
+                                                color: Theme.faint;
+                                                font-size: 12px;
+                                            }
+                                        }
+                                        if root.log-expanded: CheckRow {
+                                            label: "Autoscroll";
+                                            width: 150px;
+                                            checked <=> root.log-autoscroll;
+                                        }
+                                    }
+                                    if root.log-expanded: log-edit := TextEdit {
+                                        height: 280px;
+                                        read-only: true;
+                                        wrap: word-wrap;
+                                        font-size: 12px;
+                                        text: root.log-text;
+                                        accessible-label: root.log-title;
+                                        changed content-height => {
+                                            if (root.log-autoscroll) {
+                                                self.content-y = self.visible-height > self.content-height
+                                                    ? 0px
+                                                    : self.visible-height - self.content-height;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    }
+
+                    // ================= Settings =================
+                    if root.page == 2: ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            width: parent.visible-width;
+                            padding: 24px;
+                            spacing: 18px;
+
+                            SectionTitle { text: "Settings"; }
+                            Text {
+                                text: "Defaults apply to games you add from now on. Existing games keep their own sandbox settings.";
+                                color: Theme.muted;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+
+                            Rectangle {
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                border-radius: 10px;
+                                VerticalLayout {
+                                    padding: 18px;
+                                    spacing: 12px;
+                                    HorizontalLayout {
+                                        SectionTitle { text: "Defaults for new games"; }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        if root.set-saved: HorizontalLayout {
+                                            spacing: 6px;
+                                            Image {
+                                                source: @image-url("../assets/check.svg");
+                                                width: 15px;
+                                                height: 15px;
+                                                colorize: Theme.ok;
+                                            }
+                                            Text {
+                                                text: "Saved";
+                                                color: Theme.ok;
+                                                font-size: 13px;
+                                                font-weight: 600;
+                                            }
+                                        }
+                                    }
+                                    ToggleRow {
+                                        label: "Network access by default";
+                                        hint: "On: new games share the host network namespace, including localhost and your LAN. Off is recommended.";
+                                        checked: root.set-net;
+                                        toggled(v) => { root.set-net-toggled(v); }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 16px;
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            horizontal-stretch: 1;
+                                            FieldLabel { text: "CPU limit (e.g. 400%)"; }
+                                            LineEdit {
+                                                height: 38px;
+                                                text <=> root.set-cpu;
+                                                accessible-label: "Default CPU limit";
+                                                edited(t) => {
+                                                    root.set-limits-edited(t, root.set-mem);
+                                                }
+                                                accepted(t) => {
+                                                    root.set-limits-commit(t, root.set-mem);
+                                                }
+                                                changed has-focus => {
+                                                    if (!self.has-focus) {
+                                                        root.set-limits-commit(root.set-cpu, root.set-mem);
+                                                    }
+                                                }
+                                            }
+                                            if root.set-cpu-error != "": Text {
+                                                text: root.set-cpu-error;
+                                                color: Theme.danger;
+                                                font-size: 12px;
+                                                wrap: word-wrap;
+                                                accessible-role: text;
+                                                accessible-label: "Default CPU limit error: " + root.set-cpu-error;
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            horizontal-stretch: 1;
+                                            FieldLabel { text: "RAM limit (e.g. 8G)"; }
+                                            LineEdit {
+                                                height: 38px;
+                                                text <=> root.set-mem;
+                                                accessible-label: "Default RAM limit";
+                                                edited(t) => {
+                                                    root.set-limits-edited(root.set-cpu, t);
+                                                }
+                                                accepted(t) => {
+                                                    root.set-limits-commit(root.set-cpu, t);
+                                                }
+                                                changed has-focus => {
+                                                    if (!self.has-focus) {
+                                                        root.set-limits-commit(root.set-cpu, root.set-mem);
+                                                    }
+                                                }
+                                            }
+                                            if root.set-mem-error != "": Text {
+                                                text: root.set-mem-error;
+                                                color: Theme.danger;
+                                                font-size: 12px;
+                                                wrap: word-wrap;
+                                                accessible-role: text;
+                                                accessible-label: "Default RAM limit error: " + root.set-mem-error;
+                                            }
+                                        }
+                                    }
+                                    if root.set-error != "": HorizontalLayout {
+                                        spacing: 8px;
+                                        Image {
+                                            source: @image-url("../assets/alert.svg");
+                                            width: 16px;
+                                            height: 16px;
+                                            colorize: Theme.danger;
+                                        }
+                                        Text {
+                                            text: root.set-error;
+                                            color: Theme.danger;
+                                            font-size: 13px;
+                                            wrap: word-wrap;
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                border-radius: 10px;
+                                VerticalLayout {
+                                    padding: 18px;
+                                    spacing: 12px;
+                                    SectionTitle { text: "Covers"; }
+                                    ToggleRow {
+                                        label: "Look up covers on Steam";
+                                        hint: "Off by default. When on, VaultPlay sends the game's name to Steam to find matching cover art. Nothing is sent while this is off.";
+                                        checked: root.steam-covers;
+                                        toggled(v) => { root.steam-toggled(v); }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                border-radius: 10px;
+                                VerticalLayout {
+                                    padding: 18px;
+                                    spacing: 12px;
+                                    HorizontalLayout {
+                                        SectionTitle { text: "Doctor"; }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        Btn {
+                                            text: root.doctor-loading
+                                                ? "Checking…" : "Re-check";
+                                            btn-enabled: !root.doctor-loading;
+                                            width: 130px;
+                                            clicked => { root.doctor-refresh(); }
+                                        }
+                                    }
+                                    Text {
+                                        text: "Checks the isolation prerequisites on this machine: systemd user scopes, bubblewrap, Proton and display/audio sockets.";
+                                        color: Theme.muted;
+                                        font-size: 13px;
+                                        wrap: word-wrap;
+                                    }
+                                    if root.doctor-loading: Text {
+                                        text: "Checking…";
+                                        color: Theme.muted;
+                                        font-size: 13px;
+                                        accessible-role: text;
+                                        accessible-label: "Doctor is checking";
+                                    }
+                                    if !root.doctor-loading
+                                        && root.doctor.length == 0: Text {
+                                        text: "Not checked yet. Use Re-check.";
+                                        color: Theme.muted;
+                                        font-size: 13px;
+                                    }
+                                    for check in root.doctor: HorizontalLayout {
+                                        spacing: 12px;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Image {
+                                                source: check.ok
+                                                    ? @image-url("../assets/check.svg")
+                                                    : @image-url("../assets/alert.svg");
+                                                width: 18px;
+                                                height: 18px;
+                                                colorize: check.ok
+                                                    ? Theme.ok : Theme.danger;
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            spacing: 2px;
+                                            horizontal-stretch: 1;
+                                            Text {
+                                                text: check.name;
+                                                color: Theme.text;
+                                                font-size: 14px;
+                                                font-weight: 600;
+                                                wrap: word-wrap;
+                                            }
+                                            if check.detail != "": Text {
+                                                text: check.detail;
+                                                color: Theme.muted;
+                                                font-size: 12px;
+                                                wrap: word-wrap;
+                                            }
+                                            if !check.ok && check.fix != "": Text {
+                                                text: "Fix: " + check.fix;
+                                                color: Theme.warn;
+                                                font-size: 12px;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                border-radius: 10px;
+                                VerticalLayout {
+                                    padding: 18px;
+                                    spacing: 10px;
+                                    SectionTitle { text: "About"; }
+                                    Text {
+                                        text: "VaultPlay " + root.version + " — an isolated game library for Linux. Games run in a per-game profile with your real home invisible; network and limits follow the defaults shown when you add each game.";
+                                        color: Theme.muted;
+                                        font-size: 13px;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 18px;
+                                        AboutSlint {
+                                            width: 200px;
+                                            height: 110px;
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            spacing: 8px;
+                                            Text {
+                                                text: "Built with Slint";
+                                                color: Theme.text;
+                                                font-size: 14px;
+                                                font-weight: 600;
+                                            }
+                                            Btn {
+                                                text: "slint.dev";
+                                                flat: true;
+                                                width: 110px;
+                                                clicked => {
+                                                    root.open-url("https://slint.dev");
+                                                }
+                                            }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // External .exe drop over the whole window, any page. Drops while
+    // a dialog is open queue behind it (see app::queue_add).
+    drop := DropArea {
+        width: root.width;
+        height: root.height;
+        can-drop(event) => {
+            root.can-drop-files(event.data)
+                ? DragAction.copy : DragAction.none
+        }
+        dropped(event) => {
+            root.files-dropped(event.data);
+            return DragAction.copy;
+        }
+    }
+    if drop.has-drag: Rectangle {
+        width: root.width;
+        height: root.height;
+        background: #121212cc;
+        border-width: 2px;
+        border-color: #ffffff;
+        border-radius: 12px;
+        VerticalLayout {
+            alignment: center;
+            spacing: 10px;
+            HorizontalLayout {
+                alignment: center;
+                Image {
+                    source: @image-url("../assets/download.svg");
+                    width: 48px;
+                    height: 48px;
+                    colorize: #ffffff;
+                }
+            }
+            Text {
+                text: "Drop to add to VaultPlay";
+                color: Theme.text;
+                font-size: 20px;
+                font-weight: 700;
+                horizontal-alignment: center;
+            }
+        }
+    }
+
+    // ================= modal dialog overlay =================
+    // Focus is trapped: Tab/Shift-Tab cycle the slots for the current
+    // kind (util::dialog_focus_sequence), initial focus goes to the
+    // first field or to Cancel on destructive dialogs, and closing
+    // restores focus (app::close_dialog). The body scrolls so the
+    // footer buttons are always reachable.
+    if root.dialog-kind != 0: Rectangle {
+        width: root.width;
+        height: root.height;
+        background: #000000b8;
+
+        // swallow clicks behind the dialog
+        TouchArea { }
+
+        FocusScope {
+            width: parent.width;
+            height: parent.height;
+            key-pressed(event) => {
+                if (event.text == Key.Escape) {
+                    root.dialog-cancel();
+                    return accept;
+                }
+                if (event.text == Key.Tab || event.text == Key.Backtab) {
+                    root.dialog-tab(event.modifiers.shift
+                        || event.text == Key.Backtab);
+                    return accept;
+                }
+                if (event.text == Key.Return) {
+                    root.dialog-enter();
+                    return accept;
+                }
+                return reject;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: min(540px, root.width - 32px);
+                        background: Theme.surface;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        border-radius: 12px;
+                        accessible-role: groupbox;
+                        accessible-label: "Dialog: " + (root.dialog-kind == 11
+                            ? root.menu-profile-name : root.dlg-title);
+
+                        VerticalLayout {
+                            padding: 22px;
+                            spacing: 14px;
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: root.dialog-kind == 11
+                                        ? root.menu-profile-name
+                                        : root.dlg-title;
+                                    color: Theme.text;
+                                    font-size: 19px;
+                                    font-weight: 700;
+                                    wrap: word-wrap;
+                                    horizontal-stretch: 1;
+                                }
+                                Btn {
+                                    flat: true;
+                                    width: 36px;
+                                    height: 36px;
+                                    has-icon: true;
+                                    icon: @image-url("../assets/x.svg");
+                                    tooltip: "Close dialog";
+                                    focus-active: root.dlg-focus-index == 0;
+                                    focus-slot: 0;
+                                    focused(slot) => { root.dialog-focus-slot(slot); }
+                                    focus-token: root.dlg-focus-token;
+                                    clicked => { root.dialog-cancel(); }
+                                }
+                            }
+
+                            ScrollView {
+                                height: min(dlg-body.preferred-height, root.height - 260px);
+                                vertical-stretch: 0;
+                                dlg-body := VerticalLayout {
+                                    width: parent.visible-width;
+                                    spacing: 14px;
+
+                                    // profile menu: acts on the clicked profile
+                                    if root.dialog-kind == 11: VerticalLayout {
+                                        spacing: 8px;
+                                        Btn {
+                                            text: "Rename profile";
+                                            height: 42px;
+                                            focus-active: root.dlg-focus-index == 8;
+                                    focus-slot: 8;
+                                    focused(slot) => { root.dialog-focus-slot(slot); }
+                                            focus-token: root.dlg-focus-token;
+                                            clicked => { root.dialog-menu-action(0); }
+                                        }
+                                        Btn {
+                                            text: "Manage profile";
+                                            height: 42px;
+                                            focus-active: root.dlg-focus-index == 9;
+                                    focus-slot: 9;
+                                    focused(slot) => { root.dialog-focus-slot(slot); }
+                                            focus-token: root.dlg-focus-token;
+                                            clicked => { root.dialog-menu-action(1); }
+                                        }
+                                        Btn {
+                                            text: "Delete profile";
+                                            danger: true;
+                                            height: 42px;
+                                            focus-active: root.dlg-focus-index == 10;
+                                    focus-slot: 10;
+                                    focused(slot) => { root.dialog-focus-slot(slot); }
+                                            focus-token: root.dlg-focus-token;
+                                            clicked => { root.dialog-menu-action(2); }
+                                        }
+                                    }
+
+                                    if root.dialog-kind != 11 && root.dlg-body != "": Text {
+                                        text: root.dlg-body;
+                                        color: Theme.muted;
+                                        font-size: 14px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    if root.dialog-kind == 1: VerticalLayout {
+                                        spacing: 12px;
+                                        VerticalLayout {
+                                            spacing: 5px;
+                                            FieldLabel { text: "Executable"; }
+                                            Text {
+                                                text: root.dlg-path;
+                                                color: Theme.text;
+                                                font-size: 13px;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            spacing: 5px;
+                                            FieldLabel { text: "Name"; }
+                                            FocusScope {
+                                                height: 38px;
+                                                property <int> focus-token: root.dlg-focus-token;
+                                                changed focus-token => {
+                                                    if (root.dlg-focus-index == 1) {
+                                                        dlg-name-edit.focus();
+                                                    }
+                                                }
+                                                changed has-focus => {
+                                                    if (self.has-focus) {
+                                                        root.dialog-focus-slot(1);
+                                                    }
+                                                }
+                                                init => {
+                                                    if (root.dlg-focus-index == 1) {
+                                                        dlg-name-edit.focus();
+                                                    }
+                                                }
+                                                dlg-name-edit := LineEdit {
+                                                    width: parent.width;
+                                                    height: parent.height;
+                                                    text <=> root.dlg-name;
+                                                    accessible-label: "Game name";
+                                                    accepted(_) => { root.dialog-enter(); }
+                                                }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 14px;
+                                            VerticalLayout {
+                                                spacing: 5px;
+                                                horizontal-stretch: 1;
+                                                FieldLabel { text: "Grouping profile"; }
+                                                FocusScope {
+                                                    height: 38px;
+                                                    property <int> focus-token: root.dlg-focus-token;
+                                                    changed focus-token => {
+                                                        if (root.dlg-focus-index == 3) {
+                                                            dlg-profile-combo.focus();
+                                                        }
+                                                    }
+                                                    changed has-focus => {
+                                                        if (self.has-focus) {
+                                                            root.dialog-focus-slot(3);
+                                                        }
+                                                    }
+                                                    dlg-profile-combo := ComboBox {
+                                                        width: parent.width;
+                                                        height: parent.height;
+                                                        model: root.profile-names;
+                                                        current-index <=> root.dlg-profile-index;
+                                                        accessible-label: "Grouping profile";
+                                                    }
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 5px;
+                                                horizontal-stretch: 1;
+                                                FieldLabel { text: "Category"; }
+                                                FocusScope {
+                                                    height: 38px;
+                                                    property <int> focus-token: root.dlg-focus-token;
+                                                    changed focus-token => {
+                                                        if (root.dlg-focus-index == 4) {
+                                                            dlg-category-combo.focus();
+                                                        }
+                                                    }
+                                                    changed has-focus => {
+                                                        if (self.has-focus) {
+                                                            root.dialog-focus-slot(4);
+                                                        }
+                                                    }
+                                                    dlg-category-combo := ComboBox {
+                                                        width: parent.width;
+                                                        height: parent.height;
+                                                        model: root.category-names;
+                                                        current-index <=> root.dlg-category-index;
+                                                        accessible-label: "Category";
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if root.dlg-warning != "": Rectangle {
+                                            background: Theme.danger-bg;
+                                            border-width: 1px;
+                                            border-color: Theme.danger;
+                                            border-radius: 8px;
+                                            VerticalLayout {
+                                                padding: 12px;
+                                                spacing: 8px;
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    Image {
+                                                        source: @image-url("../assets/alert.svg");
+                                                        width: 18px;
+                                                        height: 18px;
+                                                        colorize: Theme.danger;
+                                                    }
+                                                    Text {
+                                                        text: "Folder exposure";
+                                                        color: Theme.danger;
+                                                        font-size: 14px;
+                                                        font-weight: 700;
+                                                    }
+                                                }
+                                                Text {
+                                                    text: root.dlg-warning;
+                                                    color: Theme.text;
+                                                    font-size: 13px;
+                                                    wrap: word-wrap;
+                                                }
+                                                CheckRow {
+                                                    label: "I understand this folder will be visible inside the sandbox";
+                                                    checked <=> root.dlg-ack;
+                                                    focus-active: root.dlg-focus-index == 5;
+                                    focus-slot: 5;
+                                    focused(slot) => { root.dialog-focus-slot(slot); }
+                                                    focus-token: root.dlg-focus-token;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if root.dialog-kind == 2 || root.dialog-kind == 3
+                                        || root.dialog-kind == 5: VerticalLayout {
+                                        spacing: 12px;
+                                        VerticalLayout {
+                                            spacing: 5px;
+                                            FieldLabel { text: "Name"; }
+                                            FocusScope {
+                                                height: 38px;
+                                                property <int> focus-token: root.dlg-focus-token;
+                                                changed focus-token => {
+                                                    if (root.dlg-focus-index == 1) {
+                                                        dlg-profile-name-edit.focus();
+                                                    }
+                                                }
+                                                changed has-focus => {
+                                                    if (self.has-focus) {
+                                                        root.dialog-focus-slot(1);
+                                                    }
+                                                }
+                                                init => {
+                                                    if (root.dlg-focus-index == 1) {
+                                                        dlg-profile-name-edit.focus();
+                                                    }
+                                                }
+                                                dlg-profile-name-edit := LineEdit {
+                                                    width: parent.width;
+                                                    height: parent.height;
+                                                    text <=> root.dlg-name;
+                                                    accessible-label: "Profile name";
+                                                    accepted(_) => { root.dialog-enter(); }
+                                                }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            spacing: 5px;
+                                            FieldLabel { text: "Description (optional)"; }
+                                            FocusScope {
+                                                height: 38px;
+                                                property <int> focus-token: root.dlg-focus-token;
+                                                changed focus-token => {
+                                                    if (root.dlg-focus-index == 2) {
+                                                        dlg-desc-edit.focus();
+                                                    }
+                                                }
+                                                changed has-focus => {
+                                                    if (self.has-focus) {
+                                                        root.dialog-focus-slot(2);
+                                                    }
+                                                }
+                                                dlg-desc-edit := LineEdit {
+                                                    width: parent.width;
+                                                    height: parent.height;
+                                                    text <=> root.dlg-desc;
+                                                    accessible-label: "Profile description";
+                                                    accepted(_) => { root.dialog-enter(); }
+                                                }
+                                            }
+                                        }
+                                        if root.dialog-kind == 5: Btn {
+                                            text: "Delete this profile";
+                                            danger: true;
+                                            has-icon: true;
+                                            icon: @image-url("../assets/trash.svg");
+                                            focus-active: root.dlg-focus-index == 8;
+                                    focus-slot: 8;
+                                    focused(slot) => { root.dialog-focus-slot(slot); }
+                                            focus-token: root.dlg-focus-token;
+                                            clicked => { root.dialog-delete-profile(); }
+                                        }
+                                    }
+
+                                    if root.dialog-kind == 8: VerticalLayout {
+                                        spacing: 8px;
+                                        for cand[i] in root.candidates: Btn {
+                                            height: 52px;
+                                            primary: cand.selected;
+                                            text: cand.label + "  ·  " + cand.detail;
+                                            a11y-label: (cand.selected
+                                                ? "Selected: " : "")
+                                                + cand.label + ", " + cand.detail;
+                                            focus-active: root.dlg-focus-index == 8 + i;
+                                            focus-slot: 8 + i;
+                                            focused(slot) => { root.dialog-focus-slot(slot); }
+                                            focus-token: root.dlg-focus-token;
+                                            clicked => { root.candidate-clicked(i); }
+                                        }
+                                        if root.candidates.length == 0: Btn {
+                                            text: "Browse for executable";
+                                            has-icon: true;
+                                            icon: @image-url("../assets/folder.svg");
+                                            primary: true;
+                                            focus-active: root.dlg-focus-index == 8;
+                                    focus-slot: 8;
+                                    focused(slot) => { root.dialog-focus-slot(slot); }
+                                            focus-token: root.dlg-focus-token;
+                                            clicked => { root.dialog-browse(); }
+                                        }
+                                    }
+
+                                    if root.dialog-kind == 12: VerticalLayout {
+                                        spacing: 10px;
+                                        HorizontalLayout {
+                                            alignment: center;
+                                            AboutSlint {
+                                                width: 220px;
+                                                height: 120px;
+                                            }
+                                        }
+                                        Text {
+                                            text: "Built with Slint";
+                                            color: Theme.text;
+                                            font-size: 15px;
+                                            font-weight: 600;
+                                            horizontal-alignment: center;
+                                        }
+                                        HorizontalLayout {
+                                            alignment: center;
+                                            Btn {
+                                                text: "slint.dev";
+                                                flat: true;
+                                                width: 110px;
+                                                focus-active: root.dlg-focus-index == 8;
+                                    focus-slot: 8;
+                                    focused(slot) => { root.dialog-focus-slot(slot); }
+                                                focus-token: root.dlg-focus-token;
+                                                clicked => {
+                                                    root.open-url("https://slint.dev");
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if root.dlg-info != "": Text {
+                                        text: root.dlg-info;
+                                        color: root.dlg-info-warn
+                                            ? Theme.warn : Theme.muted;
+                                        font-size: 13px;
+                                        font-weight: root.dlg-info-warn
+                                            ? 600 : 400;
+                                        wrap: word-wrap;
+                                    }
+
+                                    if root.dlg-error != "": HorizontalLayout {
+                                        spacing: 8px;
+                                        Image {
+                                            source: @image-url("../assets/alert.svg");
+                                            width: 16px;
+                                            height: 16px;
+                                            colorize: Theme.danger;
+                                        }
+                                        Text {
+                                            text: root.dlg-error;
+                                            color: Theme.danger;
+                                            font-size: 13px;
+                                            wrap: word-wrap;
+                                            horizontal-stretch: 1;
+                                            accessible-role: text;
+                                            accessible-label: "Error: " + root.dlg-error;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.dialog-kind != 11: HorizontalLayout {
+                                spacing: 10px;
+                                Rectangle { horizontal-stretch: 1; }
+                                Btn {
+                                    text: root.dialog-kind == 9
+                                        || root.dialog-kind == 12
+                                        ? "Close" : "Cancel";
+                                    primary: root.dialog-kind == 6
+                                        || root.dialog-kind == 4
+                                        || root.dialog-kind == 10
+                                        || root.dialog-kind == 13
+                                        || root.dialog-kind == 7;
+                                    width: 120px;
+                                    height: 40px;
+                                    focus-active: root.dlg-focus-index == 6;
+                                    focus-slot: 6;
+                                    focused(slot) => { root.dialog-focus-slot(slot); }
+                                    focus-token: root.dlg-focus-token;
+                                    clicked => { root.dialog-cancel(); }
+                                }
+                                if root.dialog-kind != 9 && root.dialog-kind != 12
+                                    && !(root.dialog-kind == 8
+                                        && root.candidates.length == 0): Btn {
+                                    text: root.dlg-confirm;
+                                    primary: !root.dlg-danger;
+                                    danger: root.dlg-danger;
+                                    btn-enabled: root.dlg-confirm-enabled
+                                        && (root.dlg-warning == "" || root.dlg-ack)
+                                        && ((root.dialog-kind != 1
+                                            && root.dialog-kind != 2
+                                            && root.dialog-kind != 3
+                                            && root.dialog-kind != 5)
+                                            || root.dlg-name != "");
+                                    width: 170px;
+                                    height: 40px;
+                                    focus-active: root.dlg-focus-index == 7;
+                                    focus-slot: 7;
+                                    focused(slot) => { root.dialog-focus-slot(slot); }
+                                    focus-token: root.dlg-focus-token;
+                                    clicked => { root.dialog-confirm(); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
