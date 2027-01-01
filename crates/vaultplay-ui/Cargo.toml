@@ -9,6 +9,7 @@ name = "vaultplay"
 path = "src/main.rs"
 
 [dependencies]
+libc = "0.2"
 vaultplay-core = { path = "../vaultplay-core" }
 vaultplay-exec = { path = "../vaultplay-exec" }
 slint = { version = "1.19", default-features = false, features = [

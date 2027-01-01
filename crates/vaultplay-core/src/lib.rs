@@ -413,6 +413,10 @@ pub struct RunRequest {
     /// same exact allowlist as `--env`; request values win over
     /// executor-option values for the same key.
     pub extra_env: Vec<(String, String)>,
+    /// Play-only window containment: "default", "virtual-desktop" or
+    /// "contained" (gamescope). Installers always use "default".
+    pub window_mode: String,
+    pub window_resolution: String,
 }
 
 pub const NETWORK_OFF: &str = "off";
@@ -428,6 +432,7 @@ pub const GRAPHICS_DXVK: &str = "dxvk";
 pub const GRAPHICS_WINED3D: &str = "wined3d";
 pub const WINDOW_DEFAULT: &str = "default";
 pub const WINDOW_VIRTUAL_DESKTOP: &str = "virtual-desktop";
+pub const WINDOW_CONTAINED: &str = "contained";
 pub const GPU_AUTO: &str = "auto";
 pub const GPU_DISCRETE: &str = "discrete";
 pub const GPU_INTEGRATED: &str = "integrated";
@@ -504,9 +509,9 @@ pub fn validate_graphics_compatibility(
         ));
     }
     let window_mode = window_mode.trim().to_ascii_lowercase();
-    if ![WINDOW_DEFAULT, WINDOW_VIRTUAL_DESKTOP].contains(&window_mode.as_str()) {
+    if ![WINDOW_DEFAULT, WINDOW_VIRTUAL_DESKTOP, WINDOW_CONTAINED].contains(&window_mode.as_str()) {
         return Err(Error::msg(
-            "Window mode must be Default or Virtual desktop.",
+            "Window mode must be Default, Virtual desktop or Contained.",
         ));
     }
     let gpu_preference = gpu_preference.trim().to_ascii_lowercase();
@@ -567,13 +572,15 @@ pub fn graphics_compatibility_env(entry: &Entry, play: bool) -> Result<Vec<(Stri
 
 /// Apply the conservative preset for old Direct3D titles that load
 /// and then page-fault under a modern fullscreen DXVK surface:
-/// DXVK in a 1024x768 Wine virtual desktop, capped at 30 FPS. The
+/// DXVK in a 1024x768 contained gamescope window, capped at 30 FPS.
+/// The game still sees a fullscreen display, but host focus loss or
+/// minimizing the outer window does not deactivate its device. The
 /// integrated GPU is selected only when one was actually detected;
 /// forcing `non_NVIDIA_only` on a discrete-only desktop would make
 /// Vulkan enumeration fail instead of helping.
 pub fn apply_legacy_compatibility(entry: &mut Entry, has_integrated_gpu: bool) {
     entry.graphics_renderer = GRAPHICS_DXVK.to_string();
-    entry.window_mode = WINDOW_VIRTUAL_DESKTOP.to_string();
+    entry.window_mode = WINDOW_CONTAINED.to_string();
     entry.window_resolution = "1024x768".to_string();
     entry.gpu_preference = if has_integrated_gpu {
         GPU_INTEGRATED.to_string()
@@ -3520,6 +3527,8 @@ impl Library {
             input_devices: Self::assigned_input_devices(entry, 1).0,
             input_devices_explicit: Self::assigned_input_devices(entry, 1).1,
             extra_env: Vec::new(),
+            window_mode: WINDOW_DEFAULT.to_string(),
+            window_resolution: DEFAULT_WINDOW_RESOLUTION.to_string(),
         })
     }
 
@@ -3582,16 +3591,26 @@ impl Library {
             &entry.gpu_preference,
             entry.frame_rate_limit,
         )?;
+        request.window_mode = window_mode.clone();
+        request.window_resolution = resolution.clone();
         if window_mode == WINDOW_VIRTUAL_DESKTOP {
             // Wine's virtual desktop contains old fullscreen titles
             // in a real window instead of letting them seize/change
-            // the host display mode. Proton forwards this command to
-            // Wine; the game path and its arguments stay untouched.
+            // the host display mode. Pass the game as a Windows path:
+            // some titles spawn helpers or inspect argv[0] and fail
+            // when explorer hands them a Unix /work path, even though
+            // the same path works in the direct game window.
             let mut command = vec![
                 "explorer".to_string(),
                 format!("/desktop=VaultPlay,{resolution}"),
             ];
-            command.append(&mut request.command);
+            let mut game_command = std::mem::take(&mut request.command);
+            if let Some(program) = game_command.first_mut() {
+                if let Some(rest) = program.strip_prefix('/') {
+                    *program = format!("Z:\\{}", rest.replace('/', "\\"));
+                }
+            }
+            command.append(&mut game_command);
             request.command = command;
         }
         Ok(())

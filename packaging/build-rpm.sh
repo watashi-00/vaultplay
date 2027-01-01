@@ -14,7 +14,7 @@ Release: 1%{?dist}
 Summary: Isolated game library and Proton sandbox manager
 License: MIT
 URL: https://github.com/watashi-00/vaultplay
-Requires: bubblewrap, systemd, curl, unzip, polkit, fontconfig, libxkbcommon, libwayland-client, libglvnd-glx
+Requires: bubblewrap, gamescope, xwayland, systemd, curl, unzip, polkit, fontconfig, libxkbcommon, libwayland-client, libglvnd-glx
 %description
 Each game runs in its own bubblewrap namespace and cgroup scope,
 network off and real home invisible by default.

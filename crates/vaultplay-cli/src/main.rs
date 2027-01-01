@@ -91,6 +91,10 @@ Run/shell options:
                   __NV_PRIME_RENDER_OFFLOAD, named MangoHud/DXVK/VKD3D/
                   Wine/Proton/SDL/Mesa tuning knobs). Prefixes are not
                   accepted. Repeatable.
+  --window MODE[:RES]
+                  default, virtual-desktop:1024x768 or
+                  contained:1024x768 (gamescope; host focus loss does
+                  not deactivate the game). Implies --gui.
   --print-cmd     print the systemd-run/bwrap command and exit, without
                   creating the profile or running anything. The printed
                   command presupposes the profile skeleton already
@@ -132,6 +136,8 @@ struct RunArgs {
     proton_dir: Option<PathBuf>,
     binds: Vec<Bind>,
     env: Vec<(String, String)>,
+    window_mode: String,
+    window_resolution: String,
     print_cmd: bool,
 }
 
@@ -204,6 +210,8 @@ fn bool_flag(flag: &str, inline: &Option<String>) -> Result<bool, String> {
 fn parse_run_args(args: &[String]) -> Result<(RunArgs, Vec<String>), String> {
     let mut opts = RunArgs {
         name: "default".to_string(),
+        window_mode: "default".to_string(),
+        window_resolution: "1280x720".to_string(),
         ..RunArgs::default()
     };
     let mut i = 0;
@@ -262,6 +270,21 @@ fn parse_run_args(args: &[String]) -> Result<(RunArgs, Vec<String>), String> {
                     dst,
                     writable,
                 });
+            }
+            "--window" => {
+                let v = take_value(&mut i, "--window")?;
+                let (mode, resolution) = match v.split_once(':') {
+                    Some((mode, resolution)) => (mode, resolution),
+                    None => (v.as_str(), "1280x720"),
+                };
+                if !["default", "virtual-desktop", "contained"].contains(&mode) {
+                    return Err(format!(
+                        "--window expects default, virtual-desktop[:RES] or contained[:RES], got {v:?}"
+                    ));
+                }
+                opts.window_mode = mode.to_string();
+                opts.window_resolution = resolution.to_string();
+                opts.gui = true;
             }
             "--env" => {
                 let v = take_value(&mut i, "--env")?;
@@ -357,6 +380,22 @@ fn cmd_run(args: &[String], shell: bool) -> i32 {
     };
 
     let (cpu, mem, pids) = run_defaults(&opts);
+    let command = if opts.window_mode == "virtual-desktop" && opts.proton && !shell {
+        let mut wrapped = vec![
+            "explorer".to_string(),
+            format!("/desktop=VaultPlay,{}", opts.window_resolution),
+        ];
+        let mut game = command;
+        if let Some(program) = game.first_mut() {
+            if let Some(rest) = program.strip_prefix('/') {
+                *program = format!("Z:\\{}", rest.replace('/', "\\"));
+            }
+        }
+        wrapped.append(&mut game);
+        wrapped
+    } else {
+        command
+    };
 
     let req = RunRequest {
         profile: opts.name.clone(),
@@ -372,6 +411,8 @@ fn cmd_run(args: &[String], shell: bool) -> i32 {
         input_devices: Vec::new(),
         input_devices_explicit: false,
         extra_env: Vec::new(),
+        window_mode: opts.window_mode.clone(),
+        window_resolution: opts.window_resolution.clone(),
     };
     let exec_opts = ExecOptions {
         gui: opts.gui,

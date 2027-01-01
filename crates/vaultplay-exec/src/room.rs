@@ -524,6 +524,93 @@ fn random_guest_slot() -> u8 {
     ROOM_GUEST_MIN + (byte[0] % (ROOM_GUEST_MAX - ROOM_GUEST_MIN + 1))
 }
 
+/// Die with the parent: a crashed/closed VaultPlay must not leave
+/// easytier-core holding vaultplay0 (the next room then exits 1 on
+/// the TUN/address collision) or a reflector holding sockets.
+fn die_with_parent(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    let parent = std::process::id() as libc::pid_t;
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // Parent already died between fork and prctl.
+            if libc::getppid() != parent {
+                libc::raise(libc::SIGTERM);
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Kill stale managed sidecars from a previous VaultPlay instance
+/// before starting a room. Only exact managed binaries count:
+/// easytier-core with `--dev-name vaultplay0`, and helper `reflect`.
+/// Anything else on the machine is never touched.
+fn preflight_stale_sidecars(core: &Path, helper: Option<&Path>, progress: &mut dyn FnMut(&str)) {
+    let core_canon = std::fs::canonicalize(core).unwrap_or_else(|_| core.to_path_buf());
+    let helper_canon = helper.map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
+    let mut stale: Vec<i32> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<i32>().ok())
+            else {
+                continue;
+            };
+            if pid == std::process::id() as i32 {
+                continue;
+            }
+            let exe = std::fs::read_link(entry.path().join("exe")).unwrap_or_default();
+            let cmdline = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
+            let args: Vec<String> = cmdline
+                .split(|b| *b == 0)
+                .filter(|a| !a.is_empty())
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect();
+            let is_easytier = exe == core_canon
+                && args
+                    .windows(2)
+                    .any(|w| w[0] == "--dev-name" && w[1] == ROOM_DEV_NAME);
+            let is_reflector = helper_canon.as_deref() == Some(exe.as_path())
+                && args.get(1).map(String::as_str) == Some("reflect");
+            if is_easytier || is_reflector {
+                stale.push(pid);
+            }
+        }
+    }
+    if stale.is_empty() {
+        return;
+    }
+    progress(&format!(
+        "Closing stale room sidecar(s) from a previous session: {stale:?}…"
+    ));
+    for pid in &stale {
+        unsafe { libc::kill(*pid, libc::SIGTERM) };
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if stale
+            .iter()
+            .all(|pid| !Path::new(&format!("/proc/{pid}")).exists())
+            && !tun_interface_up()
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    for pid in &stale {
+        unsafe { libc::kill(*pid, libc::SIGKILL) };
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && tun_interface_up() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn tun_interface_up() -> bool {
     Path::new("/sys/class/net").join(ROOM_DEV_NAME).exists()
 }
@@ -535,6 +622,7 @@ fn tun_interface_up() -> bool {
 pub fn start_room(config: RoomConfig, progress: &mut dyn FnMut(&str)) -> Result<Arc<RoomSession>> {
     let binaries = ensure_easytier(&config.base, progress)?;
     let helper = find_room_helper();
+    preflight_stale_sidecars(&binaries.core, helper.as_deref(), progress);
     let prerequisites = room_prerequisites(&config.base);
     let (transport, degraded_reason) = if !config.prefer_tun {
         (RoomTransport::NoTun, Some("no-TUN requested".to_string()))
@@ -605,6 +693,7 @@ pub fn start_room(config: RoomConfig, progress: &mut dyn FnMut(&str)) -> Result<
     ] {
         command.env_remove(key);
     }
+    die_with_parent(&mut command);
     let mut child = command
         .spawn()
         .map_err(|e| ExecError::Message(format!("cannot start easytier-core {}: {e}", argv[0])))?;
@@ -740,18 +829,19 @@ impl RoomSession {
             "capture": capture,
             "reinject_bind": control_bind.to_string(),
         });
-        let mut child = Command::new(helper_path)
+        let mut command = Command::new(helper_path);
+        command
             .arg("reflect")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                ExecError::Message(format!(
-                    "cannot start vaultplay-room-helper {}: {e}",
-                    helper_path.display()
-                ))
-            })?;
+            .stderr(Stdio::piped());
+        die_with_parent(&mut command);
+        let mut child = command.spawn().map_err(|e| {
+            ExecError::Message(format!(
+                "cannot start vaultplay-room-helper {}: {e}",
+                helper_path.display()
+            ))
+        })?;
         let mut stdin = child.stdin.take().expect("piped stdin");
         writeln!(stdin, "{config_json}")
             .map_err(|e| ExecError::Message(format!("cannot configure reflector: {e}")))?;

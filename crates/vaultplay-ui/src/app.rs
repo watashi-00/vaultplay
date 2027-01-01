@@ -949,13 +949,11 @@ pub fn refresh_detail(ui: &AppWindow, state: &mut AppState, force_fields: bool) 
         vaultplay_core::GRAPHICS_WINED3D => 2,
         _ => 0,
     });
-    ui.set_sb_window_index(
-        if entry.window_mode == vaultplay_core::WINDOW_VIRTUAL_DESKTOP {
-            1
-        } else {
-            0
-        },
-    );
+    ui.set_sb_window_index(match entry.window_mode.as_str() {
+        vaultplay_core::WINDOW_VIRTUAL_DESKTOP => 1,
+        vaultplay_core::WINDOW_CONTAINED => 2,
+        _ => 0,
+    });
     state.sb_gpu_names_model.set_vec(
         vaultplay_core::gpu_dropdown_labels(&vaultplay_core::detect_gpus())
             .into_iter()
@@ -3185,10 +3183,10 @@ pub fn sb_compat_changed(
         2 => vaultplay_core::GRAPHICS_WINED3D,
         _ => vaultplay_core::GRAPHICS_AUTO,
     };
-    let window_mode = if window_index == 1 {
-        vaultplay_core::WINDOW_VIRTUAL_DESKTOP
-    } else {
-        vaultplay_core::WINDOW_DEFAULT
+    let window_mode = match window_index {
+        1 => vaultplay_core::WINDOW_VIRTUAL_DESKTOP,
+        2 => vaultplay_core::WINDOW_CONTAINED,
+        _ => vaultplay_core::WINDOW_DEFAULT,
     };
     let gpu = match gpu_index {
         1 => vaultplay_core::GPU_DISCRETE,

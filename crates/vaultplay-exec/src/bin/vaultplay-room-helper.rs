@@ -11,6 +11,9 @@
 //!   grant     Run through pkexec as root: set CAP_NET_ADMIN on
 //!             easytier-core and CAP_NET_RAW on this helper, after
 //!             validating both belong to the invoking user.
+//!   contained-exec
+//!             Gamescope child: substitute its nested DISPLAY and
+//!             Xwayland socket into the following argv, then exec it.
 //!   --version Print version.
 
 use std::io::{BufRead, Write};
@@ -44,8 +47,9 @@ fn main() -> std::process::ExitCode {
             }
         }
         Some("reflect") => reflect(),
+        Some("contained-exec") => contained_exec(&args[1..]),
         _ => {
-            eprintln!("usage: vaultplay-room-helper <reflect|grant|--version>");
+            eprintln!("usage: vaultplay-room-helper <reflect|grant|contained-exec|--version>");
             std::process::ExitCode::from(2)
         }
     }
@@ -160,4 +164,40 @@ fn reflect() -> std::process::ExitCode {
     handle.stop();
     drop(stats_thread);
     std::process::ExitCode::SUCCESS
+}
+
+fn contained_exec(args: &[String]) -> std::process::ExitCode {
+    use std::os::unix::process::CommandExt;
+    let argv: Vec<String> = match args.first().map(|s| s.as_str()) {
+        Some("--") => args[1..].to_vec(),
+        _ => args.to_vec(),
+    };
+    if argv.is_empty() {
+        eprintln!("contained-exec: no command given");
+        return std::process::ExitCode::from(2);
+    }
+    let display = std::env::var("DISPLAY").unwrap_or_default();
+    let number = display
+        .strip_prefix(':')
+        .and_then(|rest| rest.split('.').next())
+        .and_then(|digits| digits.parse::<u32>().ok());
+    let Some(number) = number else {
+        eprintln!("contained-exec: gamescope did not provide a local DISPLAY (got {display:?})");
+        return std::process::ExitCode::FAILURE;
+    };
+    let socket = format!("/tmp/.X11-unix/X{number}");
+    if !std::path::Path::new(&socket).exists() {
+        eprintln!("contained-exec: nested Xwayland socket {socket} does not exist");
+        return std::process::ExitCode::FAILURE;
+    }
+    let argv: Vec<String> = argv
+        .into_iter()
+        .map(|arg| {
+            arg.replace("__VAULTPLAY_CONTAINED_DISPLAY__", &format!(":{number}"))
+                .replace("__VAULTPLAY_CONTAINED_SOCKET__", &socket)
+        })
+        .collect();
+    let error = std::process::Command::new(&argv[0]).args(&argv[1..]).exec();
+    eprintln!("contained-exec: cannot exec {}: {error}", argv[0]);
+    std::process::ExitCode::FAILURE
 }

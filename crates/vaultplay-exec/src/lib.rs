@@ -1806,6 +1806,104 @@ fn is_joystick_node(path: &Path) -> bool {
     path.parent() == Some(Path::new("/dev/input")) && is_joystick_name(&file_name_str(path))
 }
 
+/// A gamescope binary run OUTSIDE the sandbox. Gamescope needs the
+/// host DRM primary node for Vulkan compositing; exposing a KMS card
+/// node to the game would break the sandbox, so gamescope owns the
+/// outer window and only its nested Xwayland socket enters bwrap.
+/// A provisioned copy under `<base>/gamescope/root` (extracted distro
+/// packages, no sudo) carries its private libs via LD_LIBRARY_PATH
+/// scoped to the gamescope process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Gamescope {
+    library_path: Option<String>,
+    /// Provisioned tree bin dirs for gamescopereaper/gamescopectl.
+    path_prefix: Option<String>,
+    host_path: PathBuf,
+}
+
+/// Placeholder substituted by `vaultplay-room-helper contained-exec`
+/// once gamescope has chosen its nested Xwayland display number.
+const CONTAINED_DISPLAY_TOKEN: &str = "__VAULTPLAY_CONTAINED_DISPLAY__";
+const CONTAINED_SOCKET_TOKEN: &str = "__VAULTPLAY_CONTAINED_SOCKET__";
+
+fn find_contained_helper(base: &Path, home: &Path) -> Option<PathBuf> {
+    let mut candidates = vec![base.join("bin/vaultplay-room-helper")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("vaultplay-room-helper"));
+        }
+    }
+    candidates.push(home.join(".local/bin/vaultplay-room-helper"));
+    candidates.push(PathBuf::from("/usr/bin/vaultplay-room-helper"));
+    candidates.push(PathBuf::from("/app/bin/vaultplay-room-helper"));
+    if let Some(path) = which("vaultplay-room-helper") {
+        candidates.push(path);
+    }
+    candidates.into_iter().find(|c| executable_file(c))
+}
+
+fn executable_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+fn find_gamescope(base: &Path) -> Option<Gamescope> {
+    for root in [base.join("gamescope/root"), base.join("gamescope")] {
+        for rel in ["usr/games/gamescope", "usr/bin/gamescope", "gamescope"] {
+            let candidate = root.join(rel);
+            if executable_file(&candidate) {
+                let library_path = [
+                    "usr/lib/x86_64-linux-gnu",
+                    "usr/lib/aarch64-linux-gnu",
+                    "usr/lib64",
+                    "usr/lib",
+                ]
+                .into_iter()
+                .map(|dir| root.join(dir))
+                .find(|dir| dir.is_dir())
+                .map(|dir| dir.to_string_lossy().into_owned());
+                return Some(Gamescope {
+                    library_path,
+                    path_prefix: Some(format!(
+                        "{}:{}",
+                        root.join("usr/games").display(),
+                        root.join("usr/bin").display()
+                    )),
+                    host_path: candidate,
+                });
+            }
+        }
+    }
+    for candidate in [
+        PathBuf::from("/usr/games/gamescope"),
+        PathBuf::from("/usr/bin/gamescope"),
+        PathBuf::from("/opt/gamescope/bin/gamescope"),
+    ] {
+        if executable_file(&candidate) {
+            return Some(Gamescope {
+                library_path: None,
+                path_prefix: None,
+                host_path: candidate,
+            });
+        }
+    }
+    which("gamescope")
+        .filter(|path| path.starts_with("/usr") || path.starts_with("/opt"))
+        .map(|path| Gamescope {
+            library_path: None,
+            path_prefix: None,
+            host_path: path,
+        })
+}
+
+fn parse_window_resolution(value: &str) -> Result<(u32, u32)> {
+    let normalized = vaultplay_core::validate_window_resolution(value)
+        .map_err(|e| ExecError::Message(e.to_string()))?;
+    let (width, height) = normalized.split_once('x').unwrap();
+    Ok((width.parse().unwrap(), height.parse().unwrap()))
+}
+
 /// Build the full `systemd-run` + `bwrap` argv for a run request.
 ///
 /// Pure: validates everything up front (profile name, limits, bind
@@ -1879,6 +1977,30 @@ pub fn build_command(
             req.pids
         ));
     }
+
+    let contained = match req.window_mode.as_str() {
+        "default" | "virtual-desktop" => None,
+        "contained" => {
+            let resolution = parse_window_resolution(&req.window_resolution)?;
+            let gamescope = find_gamescope(base).ok_or_else(|| {
+                ExecError::Message(
+                    "contained window mode needs gamescope: install it (sudo apt install gamescope xwayland) or choose Game default / Virtual desktop for this game"
+                        .to_string(),
+                )
+            })?;
+            let helper = find_contained_helper(base, &host.home).ok_or_else(|| {
+                ExecError::Message(
+                    "contained window mode needs vaultplay-room-helper next to the VaultPlay binary; reinstall VaultPlay".to_string(),
+                )
+            })?;
+            Some((gamescope, resolution, helper))
+        }
+        other => {
+            return err(format!(
+                "invalid window mode {other:?}: expected default, virtual-desktop or contained"
+            ))
+        }
+    };
 
     let mut warnings: Vec<String> = Vec::new();
     let mut binds: Vec<(PathBuf, String, bool)> = Vec::new();
@@ -1955,7 +2077,7 @@ pub fn build_command(
     };
 
     // Proton implies the full game surface.
-    let gui = opts.gui || req.proton;
+    let gui = opts.gui || req.proton || contained.is_some();
     let audio = opts.audio || req.proton;
     let input = opts.input || req.proton;
 
@@ -2183,71 +2305,93 @@ pub fn build_command(
         } else {
             None
         };
-        // Proton/Wine runs on XWayland, so Proton keeps X11 first (an
-        // explicit, documented choice). Native programs follow the
-        // session; unknown sessions prefer the safer Wayland socket.
-        let prefer_x11 = req.proton || host.session == SessionKind::X11;
-        let use_x11 = match (&x11, &wayland) {
-            (Some(_), Some(_)) => prefer_x11,
-            (Some(_), None) => true,
-            _ => false,
-        };
-        if use_x11 {
-            let (n, socket) = x11.expect("use_x11 implies x11 present");
-            // Single socket only, never the whole /tmp/.X11-unix directory,
-            // and no Wayland socket alongside it.
-            push_bind(&mut bw, "--bind", &socket, &format!("/tmp/.X11-unix/X{n}"));
-            push_env(&mut bw, "DISPLAY", &format!(":{n}"));
-            warnings.push(
-                "X11 transport exposed: X11 clients can observe and inject input \
-                 into other X11 windows"
-                    .to_string(),
+        if contained.is_some() {
+            // Only gamescope's nested Xwayland socket enters; the host
+            // display socket does not. The display number is chosen by
+            // gamescope at runtime, hence the placeholders the helper
+            // substitutes before exec'ing systemd-run/bwrap.
+            push_bind(
+                &mut bw,
+                "--bind",
+                Path::new(CONTAINED_SOCKET_TOKEN),
+                CONTAINED_SOCKET_TOKEN,
             );
-            let cookie = match (&host.xauthority, probe.xauthority_exists) {
-                (Some(cookie), true) => {
-                    // The cookie must be a plain file under the real home
-                    // or the runtime dir; anything else (e.g. an
-                    // XAUTHORITY pointing at a system file) is refused.
-                    let canonical = fs::canonicalize(cookie).unwrap_or_else(|_| cookie.clone());
-                    if path_within(&canonical, &host.home)
-                        || path_within(&canonical, &host.runtime_dir)
-                    {
-                        Some(cookie.clone())
-                    } else {
-                        warnings.push(format!(
-                            "Xauthority cookie {} is outside the home and \
-                             runtime directories; not binding it",
-                            cookie.display()
-                        ));
-                        None
-                    }
-                }
-                _ => None,
-            };
-            match cookie {
-                Some(cookie) => {
-                    // Only this cookie file, read-only; nothing else from
-                    // the real home. A symlinked destination was already
-                    // refused by validate_spawn_paths.
-                    push_bind(&mut bw, "--ro-bind", &cookie, "/home/sandbox/.Xauthority");
+            push_env(&mut bw, "DISPLAY", CONTAINED_DISPLAY_TOKEN);
+            if let (Some(cookie), true) = (&host.xauthority, probe.xauthority_exists) {
+                let canonical = fs::canonicalize(cookie).unwrap_or_else(|_| cookie.clone());
+                if path_within(&canonical, &host.home) || path_within(&canonical, &host.runtime_dir)
+                {
+                    push_bind(&mut bw, "--ro-bind", cookie, "/home/sandbox/.Xauthority");
                     push_env(&mut bw, "XAUTHORITY", "/home/sandbox/.Xauthority");
                 }
-                None => warnings.push(
-                    "X11 transport without an Xauthority cookie: the X server \
-                     may reject the connection"
-                        .to_string(),
-                ),
             }
-        } else if let Some((socket, name)) = wayland {
-            let dst = format!("/run/sandbox-runtime/{name}");
-            push_bind(&mut bw, "--bind", &socket, &dst);
-            push_env(&mut bw, "WAYLAND_DISPLAY", &name);
         } else {
-            warnings.push(
-                "GUI requested but no display transport found (no local X11 socket, \
+            // Proton/Wine runs on XWayland, so Proton keeps X11 first (an
+            // explicit, documented choice). Native programs follow the
+            // session; unknown sessions prefer the safer Wayland socket.
+            let prefer_x11 = req.proton || host.session == SessionKind::X11;
+            let use_x11 = match (&x11, &wayland) {
+                (Some(_), Some(_)) => prefer_x11,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if use_x11 {
+                let (n, socket) = x11.expect("use_x11 implies x11 present");
+                // Single socket only, never the whole /tmp/.X11-unix directory,
+                // and no Wayland socket alongside it.
+                push_bind(&mut bw, "--bind", &socket, &format!("/tmp/.X11-unix/X{n}"));
+                push_env(&mut bw, "DISPLAY", &format!(":{n}"));
+                warnings.push(
+                    "X11 transport exposed: X11 clients can observe and inject input \
+                 into other X11 windows"
+                        .to_string(),
+                );
+                let cookie = match (&host.xauthority, probe.xauthority_exists) {
+                    (Some(cookie), true) => {
+                        // The cookie must be a plain file under the real home
+                        // or the runtime dir; anything else (e.g. an
+                        // XAUTHORITY pointing at a system file) is refused.
+                        let canonical = fs::canonicalize(cookie).unwrap_or_else(|_| cookie.clone());
+                        if path_within(&canonical, &host.home)
+                            || path_within(&canonical, &host.runtime_dir)
+                        {
+                            Some(cookie.clone())
+                        } else {
+                            warnings.push(format!(
+                                "Xauthority cookie {} is outside the home and \
+                             runtime directories; not binding it",
+                                cookie.display()
+                            ));
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                match cookie {
+                    Some(cookie) => {
+                        // Only this cookie file, read-only; nothing else from
+                        // the real home. A symlinked destination was already
+                        // refused by validate_spawn_paths.
+                        push_bind(&mut bw, "--ro-bind", &cookie, "/home/sandbox/.Xauthority");
+                        push_env(&mut bw, "XAUTHORITY", "/home/sandbox/.Xauthority");
+                    }
+                    None => warnings.push(
+                        "X11 transport without an Xauthority cookie: the X server \
+                     may reject the connection"
+                            .to_string(),
+                    ),
+                }
+            } else if let Some((socket, name)) = wayland {
+                let dst = format!("/run/sandbox-runtime/{name}");
+                push_bind(&mut bw, "--bind", &socket, &dst);
+                push_env(&mut bw, "WAYLAND_DISPLAY", &name);
+            } else {
+                warnings.push(
+                    "GUI requested but no display transport found (no local X11 socket, \
                  no Wayland socket); the program will run without a display"
-                    .to_string(),
-            );
+                        .to_string(),
+                );
+            }
         }
 
         // GPU: render nodes only. KMS card* nodes can modeset and capture
@@ -2453,6 +2597,13 @@ pub fn build_command(
         );
     }
 
+    if contained.is_some() {
+        warnings.push(
+            "contained window: gamescope owns the game's display, so host focus loss/minimize does not deactivate the game device"
+                .to_string(),
+        );
+    }
+
     // ---- extra env first; protected Proton env overwrites after ----
     // validate_env_key already rejects protected keys; applying extra env
     // before the executor's own values is defense in depth.
@@ -2567,6 +2718,53 @@ pub fn build_command(
         argv.push("run".into());
     }
     argv.extend(req.command.iter().cloned());
+
+    if let Some((gamescope, (width, height), helper)) = &contained {
+        // Gamescope runs outside the sandbox (it needs the host DRM
+        // primary node; the game must never see a KMS card node). Its
+        // outer SDL window can lose focus or minimize without the game
+        // seeing WM_ACTIVATEAPP(FALSE)/device-lost, because the game
+        // stays fullscreen on gamescope's nested Xwayland display.
+        // The helper substitutes the nested DISPLAY/socket into the
+        // bwrap argv, then execs it inside the systemd scope.
+        let mut outer: Vec<String> = vec!["/usr/bin/env".into(), "SDL_VIDEODRIVER=x11".into()];
+        if let Some(lib) = &gamescope.library_path {
+            outer.push(format!("LD_LIBRARY_PATH={lib}"));
+        }
+        if let Some(prefix) = &gamescope.path_prefix {
+            let inherited = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+            outer.push(format!("PATH={prefix}:{inherited}"));
+        }
+        outer.extend([
+            gamescope.host_path.to_string_lossy().into_owned(),
+            "-W".into(),
+            width.to_string(),
+            "-H".into(),
+            height.to_string(),
+            "-w".into(),
+            width.to_string(),
+            "-h".into(),
+            height.to_string(),
+            "--backend".into(),
+            "sdl".into(),
+            "--force-windows-fullscreen".into(),
+            "--nested-unfocused-refresh".into(),
+            "30".into(),
+            "--scaler".into(),
+            "fit".into(),
+            "--".into(),
+            "/usr/bin/env".into(),
+            "-u".into(),
+            "SDL_VIDEODRIVER".into(),
+            "-u".into(),
+            "LD_LIBRARY_PATH".into(),
+            helper.to_string_lossy().into_owned(),
+            "contained-exec".into(),
+            "--".into(),
+        ]);
+        outer.extend(argv);
+        argv = outer;
+    }
 
     Ok(BuiltCommand {
         argv,
@@ -3219,6 +3417,23 @@ pub fn doctor(base: &Path, host: &HostEnv) -> Vec<DoctorCheck> {
         )),
     }
 
+    // Contained window mode (gamescope). Optional: only games set to
+    // Contained need it, but it is the fix for focus-loss crashes.
+    match find_gamescope(base) {
+        Some(gamescope) => checks.push(check_opt(
+            "contained window (gamescope)",
+            true,
+            gamescope.host_path.display().to_string(),
+            "",
+        )),
+        None => checks.push(check_opt(
+            "contained window (gamescope)",
+            false,
+            "gamescope not found; contained window mode is unavailable".to_string(),
+            "install gamescope and Xwayland (sudo apt install gamescope xwayland)",
+        )),
+    }
+
     // EasyTier rooms (Open to world). Informational: provisioning
     // happens on first use, the permission grant is one-time.
     let (ok, detail, fix) = room::room_doctor_detail(base);
@@ -3273,6 +3488,8 @@ mod tests {
             input_devices: Vec::new(),
             input_devices_explicit: false,
             extra_env: Vec::new(),
+            window_mode: "default".to_string(),
+            window_resolution: "1280x720".to_string(),
         }
     }
 
@@ -4447,6 +4664,54 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn contained_window_wraps_command_in_gamescope() {
+        let base = temp_base("contained");
+        let root = base.join("gamescope/root");
+        let bin = root.join("usr/games/gamescope");
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::create_dir_all(root.join("usr/lib/x86_64-linux-gnu")).unwrap();
+        fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let helper = base.join("bin/vaultplay-room-helper");
+        fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        fs::write(&helper, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut r = req();
+        r.window_mode = "contained".to_string();
+        r.window_resolution = "1024x768".to_string();
+        let built = build_command(
+            &base,
+            &r,
+            &ExecOptions::default(),
+            &host(),
+            &probe_with_etc(),
+        )
+        .expect("build contained");
+        // Gamescope outside, game inside: outer argv starts with env +
+        // gamescope, bwrap only sees the nested socket placeholder.
+        assert_eq!(built.argv[0], "/usr/bin/env");
+        assert!(built
+            .argv
+            .iter()
+            .any(|a| a.ends_with("/gamescope/root/usr/games/gamescope")));
+        assert!(argv_has_pair(
+            &built.argv,
+            "--nested-unfocused-refresh",
+            "30"
+        ));
+        assert!(built.argv.contains(&"contained-exec".to_string()));
+        assert!(built
+            .argv
+            .contains(&"__VAULTPLAY_CONTAINED_SOCKET__".to_string()));
+        assert!(built.argv.windows(3).any(|w| {
+            w[0] == "--setenv" && w[1] == "DISPLAY" && w[2] == "__VAULTPLAY_CONTAINED_DISPLAY__"
+        }));
+        assert_eq!(built.argv.last().map(String::as_str), Some("/bin/true"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn request_compatibility_env_wins_and_is_allowlisted() {
         let base = temp_base("compat-env");

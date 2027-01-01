@@ -1749,7 +1749,12 @@ fn graphics_compatibility_wined3d_virtual_desktop_and_gpu_env() {
         vec![
             "explorer".to_string(),
             "/desktop=VaultPlay,1024x768".to_string(),
-            format!("{GAME_BIND_DST}/OldGame.exe"),
+            format!(
+                "Z:\\{}",
+                format!("{GAME_BIND_DST}/OldGame.exe")
+                    .trim_start_matches("/")
+                    .replace("/", "\\")
+            ),
             "-windowed".to_string(),
         ]
     );
@@ -1865,7 +1870,7 @@ fn legacy_preset_and_per_game_proton_override_persist() {
     let lib = open(&td);
     let entry = lib.get(&game.id).unwrap();
     assert_eq!(entry.graphics_renderer, GRAPHICS_DXVK);
-    assert_eq!(entry.window_mode, WINDOW_VIRTUAL_DESKTOP);
+    assert_eq!(entry.window_mode, WINDOW_CONTAINED);
     assert_eq!(entry.window_resolution, "1024x768");
     assert_eq!(entry.gpu_preference, GPU_INTEGRATED);
     assert_eq!(entry.frame_rate_limit, 30);
@@ -1875,13 +1880,9 @@ fn legacy_preset_and_per_game_proton_override_persist() {
     );
 
     let request = lib.play_request(entry).unwrap();
-    assert_eq!(
-        request.command[..2],
-        [
-            "explorer".to_string(),
-            "/desktop=VaultPlay,1024x768".to_string()
-        ]
-    );
+    assert_eq!(request.window_mode, WINDOW_CONTAINED);
+    assert_eq!(request.window_resolution, "1024x768");
+    assert_eq!(request.command, vec![format!("{GAME_BIND_DST}/Legacy.exe")]);
     assert!(request
         .extra_env
         .contains(&("DXVK_FRAME_RATE".into(), "30".into())));

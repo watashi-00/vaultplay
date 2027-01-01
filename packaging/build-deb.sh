@@ -25,7 +25,7 @@ Version: $VERSION
 Section: games
 Priority: optional
 Architecture: $ARCH
-Depends: bubblewrap, systemd, curl, unzip, polkitd | policykit-1, libfontconfig1, libxkbcommon0, libwayland-client0, libgl1
+Depends: bubblewrap, gamescope, xwayland, systemd, curl, unzip, polkitd | policykit-1, libfontconfig1, libxkbcommon0, libwayland-client0, libgl1
 Maintainer: watashi-00 <94692745+watashi-00@users.noreply.github.com>
 Description: Isolated game library and Proton sandbox manager
  Each game runs in its own bubblewrap namespace and cgroup scope,

@@ -2273,7 +2273,7 @@ export component AppWindow inherits Window {
                                     spacing: 12px;
                                     SectionTitle { text: "Compatibility"; }
                                     Text {
-                                        text: "Old game loads, then black-screens or page-faults? Apply the legacy preset, then try another Proton build or WineD3D. Integrated GPU can dodge a broken discrete Vulkan driver.";
+                                        text: "Crashes when the game loses focus or is restored from the taskbar? Use Contained window: the game keeps its own fullscreen display inside gamescope, so minimizing the outer window does not deactivate it. Virtual desktop is the fallback for titles that dislike gamescope.";
                                         color: Theme.muted;
                                         font-size: 12px;
                                         wrap: word-wrap;
@@ -2302,7 +2302,7 @@ export component AppWindow inherits Window {
                                             ComboBox {
                                                 height: 38px;
                                                 enabled: !root.d-removing;
-                                                model: ["Game default", "Virtual desktop window"];
+                                                model: ["Game default", "Virtual desktop window", "Contained window (gamescope)"];
                                                 current-index <=> root.sb-window-index;
                                                 accessible-label: "Window mode";
                                                 selected(value) => {
@@ -2316,13 +2316,13 @@ export component AppWindow inherits Window {
                                         VerticalLayout {
                                             spacing: 6px;
                                             horizontal-stretch: 1;
-                                            FieldLabel { text: "Virtual desktop resolution"; }
+                                            FieldLabel { text: "Contained / virtual resolution"; }
                                             LineEdit {
                                                 height: 38px;
-                                                enabled: !root.d-removing && root.sb-window-index == 1;
+                                                enabled: !root.d-removing && root.sb-window-index != 0;
                                                 text <=> root.sb-window-resolution;
                                                 placeholder-text: "1280x720";
-                                                accessible-label: "Virtual desktop resolution";
+                                                accessible-label: "Contained or virtual desktop resolution";
                                                 accepted(t) => { root.sb-compat-text-commit(t, root.sb-frame-rate); }
                                                 changed has-focus => {
                                                     if (!self.has-focus) {
