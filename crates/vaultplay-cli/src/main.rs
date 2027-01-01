@@ -36,6 +36,7 @@ Usage:
   sandbox list
   sandbox rm <name> [--yes]
   sandbox doctor
+  sandbox dlls <game.exe> [--name PROFILE] [--install --yes]
   sandbox room <status|provision|grant|host|join> (see sandbox room --help)
   sandbox --version
 
@@ -610,6 +611,154 @@ fn cmd_rm(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_dlls(args: &[String]) -> i32 {
+    let mut exe: Option<PathBuf> = None;
+    let mut profile = "default".to_string();
+    let mut install = false;
+    let mut yes = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" => {
+                i += 1;
+                profile = args
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| die("--name expects a value"));
+            }
+            "--install" => install = true,
+            "--yes" | "-y" => yes = true,
+            "--help" | "-h" => {
+                println!("usage: sandbox dlls <game.exe> [--name PROFILE] [--install --yes]");
+                return 0;
+            }
+            other if !other.starts_with("--") && exe.is_none() => exe = Some(expand_user(other)),
+            other => die(&format!("unknown dlls option {other:?}")),
+        }
+        i += 1;
+    }
+    let exe = exe.unwrap_or_else(|| {
+        die("usage: sandbox dlls <game.exe> [--name PROFILE] [--install --yes]")
+    });
+    let imports = vaultplay_core::pe_imports_file(&exe)
+        .unwrap_or_else(|| die(&format!("cannot parse PE imports of {}", exe.display())));
+    println!("arch: {}", imports.arch.unwrap_or("unknown"));
+    let base = base_dir();
+    let profile_dir = base.join("profiles").join(&profile);
+    let game_dir = exe.parent().map(|d| d.to_path_buf());
+    let mut missing = Vec::new();
+    for dll in &imports.dlls {
+        let package = vaultplay_core::package_for_dll(dll);
+        let present = vaultplay_core::dll_present(&profile_dir, game_dir.as_deref(), dll);
+        match package {
+            Some(package) if !present => {
+                println!("missing: {dll} (official package available)");
+                missing.push(vaultplay_core::MissingDll {
+                    dll: dll.clone(),
+                    package: Some(package),
+                });
+            }
+            Some(_) => println!("present: {dll}"),
+            None => {}
+        }
+    }
+    if missing.is_empty() {
+        println!("no catalog DLLs missing for profile {profile}");
+        return 0;
+    }
+    let packages = vaultplay_core::packages_for_missing_arch(&missing, imports.arch);
+    if !install {
+        println!("run with --install --yes to download (SHA-256 pinned) and install into profile {profile}");
+        return 1;
+    }
+    if !yes {
+        die("--install downloads and runs official redistributable installers in the profile; pass --yes to confirm");
+    }
+    let requested: Vec<String> = missing.iter().map(|m| m.dll.clone()).collect();
+    for package in packages {
+        println!("downloading {} ...", package.name);
+        if let Err(e) = vaultplay_core::download_dll_package(&base, package) {
+            die(&e.to_string());
+        }
+        let steps: Vec<Vec<String>> = {
+            let mut first = vec![format!("/work/redist/{}", package.file_name)];
+            first.extend(package.install_args.iter().map(|a| a.to_string()));
+            let mut steps = vec![first];
+            if let Some(second) = package.second_command {
+                steps.push(second.iter().map(|a| a.to_string()).collect());
+            }
+            steps
+        };
+        for command in steps {
+            let _ = std::fs::create_dir_all(profile_dir.join("work/redist"));
+            let req = RunRequest {
+                profile: profile.clone(),
+                cpu: "400%".into(),
+                mem: "8G".into(),
+                pids: 1024,
+                net: false,
+                network_mode: "off".into(),
+                proton: true,
+                binds: vec![Bind {
+                    src: base.join("redist").join(package.file_name),
+                    dst: format!("/work/redist/{}", package.file_name),
+                    writable: false,
+                }],
+                command,
+                cwd: None,
+                input_devices: Vec::new(),
+                input_devices_explicit: true,
+                extra_env: Vec::new(),
+                window_mode: "default".into(),
+                window_resolution: "1280x720".into(),
+            };
+            let exec_opts = ExecOptions {
+                gui: true,
+                audio: false,
+                input: false,
+                proton_dir: None,
+                extra_env: Vec::new(),
+                wrap_proton: true,
+            };
+            let host = HostEnv::from_env();
+            let probe = FsProbe::real();
+            let _lock =
+                lock_profile(&base, &profile, false).unwrap_or_else(|e| die(&e.to_string()));
+            ensure_profile(&base, &profile).unwrap_or_else(|e| die(&e.to_string()));
+            let built = build_command(&base, &req, &exec_opts, &host, &probe)
+                .unwrap_or_else(|e| die(&e.to_string()));
+            validate_spawn_paths(&base, &req).unwrap_or_else(|e| die(&e.to_string()));
+            let (program, rest) = built
+                .argv
+                .split_first()
+                .unwrap_or_else(|| die("empty command"));
+            let status = Command::new(program)
+                .args(rest)
+                .status()
+                .unwrap_or_else(|e| die(&format!("cannot run installer: {e}")));
+            if !vaultplay_core::redist_exit_is_success(status.code()) {
+                die(&format!(
+                    "{} installer exited with {}",
+                    package.name, status
+                ));
+            }
+        }
+        if package.id == "directx-jun2010" {
+            vaultplay_core::cleanup_directx_extraction(&profile_dir);
+        }
+        let absent = vaultplay_core::verify_package_dlls(&profile_dir, package, &requested);
+        if !absent.is_empty() {
+            die(&format!(
+                "{} installed but {} still missing from profile",
+                package.name,
+                absent.join(", ")
+            ));
+        }
+        println!("installed and verified: {}", package.name);
+    }
+    0
+}
+
 fn cmd_doctor() -> i32 {
     let base = base_dir();
     let host = HostEnv::from_env();
@@ -951,6 +1100,7 @@ fn main() {
         }
         "rm" => cmd_rm(rest),
         "room" => cmd_room(rest),
+        "dlls" => cmd_dlls(rest),
         "doctor" => {
             if rest.iter().any(|a| a == "--help" || a == "-h") {
                 println!("usage: sandbox doctor");

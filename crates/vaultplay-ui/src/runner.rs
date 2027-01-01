@@ -18,7 +18,136 @@ use crate::util;
 use crate::AppWindow;
 
 pub fn start_run(ui: &AppWindow, state: &mut AppState, entry_id: &str, kind: RunKind) {
+    if kind != RunKind::Redist && prescan_dlls(ui, state, entry_id, kind) {
+        return;
+    }
     start_run_inner(ui, state, entry_id, kind, None)
+}
+
+/// PE import pre-scan: before launching, check the executable's
+/// imported DLLs against the catalog and the prefix. Only catalog
+/// DLLs that are actually absent prompt; unknown imports are left to
+/// the post-crash log scan. Returns true when a prompt was shown.
+fn prescan_dlls(ui: &AppWindow, state: &mut AppState, entry_id: &str, kind: RunKind) -> bool {
+    if state.running.is_some() || state.dll_prescan_prompted.contains(entry_id) {
+        return false;
+    }
+    let Some(entry) = state.lib.get(entry_id).cloned() else {
+        return false;
+    };
+    let exe = state
+        .lib
+        .valid_installed(&entry)
+        .unwrap_or_else(|| std::path::PathBuf::from(&entry.source_exe));
+    let Some(imports) = vaultplay_core::pe_imports_file(&exe) else {
+        return false;
+    };
+    let profile_dir = state.lib.profile_dir(&entry);
+    let game_dir = exe.parent().map(|d| d.to_path_buf());
+    let missing: Vec<vaultplay_core::MissingDll> = imports
+        .dlls
+        .iter()
+        .filter_map(|dll| {
+            let package = vaultplay_core::package_for_dll(dll)?;
+            if entry
+                .dll_packages_installed
+                .iter()
+                .any(|id| id == package.id)
+                || vaultplay_core::dll_present(&profile_dir, game_dir.as_deref(), dll)
+            {
+                return None;
+            }
+            Some(vaultplay_core::MissingDll {
+                dll: dll.clone(),
+                package: Some(package),
+            })
+        })
+        .collect();
+    if missing.is_empty() {
+        return false;
+    }
+    let packages = vaultplay_core::packages_for_missing_arch(&missing, imports.arch)
+        .into_iter()
+        .filter(|package| {
+            !entry
+                .dll_packages_installed
+                .iter()
+                .any(|id| id == package.id)
+        })
+        .collect::<Vec<_>>();
+    if packages.is_empty() {
+        return false;
+    }
+    state.dll_prescan_prompted.insert(entry_id.to_string());
+    prompt_dll_packages(
+        ui,
+        state,
+        entry_id,
+        &missing,
+        packages,
+        Some(kind),
+        "before launch",
+    );
+    true
+}
+
+fn prompt_dll_packages(
+    ui: &AppWindow,
+    state: &mut AppState,
+    entry_id: &str,
+    missing: &[vaultplay_core::MissingDll],
+    packages: Vec<&'static vaultplay_core::DllPackage>,
+    return_kind: Option<RunKind>,
+    when: &str,
+) {
+    let dlls = missing
+        .iter()
+        .map(|item| item.dll.clone())
+        .collect::<Vec<_>>();
+    let unknown = vaultplay_core::unknown_missing_dlls(missing);
+    let package_names = packages
+        .iter()
+        .map(|package| package.name)
+        .collect::<Vec<_>>()
+        .join("\n\u{2022} ");
+    let unknown_note = if unknown.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nNo official package is known for: {}. You can provision those manually via host-dlls (see README).",
+            unknown.join(", ")
+        )
+    };
+    append_game_log(
+        ui,
+        state,
+        entry_id,
+        &[format!(
+            "warning: missing DLL(s) detected {when}: {}",
+            dlls.join(", ")
+        )],
+    );
+    refresh_all(ui, state);
+    open_dialog_queued(
+        ui,
+        state,
+        DialogState {
+            kind: DialogKind::DllPrompt,
+            title: "Missing Windows DLL detected".to_string(),
+            body: format!(
+                "Missing DLL(s): {}.\n\nVaultPlay can download the official redistributable(s) below (SHA-256 pinned) and install them only inside this game's isolated profile:\n\u{2022} {}{}\n\nDownload and install now?",
+                dlls.join(", "),
+                package_names,
+                unknown_note
+            ),
+            confirm_label: "Download and install".to_string(),
+            target_id: Some(entry_id.to_string()),
+            dll_packages: packages,
+            dll_missing: dlls,
+            pending_run: return_kind,
+            ..DialogState::default()
+        },
+    );
 }
 
 pub fn start_next_redist(ui: &AppWindow, state: &mut AppState) {
@@ -27,14 +156,20 @@ pub fn start_next_redist(ui: &AppWindow, state: &mut AppState) {
     };
     let Some((package, step)) = state.dll_queue.pop_front() else {
         state.dll_entry_id = None;
+        state.dll_current = None;
+        let return_kind = state.dll_return_kind.take();
         show_info(
             ui,
             state,
-            "Official redistributable(s) installed in the isolated profile. Try the game again.",
+            "Official redistributable(s) installed and verified in the isolated profile.",
         );
         refresh_all(ui, state);
+        if let Some(kind) = return_kind {
+            start_run(ui, state, &entry_id, kind);
+        }
         return;
     };
+    state.dll_current = Some((package, step));
     let Some(entry) = state.lib.get(&entry_id).cloned() else {
         state.dll_queue.clear();
         state.dll_entry_id = None;
@@ -51,12 +186,23 @@ pub fn start_next_redist(ui: &AppWindow, state: &mut AppState) {
             request.network_mode = vaultplay_core::NETWORK_OFF.to_string();
             // A redistributable installer is not gameplay: no frame
             // cap, even when the request was derived from Play.
-            request
-                .extra_env
-                .retain(|(key, _)| key != "DXVK_FRAME_RATE");
+            request.extra_env.retain(|(key, _)| {
+                !matches!(
+                    key.as_str(),
+                    "DXVK_FRAME_RATE"
+                        | "__NV_PRIME_RENDER_OFFLOAD"
+                        | "__VK_LAYER_NV_optimus"
+                        | "__GLX_VENDOR_LIBRARY_NAME"
+                        | "DRI_PRIME"
+                )
+            });
+            // Silent installer: plain window, no contained/virtual
+            // desktop or GPU pinning inherited from the game preset.
+            request.window_mode = vaultplay_core::WINDOW_DEFAULT.to_string();
+            let _ = std::fs::create_dir_all(state.lib.profile_dir(&entry).join("work/redist"));
             request.binds.push(vaultplay_core::Bind {
-                src: state.base.join("redist"),
-                dst: "/work/redist".to_string(),
+                src: state.base.join("redist").join(package.file_name),
+                dst: format!("/work/redist/{}", package.file_name),
                 writable: false,
             });
             if step == 0 {
@@ -706,77 +852,182 @@ fn finish_run(
     ui.set_busy(false);
     ui.set_stopping(false);
 
+    if state.dll_timed_out {
+        state.dll_timed_out = false;
+        state.dll_queue.clear();
+        state.dll_entry_id = None;
+        state.dll_current = None;
+        show_execution_error(
+            ui,
+            state,
+            entry_id,
+            "the redistributable installer timed out after 10 minutes and was stopped",
+        );
+        refresh_all(ui, state);
+        return;
+    }
     if was_stopped {
         show_info(ui, state, "Stopped.");
         refresh_all(ui, state);
         return;
     }
 
-    if exit_code != Some(0) && kind != RunKind::Redist {
+    if kind != RunKind::Redist {
         let log_text = state
             .logs
             .get(entry_id)
             .map(|log| log.text().to_string())
             .unwrap_or_default();
         let missing = vaultplay_core::detect_missing_dlls(&log_text);
-        let packages: Vec<&'static vaultplay_core::DllPackage> =
-            vaultplay_core::packages_for_missing(&missing)
-                .into_iter()
-                .filter(|package| {
-                    !state
-                        .dll_attempted
-                        .contains(&(entry_id.to_string(), package.id))
-                })
-                .collect();
-        if !packages.is_empty() {
-            let dlls = missing
-                .iter()
-                .map(|item| item.dll.clone())
-                .collect::<Vec<_>>();
-            let package_names = packages
-                .iter()
-                .map(|package| package.name)
-                .collect::<Vec<_>>()
-                .join("\n• ");
-            append_game_log(
-                ui,
-                state,
-                entry_id,
-                &[format!(
-                    "warning: missing DLL(s) detected: {}",
-                    dlls.join(", ")
-                )],
-            );
-            refresh_all(ui, state);
-            open_dialog_queued(
-                ui,
-                state,
-                DialogState {
-                    kind: DialogKind::DllPrompt,
-                    title: "Missing Windows DLL detected".to_string(),
-                    body: format!(
-                        "The log reports missing DLL(s): {}.\n\nVaultPlay can download the official Microsoft redistributable(s) below and install them only inside this game's isolated profile:\n• {}\n\nDownload from Microsoft and install now?",
-                        dlls.join(", "),
-                        package_names
+        if !missing.is_empty() {
+            let entry = state.lib.get(entry_id).cloned();
+            let arch = entry.as_ref().and_then(|entry| {
+                let exe = state
+                    .lib
+                    .valid_installed(entry)
+                    .unwrap_or_else(|| std::path::PathBuf::from(&entry.source_exe));
+                vaultplay_core::pe_imports_file(&exe).and_then(|imports| imports.arch)
+            });
+            let packages: Vec<&'static vaultplay_core::DllPackage> =
+                vaultplay_core::packages_for_missing_arch(&missing, arch)
+                    .into_iter()
+                    .filter(|package| {
+                        !entry
+                            .as_ref()
+                            .map(|e| e.dll_packages_installed.iter().any(|id| id == package.id))
+                            .unwrap_or(false)
+                    })
+                    .collect();
+            if !packages.is_empty() {
+                prompt_dll_packages(
+                    ui,
+                    state,
+                    entry_id,
+                    &missing,
+                    packages,
+                    Some(kind),
+                    "in the log",
+                );
+                return;
+            }
+            let unknown = vaultplay_core::unknown_missing_dlls(&missing);
+            if !unknown.is_empty() && exit_code != Some(0) {
+                append_game_log(
+                    ui,
+                    state,
+                    entry_id,
+                    &[format!(
+                        "warning: missing DLL(s) with no known official package: {}",
+                        unknown.join(", ")
+                    )],
+                );
+                show_execution_error(
+                    ui,
+                    state,
+                    entry_id,
+                    &format!(
+                        "missing DLL(s) {}: no official redistributable package is known. Provision them manually via host-dlls (see README).",
+                        unknown.join(", ")
                     ),
-                    confirm_label: "Download and install".to_string(),
-                    target_id: Some(entry_id.to_string()),
-                    dll_packages: packages,
-                    ..DialogState::default()
-                },
-            );
-            return;
+                );
+                refresh_all(ui, state);
+                return;
+            }
         }
     }
 
     match kind {
         RunKind::Redist => {
-            if exit_code == Some(0) {
+            if vaultplay_core::redist_exit_is_success(exit_code) {
+                let current = state.dll_current.take();
+                if let Some((package, step)) = current {
+                    let is_final = package.second_command.is_none() || step > 0;
+                    if is_final {
+                        let profile_dir = state
+                            .lib
+                            .get(entry_id)
+                            .map(|entry| state.lib.profile_dir(entry));
+                        let absent = profile_dir
+                            .as_ref()
+                            .map(|dir| {
+                                vaultplay_core::verify_package_dlls(
+                                    dir,
+                                    package,
+                                    &state.dll_missing,
+                                )
+                            })
+                            .unwrap_or_default();
+                        if package.id == "directx-jun2010" {
+                            if let Some(dir) = &profile_dir {
+                                vaultplay_core::cleanup_directx_extraction(dir);
+                            }
+                        }
+                        if absent.is_empty() {
+                            if let Some(entry) = state.lib.get_mut(entry_id) {
+                                if !entry
+                                    .dll_packages_installed
+                                    .iter()
+                                    .any(|id| id == package.id)
+                                {
+                                    entry.dll_packages_installed.push(package.id.to_string());
+                                }
+                                entry.dll_packages_attempted.retain(|id| id != package.id);
+                            }
+                            if let Err(e) = state.lib.save() {
+                                show_execution_error(
+                                    ui,
+                                    state,
+                                    entry_id,
+                                    &format!("could not save the library: {e}"),
+                                );
+                            }
+                        } else {
+                            if let Some(entry) = state.lib.get_mut(entry_id) {
+                                if !entry
+                                    .dll_packages_attempted
+                                    .iter()
+                                    .any(|id| id == package.id)
+                                {
+                                    entry.dll_packages_attempted.push(package.id.to_string());
+                                }
+                            }
+                            let _ = state.lib.save();
+                            state.dll_queue.clear();
+                            state.dll_entry_id = None;
+                            state.dll_return_kind = None;
+                            show_execution_error(
+                                ui,
+                                state,
+                                entry_id,
+                                &format!(
+                                    "{} exited with {code_label} but {} still missing from the profile; not relaunching",
+                                    package.name,
+                                    absent.join(", ")
+                                ),
+                            );
+                            refresh_all(ui, state);
+                            return;
+                        }
+                    }
+                }
                 refresh_all(ui, state);
                 start_next_redist(ui, state);
             } else {
+                if let Some((package, _)) = state.dll_current.take() {
+                    if let Some(entry) = state.lib.get_mut(entry_id) {
+                        if !entry
+                            .dll_packages_attempted
+                            .iter()
+                            .any(|id| id == package.id)
+                        {
+                            entry.dll_packages_attempted.push(package.id.to_string());
+                        }
+                    }
+                    let _ = state.lib.save();
+                }
                 state.dll_queue.clear();
                 state.dll_entry_id = None;
+                state.dll_return_kind = None;
                 show_execution_error(
                     ui,
                     state,
@@ -1001,6 +1252,19 @@ pub fn stop_run_sync(ui: &AppWindow, state: &mut AppState) -> bool {
 /// credit so a GUI crash loses at most ~30s of playtime.
 pub fn timer_tick(ui: &AppWindow, state: &mut AppState) {
     state.tick += 1;
+    let redist_timed_out = state
+        .running
+        .as_ref()
+        .map(|run| {
+            run.kind == RunKind::Redist
+                && !run.stopping
+                && run.started.elapsed() > Duration::from_secs(600)
+        })
+        .unwrap_or(false);
+    if redist_timed_out {
+        state.dll_timed_out = true;
+        stop_run(ui, state);
+    }
     crate::app::room_tick(ui, state);
     // Saved indicators fade after a few seconds.
     if let Some(at) = state.sb_saved_at {

@@ -133,6 +133,7 @@ pub struct DialogState {
     pub import_candidates: Vec<ImportCandidate>,
     pub import_selected: HashSet<usize>,
     pub dll_packages: Vec<&'static DllPackage>,
+    pub dll_missing: Vec<String>,
     /// Run to retry after a generic-parent confirmation.
     pub pending_run: Option<RunKind>,
 }
@@ -161,6 +162,7 @@ impl Default for DialogState {
             import_candidates: Vec::new(),
             import_selected: HashSet::new(),
             dll_packages: Vec::new(),
+            dll_missing: Vec::new(),
             pending_run: None,
         }
     }
@@ -243,9 +245,15 @@ pub struct AppState {
     pub proton_loading: bool,
     pub proton_status: String,
     pub import_loading: bool,
-    pub dll_attempted: HashSet<(String, &'static str)>,
     pub dll_queue: VecDeque<(&'static DllPackage, usize)>,
     pub dll_entry_id: Option<String>,
+    pub dll_missing: Vec<String>,
+    pub dll_current: Option<(&'static DllPackage, usize)>,
+    pub dll_timed_out: bool,
+    pub dll_return_kind: Option<RunKind>,
+    /// Entry ids whose PE pre-scan prompt was already shown this
+    /// session, so declining does not block every Play click.
+    pub dll_prescan_prompted: HashSet<String>,
     pub cover_cache: HashMap<String, Image>,
     pub cover_broken: HashSet<String>,
     pub cover_inflight: HashSet<String>,
@@ -354,9 +362,13 @@ impl AppState {
             proton_loading: false,
             proton_status: String::new(),
             import_loading: false,
-            dll_attempted: HashSet::new(),
             dll_queue: VecDeque::new(),
             dll_entry_id: None,
+            dll_missing: Vec::new(),
+            dll_current: None,
+            dll_timed_out: false,
+            dll_return_kind: None,
+            dll_prescan_prompted: HashSet::new(),
             cover_cache: HashMap::new(),
             cover_broken: HashSet::new(),
             cover_inflight: HashSet::new(),

@@ -230,3 +230,110 @@ pub fn extract_exe_icon(data: &[u8]) -> Option<Vec<u8>> {
     }
     Some(out)
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeImports {
+    /// "x86", "x64" or "arm64" from the COFF machine type.
+    pub arch: Option<&'static str>,
+    /// Imported DLL names, lowercased, de-duplicated, sorted.
+    pub dlls: Vec<String>,
+}
+
+fn c_string(data: &[u8], off: usize) -> Option<String> {
+    let slice = data.get(off..off.saturating_add(512).min(data.len()))?;
+    let end = slice.iter().position(|b| *b == 0)?;
+    let text = std::str::from_utf8(&slice[..end]).ok()?;
+    Some(text.to_ascii_lowercase())
+}
+
+/// Parse the PE import directory: machine architecture plus imported
+/// DLL names. Hostile-input safe like the icon parser: bounded reads,
+/// capped counts, `None` on malformed files.
+pub fn pe_imports(data: &[u8]) -> Option<PeImports> {
+    if data.len() < 0x40 || data.len() > MAX_PE_BYTES || &data[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_off = u32_at(data, 0x3c)? as usize;
+    if data.get(pe_off..pe_off.checked_add(4)?)? != b"PE\0\0" {
+        return None;
+    }
+    let coff = pe_off.checked_add(4)?;
+    let machine = u16_at(data, coff)?;
+    let arch = match machine {
+        0x14c => Some("x86"),
+        0x8664 => Some("x64"),
+        0xaa64 => Some("arm64"),
+        _ => None,
+    };
+    let n_sections = u16_at(data, coff.checked_add(2)?)? as usize;
+    if n_sections == 0 || n_sections > MAX_SECTIONS {
+        return None;
+    }
+    let opt_size = u16_at(data, coff.checked_add(16)?)? as usize;
+    let opt = coff.checked_add(20)?;
+    let magic = u16_at(data, opt)?;
+    let dir_base = opt.checked_add(match magic {
+        0x20b => 112,
+        0x10b => 96,
+        _ => return None,
+    })?;
+    if dir_base.checked_add(16)? > opt.checked_add(opt_size)? {
+        return None;
+    }
+    // Import directory is data-directory index 1 (offset 8).
+    let import_rva = u32_at(data, dir_base.checked_add(8)?)?;
+    let sec_off = opt.checked_add(opt_size)?;
+    let mut sections = Vec::with_capacity(n_sections);
+    for i in 0..n_sections {
+        let off = sec_off.checked_add(i.checked_mul(40)?)?;
+        let vsize = u32_at(data, off.checked_add(8)?)?;
+        let vaddr = u32_at(data, off.checked_add(12)?)?;
+        let raw_size = u32_at(data, off.checked_add(16)?)?;
+        let raw_ptr = u32_at(data, off.checked_add(20)?)?;
+        sections.push(Section {
+            vaddr,
+            vsize: vsize.max(raw_size),
+            raw_ptr,
+        });
+    }
+    let mut dlls = std::collections::BTreeSet::new();
+    if import_rva != 0 {
+        let mut desc = rva_to_off(&sections, import_rva)?;
+        for _ in 0..512 {
+            let name_rva = u32_at(data, desc.checked_add(12)?)?;
+            let first_thunk = u32_at(data, desc.checked_add(16)?)?;
+            if name_rva == 0 && first_thunk == 0 {
+                break;
+            }
+            if name_rva != 0 {
+                if let Some(off) = rva_to_off(&sections, name_rva) {
+                    if let Some(name) = c_string(data, off) {
+                        if name.ends_with(".dll") && name.len() > 4 {
+                            dlls.insert(name);
+                        }
+                    }
+                }
+            }
+            desc = desc.checked_add(20)?;
+        }
+    }
+    Some(PeImports {
+        arch,
+        dlls: dlls.into_iter().collect(),
+    })
+}
+
+/// Read at most 256 MiB of `path` and parse its imports.
+pub fn pe_imports_file(path: &std::path::Path) -> Option<PeImports> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_PE_BYTES as u64 {
+        return None;
+    }
+    let mut data = Vec::with_capacity(meta.len() as usize);
+    std::fs::File::open(path)
+        .ok()?
+        .read_to_end(&mut data)
+        .ok()?;
+    pe_imports(&data)
+}

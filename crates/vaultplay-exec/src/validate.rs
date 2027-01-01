@@ -114,6 +114,19 @@ pub(crate) fn validate_bind_src(
             return Ok(warnings);
         }
     }
+    // The redistributable cache is VaultPlay's own verified download
+    // store: a single read-only installer file directly under
+    // <base>/redist may be bound for DLL automation. The directory
+    // itself and writable binds stay refused.
+    let redist = canonical_base.join("redist");
+    if !writable
+        && src.parent() == Some(redist.as_path())
+        && fs::symlink_metadata(src)
+            .map(|m| m.is_file())
+            .unwrap_or(false)
+    {
+        return Ok(warnings);
+    }
     // Other profiles (and the base itself) are never bindable: that would
     // cross the per-profile isolation boundary.
     let profiles = canonical_base.join("profiles");

@@ -2,9 +2,17 @@
 
 ## Unreleased
 
-- Cache Rust dependencies and build artifacts in CI and release
-  workflows (Swatinem/rust-cache, shared per OS/arch between CI
-  and release jobs).
+- Complete the **DLL automation**: PE import pre-scan with
+  architecture selection before launch (log scan kept as fallback,
+  including exit-0 dialogs), catalog extended to Visual C++
+  2005/2008/2012, the full DirectX June 2010 DLL family, MFC/ATL
+  variants and OpenAL 1.1, unknown DLLs reported by name with the
+  host-dlls route, every download SHA-256 pinned with redirect-host
+  validation and cache revalidation, redistributable exit codes
+  3010/1638 treated as success, post-install verification in the
+  prefix (including WinSxS), automatic relaunch, persisted
+  installed/attempted packages per game, installer timeout,
+  DirectX extraction cleanup, and `sandbox dlls` in the CLI.
 
 - Reorganize **Game Servers**: Available Games (cover, status,
   Open) on the left is the host selector, with the LAN toggle,
@@ -12,8 +20,8 @@
   Join a game server sits on the right and the Peers Connection
   Viewer below lists connected peers (name, room address,
   latency) from the live room snapshot. The separate Host card
-  is gone. README screenshots now show a filled library of real games
-  with My games, Game Servers and a game page.
+  is gone. README screenshots now show a filled library with
+  My games, Game Servers and a game page.
 - Add a **My games** section to the sidebar below Settings: every
   library game with its cover icon and name, most recently played
   first, running indicator included; clicking a game opens it.

@@ -18,7 +18,7 @@ pub use dll_catalog::*;
 pub use features::*;
 pub use gpu::*;
 pub use input::*;
-pub use pe::extract_exe_icon;
+pub use pe::{extract_exe_icon, pe_imports, pe_imports_file, PeImports};
 pub use room::*;
 
 use serde::{Deserialize, Serialize};

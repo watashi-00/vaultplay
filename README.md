@@ -201,7 +201,18 @@ removal fails closed if that cannot be verified.
 
 ## Native Windows DLLs
 
-Some installers and games need native Windows runtime DLLs that Wine
+Before launch VaultPlay scans the game's PE imports, and after a
+crash it scans the Wine log, for missing runtime DLLs. When an
+official redistributable covers them (Visual C++ 2005-2022, DirectX
+June 2010, OpenAL 1.1), it asks first, downloads the installer from
+the vendor with a pinned SHA-256, installs it only inside that game's
+isolated profile with the network off, verifies the DLLs actually
+landed in the prefix, and relaunches the game. Unknown DLLs are
+reported by name instead of silently ignored. The CLI equivalent is
+`sandbox dlls <game.exe> [--name PROFILE] [--install --yes]`.
+
+For DLLs with no official package, provision them manually: some
+installers and games need native Windows runtime DLLs that Wine
 does not ship (for example `mfc42.dll` for Inno Setup skins). Put 32-bit
 DLLs in `~/.local/share/sandbox-manager/host-dlls/i386/` and 64-bit DLLs
 in `~/.local/share/sandbox-manager/host-dlls/x86_64/`. Before every

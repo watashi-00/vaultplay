@@ -50,6 +50,8 @@ pub(crate) const ENTRY_RESERVED_KEYS: &[&str] = &[
     "gpu_preference",
     "frame_rate_limit",
     "proton_dir",
+    "dll_packages_installed",
+    "dll_packages_attempted",
 ];
 pub(crate) const PROFILE_RESERVED_KEYS: &[&str] = &["id", "name", "description", "icon"];
 pub(crate) const SETTINGS_RESERVED_KEYS: &[&str] = &[

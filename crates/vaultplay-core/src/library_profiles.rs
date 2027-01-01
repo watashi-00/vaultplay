@@ -585,6 +585,8 @@ impl Library {
             gpu_preference: default_gpu_preference(),
             frame_rate_limit: 0,
             proton_dir: None,
+            dll_packages_installed: Vec::new(),
+            dll_packages_attempted: Vec::new(),
             extra: {
                 let mut extra = Map::new();
                 if generic_parent && opts.confirmed_generic_parent {

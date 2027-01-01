@@ -141,6 +141,14 @@ pub struct Entry {
     /// the library, so this is deliberately per game.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proton_dir: Option<String>,
+    /// DLL redistributable package ids already installed into this
+    /// game's profile (verified in the prefix), and ids attempted
+    /// but not verified. Persisted so prompts do not repeat forever
+    /// and a failed download can be retried in a later session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dll_packages_installed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dll_packages_attempted: Vec<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -179,6 +187,8 @@ impl Default for Entry {
             gpu_preference: default_gpu_preference(),
             frame_rate_limit: 0,
             proton_dir: None,
+            dll_packages_installed: Vec::new(),
+            dll_packages_attempted: Vec::new(),
             extra: Map::new(),
         }
     }

@@ -216,15 +216,10 @@ pub(crate) fn confirm_dll_prompt(ui: &AppWindow, state: &mut AppState) {
         return;
     };
     let packages = state.dialog.dll_packages.clone();
-    for package in &packages {
-        state.dll_attempted.insert((entry_id.clone(), package.id));
-    }
+    state.dll_missing = state.dialog.dll_missing.clone();
+    state.dll_return_kind = state.dialog.pending_run;
     close_dialog(ui, state);
-    show_info(
-        ui,
-        state,
-        "Downloading official Microsoft redistributable(s)…",
-    );
+    show_info(ui, state, "Downloading official redistributable(s)…");
     let base = state.base.clone();
     std::thread::spawn(move || {
         let result: std::result::Result<Vec<PathBuf>, String> = packages
