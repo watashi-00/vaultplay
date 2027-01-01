@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Harden the room capability grant: it only runs from a
+  root-owned helper (package /usr/bin or the root-owned libexec
+  copy install.sh offers), so pkexec never executes a
+  user-writable binary as root and package installs no longer
+  fail the ownership check. Targets are opened O_NOFOLLOW,
+  validated with fstat and granted with fsetxattr on the same fd,
+  all validation before any grant, with rollback on failure.
+  Packages ship a polkit action for the grant.
+- Split the executor, core and UI god files into modules;
+  build_command is now validate plus assembly stages (scope,
+  mounts, display, audio, input, binds, env, Proton, finish).
+- Remove internal audit/spec notes from the public repo.
+
 ## 0.3.1 — 2027-01-01
 
 - Add **Contained window (gamescope)** mode in Compatibility:

@@ -244,8 +244,6 @@ pub fn validate_spawn_paths(base: &Path, req: &RunRequest) -> Result<()> {
     Ok(())
 }
 
-/// Data directory: `$SANDBOX_MANAGER_HOME` or `~/.local/share/sandbox-manager`.
-
 /// Top-level directories a user bind may never shadow, nor anything under
 /// them. `/work` itself is denied but `/work/<anything>` is the normal
 /// game bind; `/home/sandbox` is denied with the rest of `/home`.

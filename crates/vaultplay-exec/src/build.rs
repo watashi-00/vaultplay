@@ -582,7 +582,7 @@ fn stage_mounts(ctx: &mut BuildCtx) -> Result<()> {
         }
         push_bind(bw, "--ro-bind", path, &dst);
     }
-    if let Some(machine_id) = synthetic_machine_id(&prof) {
+    if let Some(machine_id) = synthetic_machine_id(prof) {
         push_bind(bw, "--ro-bind", &machine_id, "/etc/machine-id");
     }
     if probe.opt {
