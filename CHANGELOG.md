@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## 0.3.1 — 2027-01-01
+
+- Add **Contained window (gamescope)** mode in Compatibility:
+  gamescope runs outside the sandbox and only its nested Xwayland
+  socket enters, so the game stays fullscreen in the nested
+  display and losing focus to another app (or minimizing to the
+  taskbar) no longer triggers the device-lost crash on restore.
+  The Legacy Direct3D preset now selects it. CLI:
+  `--window contained[:RES]`; `sandbox doctor` checks for
+  gamescope; deb/rpm/Arch packages depend on `gamescope` and
+  `xwayland`.
+- Fix virtual desktop launches passing a Unix path to the Wine
+  explorer; the game now receives a Windows `Z:\work\...` path,
+  which titles that inspect `argv[0]` or spawn helpers require.
+- Fix stale room sidecars: opening a room now cleans up managed
+  EasyTier/reflector processes left behind by a closed or crashed
+  UI before starting, and sidecars die with their parent
+  (`PR_SET_PDEATHSIG`), so a leftover `vaultplay0` TUN no longer
+  makes the next room fail with `easytier-core exited with exit
+  status: 1`.
 - Add the project EasyTier relay fallback (Oracle, sa-saopaulo-1,
   relays only `vaultplay-*` rooms) ahead of the community shared
   nodes in the default relay list, on Linux and Windows.

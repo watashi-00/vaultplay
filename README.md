@@ -127,7 +127,7 @@ anything missing, without creating profiles or changing state.
 From a release `.deb`:
 
 ```bash
-sudo apt install ./vaultplay_0.3.0_amd64.deb
+sudo apt install ./vaultplay_0.3.1_amd64.deb
 ```
 
 From source (Rust stable; build dependencies on Debian/Ubuntu:
