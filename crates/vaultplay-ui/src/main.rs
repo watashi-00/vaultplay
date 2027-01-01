@@ -187,6 +187,8 @@ fn main() -> std::process::ExitCode {
         ui.set_mp_devices(ModelRc::from(st.mp_devices_model.clone()));
         ui.set_mp_slot_rows(ModelRc::from(st.mp_slot_rows_model.clone()));
         ui.set_mp_layouts(ModelRc::from(st.mp_layouts_model.clone()));
+        ui.set_gs_games(ModelRc::from(st.gs_games_model.clone()));
+        ui.set_gs_peers(ModelRc::from(st.gs_peers_model.clone()));
         ui.set_sb_gpu_names(ModelRc::from(st.sb_gpu_names_model.clone()));
         ui.set_sb_proton_names(ModelRc::from(st.sb_proton_names_model.clone()));
     }

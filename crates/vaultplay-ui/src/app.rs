@@ -18,7 +18,8 @@ use vaultplay_exec::DoctorCheck;
 use crate::util;
 use crate::{
     AppWindow, CandidateItem, CardItem, CardRow, ChangelogBlockItem, DoctorItem, InputDeviceItem,
-    InstanceSlotItem, InstanceSlotRow, LayoutPresetItem, ProfileItem, ProfileRow, SidebarGameItem,
+    InstanceSlotItem, InstanceSlotRow, LayoutPresetItem, PeerItem, ProfileItem, ProfileRow,
+    SidebarGameItem,
 };
 
 mod actions;
@@ -198,6 +199,9 @@ pub struct AppState {
     pub invite_copied_at: Option<Instant>,
     pub mp_popup_open: bool,
     pub gs_join_status: String,
+    /// Signature of the peers model, so the 500ms room tick only
+    /// rebuilds it when the peer set actually changes.
+    pub gs_peers_sig: String,
     pub running: Option<RunState>,
     /// Per-game execution logs, keyed by entry id.
     pub logs: HashMap<String, util::LogBuffer>,
@@ -268,6 +272,8 @@ pub struct AppState {
     pub mp_devices_model: Rc<VecModel<InputDeviceItem>>,
     pub mp_slot_rows_model: Rc<VecModel<InstanceSlotRow>>,
     pub mp_layouts_model: Rc<VecModel<LayoutPresetItem>>,
+    pub gs_games_model: Rc<VecModel<CardItem>>,
+    pub gs_peers_model: Rc<VecModel<PeerItem>>,
     pub sb_gpu_names_model: Rc<VecModel<slint::SharedString>>,
     pub sb_proton_names_model: Rc<VecModel<slint::SharedString>>,
     /// Discovered Proton builds behind the combo, index 0 of the
@@ -311,6 +317,7 @@ impl AppState {
             invite_copied_at: None,
             mp_popup_open: false,
             gs_join_status: String::new(),
+            gs_peers_sig: String::new(),
             running: None,
             logs: HashMap::new(),
             log_generations: HashMap::new(),
@@ -375,6 +382,8 @@ impl AppState {
             mp_devices_model: Rc::new(VecModel::default()),
             mp_slot_rows_model: Rc::new(VecModel::default()),
             mp_layouts_model: Rc::new(VecModel::default()),
+            gs_games_model: Rc::new(VecModel::default()),
+            gs_peers_model: Rc::new(VecModel::default()),
             sb_gpu_names_model: Rc::new(VecModel::default()),
             sb_proton_names_model: Rc::new(VecModel::default()),
             sb_proton_dirs: Vec::new(),

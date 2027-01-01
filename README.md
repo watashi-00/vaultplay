@@ -11,10 +11,16 @@ cgroup.
 
 ![VaultPlay library](docs/screenshot.png)
 
+![VaultPlay Game Servers](docs/screenshot-game-servers.png)
+
+![VaultPlay game page](docs/screenshot-game.png)
+
 ## Features
 
 - **Game library** with grouping profiles, categories, search across
-  profiles, sorting, grid/list views and drag-and-drop add.
+  profiles, sorting, grid/list views and drag-and-drop add. A
+  **My games** section in the sidebar lists every game with its
+  cover icon, most recently played first.
 - **Install flow**: pick a `setup.exe`; it runs through Proton in the
   game's isolated profile. When the installer finishes successfully,
   the game executable is detected and saved to the library (you choose
@@ -34,10 +40,14 @@ cgroup.
   frame-rate cap, and a per-game Proton build selector. A legacy
   Direct3D preset applies DXVK in a 1024x768 virtual desktop with
   the integrated GPU (when present) and a 30 FPS cap.
-- **Multiplayer page**: choose a game, set 1-16 instances and a
-  screen layout, then drag real detected keyboards, mice and
-  controllers onto instances. Assignments are exclusive per
-  instance and saved per game; no device path is typed by hand.
+- **Game Servers page**: Available Games is the host selector
+  (selecting a game hosts it: LAN toggle, Open to world room and
+  how many instances it may open, 1-16), Join takes an invite
+  code, and the Peers Connection Viewer shows who is connected.
+  Instance layout and input live in each game's Multiplayer
+  popup: drag real detected keyboards, mice and controllers onto
+  instances; assignments are exclusive per instance and saved
+  per game, and no device path is typed by hand.
 - **Open to world rooms**: host an invite-only EasyTier virtual
   LAN from Game Servers (or `sandbox room host`); a friend joins
   with the invite code from their own VaultPlay and instance.

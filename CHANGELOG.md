@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Reorganize **Game Servers**: Available Games (cover, status,
+  Open) on the left is the host selector, with the LAN toggle,
+  Open to world room and an **Instances allowed** stepper;
+  Join a game server sits on the right and the Peers Connection
+  Viewer below lists connected peers (name, room address,
+  latency) from the live room snapshot. The separate Host card
+  is gone. README screenshots now show a filled library with
+  My games, Game Servers and a game page.
 - Add a **My games** section to the sidebar below Settings: every
   library game with its cover icon and name, most recently played
   first, running indicator included; clicking a game opens it.

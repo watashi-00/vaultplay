@@ -214,7 +214,20 @@ pub fn snapshot_room_online(ui: &AppWindow, state: &mut AppState) {
             .to_string();
     state.room_busy = true;
     state.room_status =
-        "Room waiting for peers as host at 10.144.144.1 (TUN). Peers: none yet.".to_string();
+        "Room connected as host at 10.144.144.1 (TUN). Host: 10.144.144.1.".to_string();
+    set_gs_peers(
+        state,
+        vec![
+            (
+                "friend-pc".to_string(),
+                "10.144.144.2 \u{b7} 18 ms".to_string(),
+            ),
+            (
+                "laptop".to_string(),
+                "10.144.144.3 \u{b7} 24 ms".to_string(),
+            ),
+        ],
+    );
     sync_room_ui(ui, state);
 }
 
@@ -234,6 +247,7 @@ pub fn sb_close_room(ui: &AppWindow, state: &mut AppState) {
     state.room_role = None;
     state.mp_room_invite.clear();
     state.invite_copied_at = None;
+    set_gs_peers(state, Vec::new());
     state.room_status = "Room closed. The invite code no longer works.".to_string();
     state.room_last_state.clear();
     sync_room_ui(ui, state);
@@ -306,6 +320,25 @@ pub(crate) fn sync_room_ui(ui: &AppWindow, state: &AppState) {
     ui.set_mp_invite_copied(state.invite_copied_at.is_some());
 }
 
+/// Rebuild the Peers Connection Viewer model only when the peer
+/// set changed, so the 500ms tick does not churn focus/layout.
+pub(crate) fn set_gs_peers(state: &mut AppState, peers: Vec<(String, String)>) {
+    let sig = format!("{peers:?}");
+    if sig == state.gs_peers_sig {
+        return;
+    }
+    state.gs_peers_sig = sig;
+    state.gs_peers_model.set_vec(
+        peers
+            .into_iter()
+            .map(|(name, detail)| PeerItem {
+                name: name.into(),
+                detail: detail.into(),
+            })
+            .collect::<Vec<_>>(),
+    );
+}
+
 /// Called from the 500ms UI timer: reflect sidecar state, peers
 /// and log lines into the Game Servers page and the game log.
 pub fn room_tick(ui: &AppWindow, state: &mut AppState) {
@@ -325,20 +358,27 @@ pub fn room_tick(ui: &AppWindow, state: &mut AppState) {
         }
         state.room_log_lines = snapshot.log_tail.len();
     }
-    let peers: Vec<String> = snapshot
+    let peer_rows: Vec<(String, String)> = snapshot
         .peers
         .iter()
         .filter(|peer| {
             !peer.is_local() && peer.ipv4.map(vaultplay_core::is_room_ip).unwrap_or(false)
         })
         .map(|peer| {
-            format!(
-                "{} {} ({} ms)",
-                peer.hostname,
-                peer.ipv4.map(|ip| ip.to_string()).unwrap_or_default(),
-                peer.lat_ms
+            (
+                peer.hostname.clone(),
+                format!(
+                    "{} \u{b7} {} ms",
+                    peer.ipv4.map(|ip| ip.to_string()).unwrap_or_default(),
+                    peer.lat_ms
+                ),
             )
         })
+        .collect();
+    set_gs_peers(state, peer_rows.clone());
+    let peers: Vec<String> = peer_rows
+        .iter()
+        .map(|(name, detail)| format!("{name} {detail}"))
         .collect();
     let mut status = format!(
         "Room {} as {} at {} ({}). Host: {}. Peers: {}.",
@@ -435,11 +475,31 @@ pub fn refresh_multiplayer(ui: &AppWindow, state: &mut AppState, detect: bool) {
         state.mp_devices_model.set_vec(Vec::new());
         state.mp_slot_rows_model.set_vec(Vec::new());
         state.mp_layouts_model.set_vec(Vec::new());
+        state.gs_games_model.set_vec(Vec::new());
         ui.set_mp_device_count(state.mp_devices.len() as i32);
         return;
     };
     let index = entries.iter().position(|e| e.id == entry_id).unwrap_or(0);
     ui.set_mp_game_index(index as i32);
+    // Available Games: the host selector. Selecting a row hosts
+    // that game; status/cover mirror the library cards.
+    let running_id = state.running.as_ref().map(|r| r.entry_id.clone());
+    let mut gs_games: Vec<CardItem> = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let (cover, has_cover) = cover_image(state, entry);
+        gs_games.push(CardItem {
+            id: entry.id.clone().into(),
+            name: entry.name.clone().into(),
+            status: state.lib.status(entry).into(),
+            meta: String::new().into(),
+            playtime: String::new().into(),
+            cover,
+            has_cover,
+            running: running_id.as_deref() == Some(entry.id.as_str()),
+            selected: entry.id == entry_id,
+        });
+    }
+    state.gs_games_model.set_vec(gs_games);
     let Some(raw_entry) = entries.get(index).cloned() else {
         ui.set_mp_has_game(false);
         return;
