@@ -160,9 +160,14 @@ fn request(ctx: &Ctx, command: Vec<String>) -> RunRequest {
         mem: "4G".to_string(),
         pids: 512,
         net: false,
+        network_mode: "off".to_string(),
         proton: false,
         binds: Vec::new(),
         command,
+        cwd: None,
+        input_devices: Vec::new(),
+        input_devices_explicit: false,
+        extra_env: Vec::new(),
     }
 }
 

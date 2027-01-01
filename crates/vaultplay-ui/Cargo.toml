@@ -20,6 +20,8 @@ slint = { version = "1.19", default-features = false, features = [
     "compat-1-2",
 ] }
 rfd = "0.17"
+# Copy room invites; Wayland data-control with X11/XWayland fallback.
+arboard = { version = "3.7", features = ["wayland-data-control"] }
 # Cover decoding, including .ico icons Slint cannot load from path.
 image = { version = "0.25", default-features = false, features = [
     "png",

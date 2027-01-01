@@ -28,11 +28,46 @@ cgroup.
   category, with visible validation. A **Use max** button fills each
   limit with what the computer can offer (all logical CPUs / total
   physical RAM), in both the game panel and the defaults in Settings.
+- **Per-game compatibility**: Auto/DXVK/WineD3D renderer, Wine
+  virtual-desktop window with configurable resolution,
+  discrete/integrated GPU preference, and an optional DXVK
+  frame-rate cap, and a per-game Proton build selector. A legacy
+  Direct3D preset applies DXVK in a 1024x768 virtual desktop with
+  the integrated GPU (when present) and a 30 FPS cap.
+- **Multiplayer page**: choose a game, set 1-16 instances and a
+  screen layout, then drag real detected keyboards, mice and
+  controllers onto instances. Assignments are exclusive per
+  instance and saved per game; no device path is typed by hand.
+- **Open to world rooms**: host an invite-only EasyTier virtual
+  LAN from Game Servers (or `sandbox room host`); a friend joins
+  with the invite code from their own VaultPlay and instance.
+  The host keeps a stable room address (10.144.144.1), UDP
+  broadcast discovery is relayed between room peers, and the
+  pinned EasyTier release is downloaded and SHA-256-verified on
+  first use. A one-time polkit grant gives the sidecars exactly
+  the TUN/capture capabilities they need; without it the room
+  degrades honestly to SOCKS5/port-forward direct-IP. See
+  [docs/multiplayer.md](docs/multiplayer.md).
 - **Busy state with Stop**, streaming execution log, playtime credited
   while the game runs.
 - **CLI included**: the same isolation engine is available as the
   `sandbox` command for arbitrary untrusted binaries.
 - **Keyboard-complete UI** with visible focus and accessible labels.
+- **Windows room companion**: a portable zip (and NSIS installer)
+  lets a friend on Windows paste the invite, join the room through
+  bundled EasyTier, and launch their own installed copy of the
+  game. Room mode only; isolation is Linux-only. See
+  [docs/windows.md](docs/windows.md).
+
+## Downloads
+
+Every release ships, for x86_64 and aarch64/arm64 where the format
+supports it: Linux `.deb` (Debian/Ubuntu), `.rpm`
+(Fedora/RHEL/openSUSE), `.pkg.tar.zst` (Arch), `.flatpak`,
+`.AppImage`, portable `.tar.gz`, and Windows portable `.zip` plus
+NSIS `setup.exe`, with `SHA256SUMS`. There is no macOS build:
+isolation is bubblewrap/systemd and Windows is a room companion.
+CD lives in `.github/workflows/release.yml` (tag `v*` publishes).
 
 ## How isolation works
 
@@ -54,8 +89,10 @@ inside the profile, the game folder mounted read-only at
 validation expects), GPU render nodes only, one display transport
 (the single X11 socket with its cookie, or the Wayland socket — never
 both), one audio socket (Pulse preferred, else PipeWire)
-and joystick devices only — never raw
-keyboard/mouse evdev, never the session D-Bus.
+and the input devices assigned to that instance in **Multiplayer**
+(by default every controller; a physical keyboard/mouse evdev node
+only when explicitly dragged onto an instance), never the session
+D-Bus.
 
 Honest limits: this is defense in depth, not a virtual machine. The
 guest shares the host kernel. An X11 client can observe and inject
@@ -79,7 +116,8 @@ entries added by older versions.
 - Proton for Windows games (auto-discovered from Steam's
   `compatibilitytools.d`, or set `--proton-dir` / `$SANDBOX_PROTON_DIR`)
 - Runtime libraries: fontconfig, libxkbcommon, Wayland client, OpenGL
-- `curl` only if you enable the opt-in Steam cover lookup
+- `curl` only if you enable the opt-in Steam cover lookup, and
+  `curl` + `unzip` + polkit for Open to world rooms
 
 `sandbox doctor` checks each prerequisite and names the fix for
 anything missing, without creating profiles or changing state.
@@ -89,7 +127,7 @@ anything missing, without creating profiles or changing state.
 From a release `.deb`:
 
 ```bash
-sudo apt install ./vaultplay_0.2.0_amd64.deb
+sudo apt install ./vaultplay_0.3.0_amd64.deb
 ```
 
 From source (Rust stable; build dependencies on Debian/Ubuntu:
@@ -116,6 +154,16 @@ Add a game or setup with **+ Add** (or drop `.exe` files on the
 library), open it, click **Install**, and the detected executable is
 saved for **Play**. Network is off by default; toggle it per game on
 the game's page.
+
+If an old game loads and then opens to a black screen, plays audio
+only, or page-faults, open its **Compatibility** panel and apply the
+**legacy Direct3D preset** first. If it still fails, try another
+installed **Proton build** for that game, **WineD3D (OpenGL
+fallback)**, a different virtual-desktop resolution, or the other
+GPU preference on a hybrid laptop. **DXVK (Vulkan)** forces DXVK
+(including its Direct3D 8 frontend) when Proton's default chooses a
+different path. Compatibility choices are saved per game and apply
+from the next run.
 
 CLI:
 

@@ -1,0 +1,41 @@
+# Flatpak bundle. VaultPlay itself sandboxes games with host
+# bubblewrap/systemd, so the Flatpak needs host access to do its
+# job (filesystem, D-Bus for systemd scopes/polkit, devices, network
+# for rooms). It is a distribution format here, not an extra
+# isolation layer; the per-game sandbox is unchanged.
+app-id: io.github.watashi00.VaultPlay
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: vaultplay
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  - --device=all
+  - --filesystem=host
+  - --talk-name=org.freedesktop.systemd1
+  - --talk-name=org.freedesktop.PolicyKit1
+modules:
+  - name: vaultplay
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 vaultplay /app/bin/vaultplay
+      - install -Dm755 sandbox /app/bin/sandbox
+      - install -Dm755 vaultplay-room-helper /app/bin/vaultplay-room-helper
+      - install -Dm644 vaultplay.desktop /app/share/applications/io.github.watashi00.VaultPlay.desktop
+      - install -Dm644 vaultplay.svg /app/share/icons/hicolor/scalable/apps/io.github.watashi00.VaultPlay.svg
+      - sed -i 's/^Exec=.*/Exec=vaultplay/; s/^Icon=.*/Icon=io.github.watashi00.VaultPlay/' /app/share/applications/io.github.watashi00.VaultPlay.desktop
+    sources:
+      - type: file
+        path: ../../target/release/vaultplay
+      - type: file
+        path: ../../target/release/sandbox
+      - type: file
+        path: ../../target/release/vaultplay-room-helper
+      - type: file
+        path: ../vaultplay.desktop
+      - type: file
+        path: ../vaultplay.svg

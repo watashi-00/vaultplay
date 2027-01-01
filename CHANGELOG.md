@@ -1,7 +1,63 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2027-01-01
 
+- Add the **Windows room companion** (`crates/vaultplay-windows`,
+  portable zip + NSIS installer): paste an invite (or read it from
+  the clipboard), pick an already-installed game, one UAC prompt
+  for the elevated EasyTier sidecar (Wintun adapter, UDP broadcast
+  relay, scoped firewall rules), launch the game unelevated, leave
+  cleanly. The secret travels via environment, never argv/files.
+  Room mode only; no Windows sandbox claim.
+- Add **CD for all Linux distributions and Windows** (no macOS):
+  CI on Linux x86_64/aarch64 and Windows x86_64/arm64; release
+  workflow on tag `v*` builds `.deb`, `.rpm`, Arch
+  `.pkg.tar.zst`, Flatpak, AppImage, portable tarball, Windows
+  portable zip and NSIS installer, with `SHA256SUMS`.
+
+- Implement the **Open to world** room runtime: pinned EasyTier
+  2.6.4 provisioning (official release, SHA-256 verified),
+  sidecar supervision with status/peer list/logs, host and guest
+  join by invite code with stable room addresses, close room,
+  and a UDP broadcast reflector so LAN server-browser discovery
+  works between room peers on Linux. One-time polkit grant sets
+  CAP_NET_ADMIN/CAP_NET_RAW file capabilities on the sidecars;
+  without it the room degrades to no-TUN SOCKS5/port-forward and
+  says so. Also in the CLI: `sandbox room
+  status|provision|grant|host|join`, and `sandbox doctor` reports
+  room prerequisites. `vaultplay-room-helper` is installed next
+  to the other binaries. While a room is online, Game Servers
+  shows **Copy invite** (with copied feedback) and **Close room**
+  instead of Open to world / Grant permission.
+
+- Add a dedicated **Multiplayer** page: per-game network/Open to
+  world, 1-16 instances, screen-layout presets (auto, side-by-side,
+  stacked and grids), and real detected keyboard/mouse/controller
+  devices that can be dragged onto an instance (or selected, then
+  assigned by click). A device belongs to one instance only;
+  disconnected assignments stay visible. The old free-text
+  controller field is gone.
+- Add per-game **Compatibility** settings for black-screen titles:
+  Auto/DXVK/WineD3D renderer, Wine virtual-desktop window with a
+  configurable resolution, discrete/integrated GPU preference for
+  Vulkan/OpenGL, and an optional DXVK frame-rate cap. Settings are
+  saved per game and apply from the next run.
+- Add a per-game **Proton build** selector (Auto inherits the global
+  choice; a missing saved build stays visible and fails explicitly)
+  and a **legacy Direct3D preset**: DXVK in a 1024x768 virtual
+  desktop, integrated GPU when one exists, and a 30 FPS cap, for
+  old titles that load and then black-screen or page-fault.
+
+- Render this changelog as formatted Markdown in **What's new**:
+  headings, lists, inline code, fenced code and paragraph breaks.
+- Allow an installed game to bind from its own profile's `home/` or
+  `work/` tree; other profiles remain isolated and unbindable.
+- **Browse executable** opens in the installed game's folder (or the
+  profile's `Program Files` tree), and a setup entry still named after
+  its source setup takes the installed game's name.
+- Execution and preparation errors are written to the game's execution
+  log as well as shown in the banner. The log captures the complete
+  stdout and stderr streams, including a final line without a newline.
 - Provision native Windows DLLs from
   `~/.local/share/sandbox-manager/host-dlls/{i386,x86_64}` into each
   Proton prefix before runs; `sandbox doctor` reports the provisioned

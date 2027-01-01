@@ -39,7 +39,43 @@ impl slint::platform::Platform for OffscreenPlatform {
 fn apply_snapshot_page(ui: &AppWindow, state: &mut app::AppState, page: &str) {
     match page {
         "settings" => app::nav(ui, state, 2),
+        "multiplayer" | "game-servers" => app::nav(ui, state, 3),
+        "game-servers-room" => {
+            app::nav(ui, state, 3);
+            app::snapshot_room_online(ui, state);
+        }
+        "multiplayer-popup" => {
+            if let Some(first) = state.lib.entries.first() {
+                let id = first.id.clone();
+                app::open_detail(ui, state, &id);
+                app::mp_configure(ui, state);
+            }
+        }
         "about" => app::about_clicked(ui, state),
+        "changelog" => app::changelog_clicked(ui, state),
+        "proton-setup" => app::proton_setup_clicked(ui, state),
+        "import" => {
+            let report = vaultplay_core::ImportReport {
+                candidates: vec![
+                    vaultplay_core::ImportCandidate {
+                        name: "Example Game".to_string(),
+                        exe: std::path::PathBuf::from("/home/user/mygames/Example Game/game.exe"),
+                        kind: "game".to_string(),
+                        origin: "Folder /home/user/mygames".to_string(),
+                    },
+                    vaultplay_core::ImportCandidate {
+                        name: "Steam Example".to_string(),
+                        exe: std::path::PathBuf::from(
+                            "/home/user/.local/share/Steam/steamapps/common/Steam Example/game.exe",
+                        ),
+                        kind: "game".to_string(),
+                        origin: "Steam".to_string(),
+                    },
+                ],
+                truncated: false,
+            };
+            app::open_import_preview_snapshot(ui, state, report);
+        }
         "new-profile" => app::profile_clicked(ui, state, "__new__"),
         "profile-menu" => app::profile_menu(ui, state, "gaming"),
         "search-none" => app::search_edited(ui, state, "zzzz-no-match"),
@@ -144,6 +180,14 @@ fn main() -> std::process::ExitCode {
         ui.set_category_names(ModelRc::from(st.category_names_model.clone()));
         ui.set_doctor(ModelRc::from(st.doctor_model.clone()));
         ui.set_candidates(ModelRc::from(st.candidates_model.clone()));
+        ui.set_import_items(ModelRc::from(st.import_model.clone()));
+        ui.set_changelog_blocks(ModelRc::from(st.changelog_model.clone()));
+        ui.set_mp_game_names(ModelRc::from(st.mp_game_names_model.clone()));
+        ui.set_mp_devices(ModelRc::from(st.mp_devices_model.clone()));
+        ui.set_mp_slot_rows(ModelRc::from(st.mp_slot_rows_model.clone()));
+        ui.set_mp_layouts(ModelRc::from(st.mp_layouts_model.clone()));
+        ui.set_sb_gpu_names(ModelRc::from(st.sb_gpu_names_model.clone()));
+        ui.set_sb_proton_names(ModelRc::from(st.sb_proton_names_model.clone()));
     }
 
     wire_callbacks(&ui);
@@ -183,6 +227,18 @@ fn main() -> std::process::ExitCode {
         }
         if std::env::var("VAULTPLAY_OFFSCREEN").is_err() {
             app::doctor_refresh(ui, state);
+            if state.lib.settings.update_checks {
+                app::update_check(ui, state, false);
+            }
+            let current = env!("CARGO_PKG_VERSION");
+            if !state.lib.entries.is_empty()
+                && state.lib.settings.last_seen_version.as_deref() != Some(current)
+            {
+                app::changelog_clicked(ui, state);
+            } else if state.lib.settings.last_seen_version.is_none() {
+                state.lib.settings.last_seen_version = Some(current.to_string());
+                let _ = state.lib.save();
+            }
         }
     });
 
@@ -361,6 +417,74 @@ fn wire_callbacks(ui: &AppWindow) {
         app::with_app(move |ui, st| app::sb_category_changed(ui, st, index));
     });
     ui.on_sb_net_toggled(|on| app::with_app(move |ui, st| app::sb_net_toggled(ui, st, on)));
+    ui.on_sb_open_to_world(|| app::with_app(app::sb_open_to_world));
+    ui.on_sb_close_room(|| app::with_app(app::sb_close_room));
+    ui.on_sb_copy_invite(|| app::with_app(app::sb_copy_invite));
+    ui.on_sb_room_grant(|| app::with_app(app::sb_room_grant));
+    ui.on_mp_game_changed(|index| {
+        app::with_app(move |ui, st| app::mp_game_changed(ui, st, index));
+    });
+    ui.on_mp_refresh_devices(|| app::with_app(app::mp_refresh_devices));
+    ui.on_mp_instances_delta(|delta| {
+        app::with_app(move |ui, st| app::mp_instances_delta(ui, st, delta));
+    });
+    ui.on_mp_layout_selected(|cols, rows| {
+        app::with_app(move |ui, st| app::mp_layout_selected(ui, st, cols, rows));
+    });
+    ui.on_mp_device_clicked(|id| {
+        let id = id.to_string();
+        app::with_app(move |ui, st| app::mp_device_clicked(ui, st, &id));
+    });
+    ui.on_mp_device_unassign(|id| {
+        let id = id.to_string();
+        app::with_app(move |ui, st| app::mp_device_unassign(ui, st, &id));
+    });
+    ui.on_mp_slot_clicked(|index| {
+        app::with_app(move |ui, st| app::mp_slot_clicked(ui, st, index));
+    });
+    ui.on_mp_slot_clear(|index| {
+        app::with_app(move |ui, st| app::mp_slot_clear(ui, st, index));
+    });
+    ui.on_mp_input_dropped(|index, payload| {
+        let payload = payload.to_string();
+        app::with_app(move |ui, st| app::mp_input_dropped(ui, st, index, &payload));
+    });
+    ui.on_mp_instance_dropped(|index, payload| {
+        let payload = payload.to_string();
+        app::with_app(move |ui, st| app::mp_input_dropped(ui, st, index, &payload));
+    });
+    ui.on_mp_open_game(|| app::with_app(app::mp_open_game));
+    ui.on_mp_configure(|| app::with_app(app::mp_configure));
+    ui.on_mp_popup_close(|| app::with_app(app::mp_popup_close));
+    ui.on_mp_slot_remote(|index| {
+        app::with_app(move |ui, st| app::mp_slot_remote(ui, st, index));
+    });
+    ui.on_gs_join(|invite, mode| {
+        let invite = invite.to_string();
+        app::with_app(move |ui, st| app::gs_join(ui, st, &invite, mode));
+    });
+    ui.on_mp_string_to_transfer(|value| value.into());
+    ui.on_mp_can_drop(|data| {
+        data.plain_text()
+            .map(|text| {
+                text.starts_with("vaultplay-input:") || text.starts_with("vaultplay-instance:")
+            })
+            .unwrap_or(false)
+    });
+    ui.on_mp_transfer_to_string(|data| data.plain_text().unwrap_or_default());
+    ui.on_sb_compat_changed(|renderer, window, gpu| {
+        app::with_app(move |ui, st| app::sb_compat_changed(ui, st, renderer, window, gpu));
+    });
+    ui.on_sb_compat_text_commit(|resolution, frame_rate| {
+        let (resolution, frame_rate) = (resolution.to_string(), frame_rate.to_string());
+        app::with_app(move |ui, st| {
+            app::sb_compat_text_commit(ui, st, &resolution, &frame_rate);
+        });
+    });
+    ui.on_sb_proton_changed(|index| {
+        app::with_app(move |ui, st| app::sb_proton_changed(ui, st, index));
+    });
+    ui.on_sb_legacy_preset(|| app::with_app(app::sb_legacy_preset));
     ui.on_sb_write_toggled(|on| {
         app::with_app(move |ui, st| app::sb_write_toggled(ui, st, on));
     });
@@ -374,6 +498,16 @@ fn wire_callbacks(ui: &AppWindow) {
     });
     ui.on_sb_cpu_max(|| app::with_app(app::sb_cpu_max));
     ui.on_sb_mem_max(|| app::with_app(app::sb_mem_max));
+    ui.on_sb_args_edited(|launch, install| {
+        let (launch, install) = (launch.to_string(), install.to_string());
+        app::with_app(move |ui, st| app::sb_args_edited(ui, st, &launch, &install));
+    });
+    ui.on_sb_args_commit(|launch, install| {
+        let (launch, install) = (launch.to_string(), install.to_string());
+        app::with_app(move |ui, st| {
+            app::sb_args_commit(ui, st, &launch, &install);
+        });
+    });
     ui.on_set_net_toggled(|on| {
         app::with_app(move |ui, st| app::set_net_toggled(ui, st, on));
     });
@@ -394,6 +528,19 @@ fn wire_callbacks(ui: &AppWindow) {
             app::nav(ui, st, 2);
             app::doctor_refresh(ui, st);
         });
+    });
+    ui.on_changelog_clicked(|| app::with_app(app::changelog_clicked));
+    ui.on_update_toggled(|on| app::with_app(move |ui, st| app::update_toggled(ui, st, on)));
+    ui.on_update_check(|| app::with_app(|ui, st| app::update_check(ui, st, true)));
+    ui.on_open_release(|| app::with_app(app::open_release));
+    ui.on_proton_setup_clicked(|| app::with_app(app::proton_setup_clicked));
+    ui.on_proton_install(|| app::with_app(app::proton_install_clicked));
+    ui.on_proton_choose(|| app::with_app(app::proton_choose_clicked));
+    ui.on_proton_clear(|| app::with_app(app::proton_clear_clicked));
+    ui.on_import_folder(|| app::with_app(app::import_folder_clicked));
+    ui.on_import_steam(|| app::with_app(app::import_steam_clicked));
+    ui.on_import_item_toggled(|index| {
+        app::with_app(move |ui, st| app::import_item_toggled(ui, st, index));
     });
     ui.on_open_url(|url| {
         let url = url.to_string();

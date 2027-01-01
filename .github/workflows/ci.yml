@@ -4,9 +4,15 @@ on:
   push:
   pull_request:
 
+# Linux and Windows only. No macOS: VaultPlay isolation is
+# bubblewrap/systemd and the Windows build is a room companion.
 jobs:
-  build:
-    runs-on: ubuntu-24.04
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - name: Install system dependencies
@@ -21,3 +27,30 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo build --workspace --release
+
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            arch: x86_64
+          - runner: windows-11-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt -p vaultplay-windows -- --check
+      - run: cargo clippy -p vaultplay-windows --all-targets -- -D warnings
+      - run: cargo test -p vaultplay-windows
+      - run: cargo build -p vaultplay-windows --release
+      - name: Package portable zip
+        shell: bash
+        run: packaging/windows/build-portable.sh target/release/vaultplay-windows.exe ${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vaultplay-windows-${{ matrix.arch }}
+          path: target/dist/VaultPlay-Windows-*.zip

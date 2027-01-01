@@ -22,13 +22,16 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use vaultplay_core::{validate_limits, RunRequest, GAME_BIND_DST};
+
+pub mod reflector;
+pub mod room;
 
 /// Errors from the executor. Messages are user-facing (the CLI prints them
 /// as `sandbox: <msg>`), so each one names the offending value and, where
@@ -55,7 +58,11 @@ fn err<T>(msg: impl Into<String>) -> Result<T> {
 }
 
 fn io_err<T>(what: &str, path: &Path, e: &std::io::Error) -> Result<T> {
-    err(format!("{what} {}: {e}", path.display()))
+    Err(io_error(what, path, e))
+}
+
+pub(crate) fn io_error(what: &str, path: &Path, e: &std::io::Error) -> ExecError {
+    ExecError::Message(format!("{what} {}: {e}", path.display()))
 }
 
 /// Graphical session kind of the host, as reported by the environment.
@@ -727,6 +734,7 @@ fn validate_bind_src(
     src: &Path,
     writable: bool,
     base: &Path,
+    profile: &str,
     host: &HostEnv,
 ) -> Result<Vec<String>> {
     use std::os::unix::fs::FileTypeExt;
@@ -768,10 +776,24 @@ fn validate_bind_src(
             "bind source {shown} is a generic removable-media directory;              bind the specific folder on the device instead"
         ));
     }
+    // An installed game lives inside its own profile and is bound at
+    // Proton's game-drive path. Allow exactly that profile's home/work
+    // trees (already the sandbox's own mounts), compared canonically so
+    // a symlink into another profile still resolves outside and is
+    // refused below. The profile root itself stays unbindable.
+    let canonical_base = fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+    let own_profile = canonical_base.join("profiles").join(profile);
+    if let Ok(own_profile) = fs::canonicalize(&own_profile) {
+        if path_within(src, &own_profile.join("home"))
+            || path_within(src, &own_profile.join("work"))
+        {
+            return Ok(warnings);
+        }
+    }
     // Other profiles (and the base itself) are never bindable: that would
     // cross the per-profile isolation boundary.
-    let profiles = base.join("profiles");
-    if src == base || path_within(src, &profiles) {
+    let profiles = canonical_base.join("profiles");
+    if src == canonical_base || path_within(src, &profiles) {
         return err(format!(
             "bind source {shown} is inside the sandbox base {}; profiles              are isolated from each other",
             base.display()
@@ -915,7 +937,7 @@ pub fn base_dir() -> PathBuf {
     }
 }
 
-fn require_absolute_base(base: &Path) -> Result<()> {
+pub(crate) fn require_absolute_base(base: &Path) -> Result<()> {
     if base.is_absolute() {
         Ok(())
     } else {
@@ -948,7 +970,7 @@ pub fn validate_profile_name(name: &str) -> Result<()> {
     }
 }
 
-fn reject_symlink(path: &Path, what: &str) -> Result<()> {
+pub(crate) fn reject_symlink(path: &Path, what: &str) -> Result<()> {
     if let Ok(md) = fs::symlink_metadata(path) {
         if md.file_type().is_symlink() {
             return err(format!(
@@ -1005,7 +1027,73 @@ pub fn ensure_profile(base: &Path, name: &str) -> Result<PathBuf> {
     ] {
         create_dir_0700(&dir.join(sub))?;
     }
+    ensure_machine_id(&dir)?;
     Ok(dir)
+}
+
+/// Stable synthetic machine-id for one isolated profile. It is random,
+/// profile-local and never derived from the host /etc/machine-id.
+fn ensure_machine_id(profile: &Path) -> Result<PathBuf> {
+    let path = profile.join(".machine-id");
+    reject_symlink(&path, "synthetic machine-id")?;
+    if path.is_file() {
+        let value = fs::read_to_string(&path).unwrap_or_default();
+        if valid_machine_id(value.trim()) {
+            return Ok(path);
+        }
+    }
+    let mut bytes = [0u8; 16];
+    let mut random = fs::File::open("/dev/urandom").map_err(|e| {
+        io_error(
+            "cannot open randomness for machine-id",
+            Path::new("/dev/urandom"),
+            &e,
+        )
+    })?;
+    random.read_exact(&mut bytes).map_err(|e| {
+        io_error(
+            "cannot read randomness for machine-id",
+            Path::new("/dev/urandom"),
+            &e,
+        )
+    })?;
+    let value = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let tmp = profile.join(format!(".machine-id.tmp-{}", std::process::id()));
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| io_error("cannot create synthetic machine-id", &tmp, &e))?;
+        file.write_all(
+            format!(
+                "{value}
+"
+            )
+            .as_bytes(),
+        )
+        .map_err(|e| io_error("cannot write synthetic machine-id", &tmp, &e))?;
+        file.sync_all()
+            .map_err(|e| io_error("cannot sync synthetic machine-id", &tmp, &e))?;
+    }
+    fs::rename(&tmp, &path)
+        .map_err(|e| io_error("cannot install synthetic machine-id", &path, &e))?;
+    Ok(path)
+}
+
+fn valid_machine_id(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn synthetic_machine_id(profile: &Path) -> Option<PathBuf> {
+    let path = profile.join(".machine-id");
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let value = fs::read_to_string(&path).ok()?;
+    valid_machine_id(value.trim()).then_some(path)
 }
 
 fn expand_tilde(path: &Path, home: &Path) -> PathBuf {
@@ -1041,6 +1129,15 @@ pub fn find_proton(
     explicit: Option<&Path>,
     env_override: Option<&str>,
     home: &Path,
+) -> Result<PathBuf> {
+    find_proton_with_base(explicit, env_override, home, None)
+}
+
+pub fn find_proton_with_base(
+    explicit: Option<&Path>,
+    env_override: Option<&str>,
+    home: &Path,
+    base: Option<&Path>,
 ) -> Result<PathBuf> {
     if let Some(dir) = explicit {
         let dir = expand_tilde(dir, home);
@@ -1086,6 +1183,22 @@ pub fn find_proton(
             dir.display()
         ));
     }
+    match discover_proton_builds(home, base).into_iter().next() {
+        Some(dir) => Ok(dir),
+        None => err(
+            "no Proton build found (looked in VaultPlay's managed proton folder, \
+             Steam compatibilitytools.d and steamapps/common under \
+             ~/.local/share/Steam, ~/.steam and the Flatpak Steam data dir); \
+             use Proton setup, install Proton in Steam or pass --proton-dir DIR",
+        ),
+    }
+}
+
+/// Every installed Proton build VaultPlay can offer for per-game
+/// selection, newest `proton` binary first. The same Steam bases
+/// can alias one another (`~/.steam/root` often points at
+/// `~/.local/share/Steam`), so canonical paths are de-duplicated.
+pub fn discover_proton_builds(home: &Path, base: Option<&Path>) -> Vec<PathBuf> {
     let bases = [
         home.join(".local/share/Steam"),
         home.join(".steam/steam"),
@@ -1093,6 +1206,16 @@ pub fn find_proton(
         home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
     ];
     let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
+    if let Some(managed) = base {
+        for dir in list_dir_names(&managed.join("proton")) {
+            if let Some(bin) = proton_binary(&dir) {
+                let mtime = fs::metadata(&bin)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                candidates.push((mtime, dir));
+            }
+        }
+    }
     for base in &bases {
         let mut dirs = list_dir_names(&base.join("compatibilitytools.d"));
         for entry in list_dir_names(&base.join("steamapps/common")) {
@@ -1109,15 +1232,238 @@ pub fn find_proton(
             }
         }
     }
-    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    match candidates.pop() {
-        Some((_, dir)) => Ok(dir),
-        None => err(
-            "no Proton build found (looked in Steam compatibilitytools.d and \
-             steamapps/common under ~/.local/share/Steam, ~/.steam and the \
-             Flatpak Steam data dir); install Proton in Steam or pass --proton-dir DIR",
-        ),
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut seen = std::collections::HashSet::new();
+    let mut builds = Vec::new();
+    for (_, dir) in candidates {
+        let key = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        if seen.insert(key) {
+            builds.push(dir);
+        }
     }
+    builds
+}
+
+pub const UMU_PROTON_LATEST_URL: &str =
+    "https://api.github.com/repos/Open-Wine-Components/umu-proton/releases/latest";
+
+pub(crate) fn download_https(url: &str, dest: &Path, max_bytes: u64) -> Result<()> {
+    if !url.starts_with("https://") {
+        return err(format!("refusing non-HTTPS download URL: {url}"));
+    }
+    let status = Command::new("curl")
+        .args([
+            "-fL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--max-time",
+            "900",
+            "--max-filesize",
+            &max_bytes.to_string(),
+            "-o",
+        ])
+        .arg(dest)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .status()
+        .map_err(|e| ExecError::Message(format!("cannot run curl for Proton download: {e}")))?;
+    if !status.success() {
+        return err(format!("Proton download failed: curl exited with {status}"));
+    }
+    let size = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+    if size == 0 || size > max_bytes {
+        return err(format!(
+            "Proton download has invalid size {size} (maximum {max_bytes})"
+        ));
+    }
+    Ok(())
+}
+
+fn sha512_file(path: &Path) -> Result<String> {
+    let output = Command::new("sha512sum")
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| ExecError::Message(format!("cannot run sha512sum: {e}")))?;
+    if !output.status.success() {
+        return err("sha512sum failed while verifying Proton");
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase())
+}
+
+/// Download and install the latest UMU-Proton into VaultPlay's managed
+/// `<base>/proton/` folder. The release tarball must have a matching
+/// `.sha512sum` asset; extraction rejects absolute/traversing entries
+/// and links escaping the extraction root. Nothing is installed into
+/// Steam or system folders.
+pub fn install_managed_proton(base: &Path, progress: &mut dyn FnMut(&str)) -> Result<PathBuf> {
+    require_absolute_base(base)?;
+    reject_symlink(&base.join("proton"), "managed Proton directory")?;
+    let managed = base.join("proton");
+    fs::create_dir_all(&managed)
+        .map_err(|e| io_error("cannot create managed Proton directory", &managed, &e))?;
+    let work = managed.join(format!(".install-{}", std::process::id()));
+    if work.exists() {
+        fs::remove_dir_all(&work)
+            .map_err(|e| io_error("cannot clear Proton install staging", &work, &e))?;
+    }
+    fs::create_dir_all(&work)
+        .map_err(|e| io_error("cannot create Proton install staging", &work, &e))?;
+    let result = (|| -> Result<PathBuf> {
+        progress("Checking the latest UMU-Proton release…");
+        let release_path = work.join("release.json");
+        download_https(UMU_PROTON_LATEST_URL, &release_path, 2 * 1024 * 1024)?;
+        let release: serde_json::Value = serde_json::from_slice(
+            &fs::read(&release_path)
+                .map_err(|e| io_error("cannot read Proton release metadata", &release_path, &e))?,
+        )
+        .map_err(|e| ExecError::Message(format!("invalid Proton release metadata: {e}")))?;
+        let assets = release
+            .get("assets")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| ExecError::Message("Proton release has no assets".to_string()))?;
+        let asset = |suffix: &str| {
+            assets.iter().find_map(|a| {
+                let name = a.get("name")?.as_str()?;
+                let url = a.get("browser_download_url")?.as_str()?;
+                (name.starts_with("UMU-Proton-") && name.ends_with(suffix))
+                    .then(|| (name.to_string(), url.to_string()))
+            })
+        };
+        let (tar_name, tar_url) = asset(".tar.gz").ok_or_else(|| {
+            ExecError::Message("Proton release has no UMU-Proton tarball".to_string())
+        })?;
+        let (_, sum_url) = asset(".sha512sum").ok_or_else(|| {
+            ExecError::Message(
+                "Proton release has no SHA-512 checksum; refusing unverified download".to_string(),
+            )
+        })?;
+        progress(&format!("Downloading {tar_name}…"));
+        let tar_path = work.join(&tar_name);
+        download_https(&tar_url, &tar_path, 2 * 1024 * 1024 * 1024)?;
+        let sum_path = work.join("checksum.sha512sum");
+        download_https(&sum_url, &sum_path, 64 * 1024)?;
+        let expected = fs::read_to_string(&sum_path)
+            .unwrap_or_default()
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if expected.len() != 128 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return err("Proton release checksum is malformed; refusing install");
+        }
+        progress("Verifying SHA-512…");
+        if sha512_file(&tar_path)? != expected {
+            return err("Proton download checksum mismatch; refusing install");
+        }
+        progress("Extracting Proton…");
+        let listing = Command::new("tar")
+            .args(["-tzf"])
+            .arg(&tar_path)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| ExecError::Message(format!("cannot run tar: {e}")))?;
+        if !listing.status.success() {
+            return err("could not list Proton tarball");
+        }
+        for entry in String::from_utf8_lossy(&listing.stdout).lines() {
+            let path = Path::new(entry);
+            if path.is_absolute()
+                || path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return err(format!("Proton tarball contains unsafe path {entry:?}"));
+            }
+        }
+        let extract = work.join("extract");
+        fs::create_dir_all(&extract)
+            .map_err(|e| io_error("cannot create Proton extraction directory", &extract, &e))?;
+        let status = Command::new("tar")
+            .args(["-xzf"])
+            .arg(&tar_path)
+            .arg("-C")
+            .arg(&extract)
+            .args(["--no-same-owner", "--no-same-permissions"])
+            .stdin(Stdio::null())
+            .status()
+            .map_err(|e| ExecError::Message(format!("cannot run tar: {e}")))?;
+        if !status.success() {
+            return err("Proton extraction failed");
+        }
+        // Reject links escaping the extraction root before moving it.
+        let mut stack = vec![extract.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                let meta = fs::symlink_metadata(&path)
+                    .map_err(|e| io_error("cannot inspect extracted Proton", &path, &e))?;
+                if meta.file_type().is_symlink() {
+                    let target = fs::read_link(&path)
+                        .map_err(|e| io_error("cannot read extracted Proton link", &path, &e))?;
+                    let joined = path.parent().unwrap_or(&extract).join(&target);
+                    let mut normalized = PathBuf::new();
+                    for component in joined.components() {
+                        match component {
+                            std::path::Component::ParentDir => {
+                                normalized.pop();
+                            }
+                            std::path::Component::CurDir => {}
+                            other => normalized.push(other.as_os_str()),
+                        }
+                    }
+                    if target.is_absolute() || !normalized.starts_with(&extract) {
+                        return err(format!(
+                            "Proton tarball contains escaping link {} -> {}",
+                            path.display(),
+                            target.display()
+                        ));
+                    }
+                } else if meta.is_dir() {
+                    stack.push(path);
+                }
+            }
+        }
+        let mut roots: Vec<PathBuf> = fs::read_dir(&extract)
+            .map_err(|e| io_error("cannot read extracted Proton", &extract, &e))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && proton_binary(p).is_some())
+            .collect();
+        roots.sort();
+        let root = roots.into_iter().next().ok_or_else(|| {
+            ExecError::Message("extracted Proton has no executable proton file".to_string())
+        })?;
+        let name = root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .ok_or_else(|| ExecError::Message("extracted Proton has no folder name".to_string()))?;
+        let dest = managed.join(&name);
+        if dest.exists() {
+            if proton_binary(&dest).is_some() {
+                progress(&format!("{name} is already installed."));
+                return Ok(dest);
+            }
+            return err(format!(
+                "managed Proton destination {} already exists but is incomplete; remove it and retry",
+                dest.display()
+            ));
+        }
+        fs::rename(&root, &dest)
+            .map_err(|e| io_error("cannot install managed Proton", &dest, &e))?;
+        progress(&format!("Installed {name}."));
+        Ok(dest)
+    })();
+    let _ = fs::remove_dir_all(&work);
+    result
 }
 
 /// Top-level directories a user bind may never shadow, nor anything under
@@ -1204,7 +1550,6 @@ const DENIED_ENV_EXACT: &[&str] = &[
     "VK_LOADER_DRIVERS_DISABLE",
     "MESA_LOADER_DRIVER_OVERRIDE",
     "LIBVA_DRIVERS_PATH",
-    "__GLX_VENDOR_LIBRARY_NAME",
     "WINEDLLPATH",
     "WINELOADER",
     "PROTON_REMOTE_DEBUG_CMD",
@@ -1231,6 +1576,7 @@ const ALLOWED_ENV_EXACT: &[&str] = &[
     "__NV_PRIME_RENDER_OFFLOAD_PROVIDER",
     "__VK_LAYER_NV_optimus",
     "DRI_PRIME",
+    "__GLX_VENDOR_LIBRARY_NAME",
     // MangoHud
     "MANGOHUD",
     "MANGOHUD_CONFIG",
@@ -1411,6 +1757,21 @@ fn push_bind(argv: &mut Vec<String>, kind: &str, src: &Path, dst: &str) {
     argv.push(dst.to_string());
 }
 
+/// Expand a grouped assignment token (`/dev/input/event7+event5`,
+/// one physical device with several interfaces) into its nodes.
+/// Anything malformed expands to itself and fails validation below.
+fn expand_input_token(token: &str) -> Vec<String> {
+    let mut parts = token.split('+');
+    let Some(first) = parts.next() else {
+        return Vec::new();
+    };
+    let mut nodes = vec![first.to_string()];
+    for part in parts {
+        nodes.push(format!("/dev/input/{part}"));
+    }
+    nodes
+}
+
 /// Exact `/dev/dri/renderD<n>` shape; a probe entry like
 /// `/dev/dri/renderD128/../../etc/shadow` or `card0` never passes.
 fn is_render_node(path: &Path) -> bool {
@@ -1432,7 +1793,7 @@ fn is_nvidia_node(path: &Path) -> bool {
         return false;
     }
     let name = file_name_str(path);
-    if name == "nvidiactl" || name == "nvidia-uvm" {
+    if name == "nvidiactl" || name == "nvidia-uvm" || name == "nvidia-modeset" {
         return true;
     }
     match name.strip_prefix("nvidia") {
@@ -1543,26 +1904,50 @@ pub fn build_command(
                 ))
             }
         };
-        warnings.extend(validate_bind_src(&src, bind.writable, base, host)?);
+        warnings.extend(validate_bind_src(
+            &src,
+            bind.writable,
+            base,
+            &req.profile,
+            host,
+        )?);
         binds.push((src, dst, bind.writable));
     }
     // A symlink planted at a destination inside an existing profile must
     // refuse the build, not just the spawn (the UI builds after ensure).
     validate_spawn_paths(base, req)?;
 
-    for (key, value) in &opts.extra_env {
+    // Per-game compatibility env (from the library entry) and
+    // executor-option env share one exact allowlist. Request values
+    // win on duplicate keys so a saved per-game renderer/GPU choice
+    // cannot be silently overridden by a generic caller default.
+    let mut extra_env: Vec<(String, String)> = Vec::new();
+    for (key, value) in opts.extra_env.iter().chain(req.extra_env.iter()) {
         validate_env_key(key)?;
+        // GLX vendor is a name glvnd turns into libGLX_<name>.so;
+        // only the two system vendors may ever be selected.
+        if key == "__GLX_VENDOR_LIBRARY_NAME" && !["nvidia", "mesa"].contains(&value.as_str()) {
+            return err(format!(
+                "__GLX_VENDOR_LIBRARY_NAME must be nvidia or mesa, not {value:?}"
+            ));
+        }
         if value.contains('\0') {
             return err(format!("--env {key} value contains a NUL byte"));
+        }
+        if let Some(existing) = extra_env.iter_mut().find(|(k, _)| k == key) {
+            existing.1 = value.clone();
+        } else {
+            extra_env.push((key.clone(), value.clone()));
         }
     }
 
     let proton_dir = if req.proton {
         let env_override = std::env::var("SANDBOX_PROTON_DIR").ok();
-        let dir = find_proton(
+        let dir = find_proton_with_base(
             opts.proton_dir.as_deref(),
             env_override.as_deref(),
             &host.home,
+            Some(base),
         )?;
         Some(validate_proton_dir(&dir, base, host)?)
     } else {
@@ -1678,6 +2063,9 @@ pub fn build_command(
         }
         push_bind(&mut bw, "--ro-bind", path, &dst);
     }
+    if let Some(machine_id) = synthetic_machine_id(&prof) {
+        push_bind(&mut bw, "--ro-bind", &machine_id, "/etc/machine-id");
+    }
     if probe.opt {
         push_bind(&mut bw, "--ro-bind", Path::new("/opt"), "/opt");
         warnings.push(
@@ -1734,8 +2122,27 @@ pub fn build_command(
     // Isolated, persistent per profile. The real home is never mounted.
     push_bind(&mut bw, "--bind", &prof.join("home"), "/home/sandbox");
     push_bind(&mut bw, "--bind", &prof.join("work"), "/work");
+    // Working directory: the game folder for Proton titles (Steam
+    // launches from the install dir; titles that load data relative
+    // to cwd exit immediately from /work), /work otherwise. Only
+    // sandbox-internal paths under /work or /home/sandbox are valid.
+    let cwd = match &req.cwd {
+        Some(cwd) => {
+            let ok = (cwd == "/work"
+                || cwd.starts_with("/work/")
+                || cwd == "/home/sandbox"
+                || cwd.starts_with("/home/sandbox/"))
+                && !cwd.contains('\0')
+                && !cwd.split('/').any(|part| part == "..");
+            if !ok {
+                return err(format!("invalid working directory: {cwd:?}"));
+            }
+            cwd.clone()
+        }
+        None => "/work".to_string(),
+    };
     bw.push("--chdir".into());
-    bw.push("/work".into());
+    bw.push(cwd);
 
     // Cleared environment with a fixed allowlist. TERM/LANG are fixed
     // defaults (not inherited) so building stays deterministic; --env can
@@ -1937,30 +2344,101 @@ pub fn build_command(
         }
     }
 
-    // ---- input: joysticks only ----
-    // Raw keyboard/mouse evdev is never exposed: it would let the game
-    // keylog everything typed outside its window. Consequence, accepted:
-    // evdev-only modern controllers do not work; js* ones do.
+    // ---- input devices ----
+    // Default (non-explicit): every joystick node, plus any evdev
+    // node explicitly assigned to this instance (single-instance
+    // split-screen keeps every controller and adds its assigned
+    // keyboard/mouse). Explicit per-instance assignment binds
+    // exactly the detected nodes the user dragged onto that instance
+    // in Multiplayer, including evdev-only Bluetooth pads and, only
+    // by that explicit choice, a keyboard/mouse node.
     if input {
-        let mut joysticks: Vec<&PathBuf> = probe
-            .joysticks
-            .iter()
-            .filter(|p| is_joystick_node(p))
-            .collect();
-        joysticks.sort();
-        joysticks.dedup();
-        if joysticks.is_empty() {
+        if req.input_devices.is_empty() && req.input_devices_explicit {
             warnings.push(
-                "input requested but no joystick node (/dev/input/js*) found; \
-                 controllers will not work (evdev is never exposed)"
+                "no input device assigned to this instance in the Multiplayer popup; \
+                 keyboard and mouse still follow window focus if that seat is assigned"
                     .to_string(),
             );
+        } else if !req.input_devices_explicit {
+            let mut joysticks: Vec<PathBuf> = probe
+                .joysticks
+                .iter()
+                .filter(|p| is_joystick_node(p))
+                .cloned()
+                .collect();
+            for device in &req
+                .input_devices
+                .iter()
+                .flat_map(|token| expand_input_token(token))
+                .collect::<Vec<_>>()
+            {
+                let name = device.strip_prefix("/dev/input/").unwrap_or("");
+                let valid = (is_joystick_name(name)
+                    || (name.starts_with("event")
+                        && name[5..].bytes().all(|b| b.is_ascii_digit())
+                        && name.len() > 5))
+                    && !name.contains('/');
+                if !valid {
+                    return err(format!(
+                        "invalid input device {device:?}: expected /dev/input/js<N> or /dev/input/event<N>"
+                    ));
+                }
+                if name.starts_with("event") {
+                    warnings.push(format!(
+                        "evdev node {device} exposed by explicit assignment; \
+                         if it is a keyboard, the game can read keys typed outside its window"
+                    ));
+                }
+                joysticks.push(PathBuf::from(device));
+            }
+            joysticks.sort();
+            joysticks.dedup();
+            if joysticks.is_empty() {
+                warnings.push(
+                    "input requested but no joystick node (/dev/input/js*) found; \
+                     controllers will not work (assign one per instance in the \
+                     game's Multiplayer popup, including Bluetooth gamepads)"
+                        .to_string(),
+                );
+            } else {
+                bw.push("--dir".into());
+                bw.push("/dev/input".into());
+                for dev in &joysticks {
+                    let dst = dev.to_string_lossy().into_owned();
+                    push_bind(&mut bw, "--dev-bind", dev, &dst);
+                }
+            }
         } else {
+            // Per-instance assignment: exactly the nodes the user
+            // picked for this instance enter the sandbox, so two
+            // instances never fight over the same controller. An
+            // evdev node is allowed only by this explicit choice.
             bw.push("--dir".into());
             bw.push("/dev/input".into());
-            for dev in joysticks {
-                let dst = dev.to_string_lossy().into_owned();
-                push_bind(&mut bw, "--dev-bind", dev, &dst);
+            for device in &req
+                .input_devices
+                .iter()
+                .flat_map(|token| expand_input_token(token))
+                .collect::<Vec<_>>()
+            {
+                let name = device.strip_prefix("/dev/input/").unwrap_or("");
+                let valid = (is_joystick_name(name)
+                    || (name.starts_with("event")
+                        && name[5..].bytes().all(|b| b.is_ascii_digit())
+                        && name.len() > 5))
+                    && !name.contains('/');
+                if !valid {
+                    return err(format!(
+                        "invalid input device {device:?}: expected /dev/input/js<N> or /dev/input/event<N>"
+                    ));
+                }
+                if name.starts_with("event") {
+                    warnings.push(format!(
+                        "evdev node {device} exposed by explicit per-instance assignment; \
+                         if it is a keyboard, the game can read keys typed outside its window"
+                    ));
+                }
+                push_bind(&mut bw, "--dev-bind", Path::new(device), device);
             }
         }
     }
@@ -1978,7 +2456,7 @@ pub fn build_command(
     // ---- extra env first; protected Proton env overwrites after ----
     // validate_env_key already rejects protected keys; applying extra env
     // before the executor's own values is defense in depth.
-    for (key, value) in &opts.extra_env {
+    for (key, value) in &extra_env {
         push_env(&mut bw, key, value);
     }
 
@@ -2001,6 +2479,19 @@ pub fn build_command(
                  there (or install it inside the profile) or Proton may \
                  refuse to launch"
             ));
+        }
+        if req.network_mode == "room" {
+            warnings.push(
+                "network mode is room: the EasyTier room sidecar must be \
+                 running (Open to world) or only LAN/localhost peers are reachable"
+                    .to_string(),
+            );
+        }
+        // Loader errors must reach the game log: Proton silences Wine
+        // by default, which also blinds missing-DLL detection. Default
+        // to err level unless the user set WINEDEBUG explicitly.
+        if !extra_env.iter().any(|(k, _)| k == "WINEDEBUG") {
+            push_env(&mut bw, "WINEDEBUG", "+err");
         }
         for (key, value) in [
             ("STEAM_COMPAT_DATA_PATH", "/home/sandbox/proton-compat"),
@@ -2578,13 +3069,13 @@ pub fn doctor(base: &Path, host: &HostEnv) -> Vec<DoctorCheck> {
     // Proton discovery (explicit env override honored, invalid = failure).
     // Optional: native runs do not need it.
     let env_override = std::env::var("SANDBOX_PROTON_DIR").ok();
-    match find_proton(None, env_override.as_deref(), &host.home) {
+    match find_proton_with_base(None, env_override.as_deref(), &host.home, Some(base)) {
         Ok(dir) => checks.push(check_opt("Proton", true, dir.display().to_string(), "")),
         Err(e) => checks.push(check_opt(
             "Proton",
             false,
             e.to_string(),
-            "install a Proton build in Steam (Settings > Compatibility), or set SANDBOX_PROTON_DIR to a Proton directory",
+            "use Proton setup in VaultPlay, install a Proton build in Steam (Settings > Compatibility), or set SANDBOX_PROTON_DIR to a Proton directory",
         )),
     }
 
@@ -2728,6 +3219,11 @@ pub fn doctor(base: &Path, host: &HostEnv) -> Vec<DoctorCheck> {
         )),
     }
 
+    // EasyTier rooms (Open to world). Informational: provisioning
+    // happens on first use, the permission grant is one-time.
+    let (ok, detail, fix) = room::room_doctor_detail(base);
+    checks.push(check_opt("multiplayer room", ok, detail, fix));
+
     checks
 }
 
@@ -2769,9 +3265,14 @@ mod tests {
             mem: "4G".to_string(),
             pids: 512,
             net: false,
+            network_mode: "off".to_string(),
             proton: false,
             binds: Vec::new(),
             command: vec!["/bin/true".to_string()],
+            cwd: None,
+            input_devices: Vec::new(),
+            input_devices_explicit: false,
+            extra_env: Vec::new(),
         }
     }
 
@@ -3081,8 +3582,10 @@ mod tests {
         assert!(argv_contains(&built.argv, "/dev/dri/renderD128"));
         assert!(!argv_contains(&built.argv, "/dev/dri/card0"));
         assert!(argv_contains(&built.argv, "/dev/nvidia0"));
+        // Modeset is required for NVIDIA Vulkan enumeration in-sandbox.
+        assert!(argv_contains(&built.argv, "/dev/nvidia-modeset"));
         assert!(argv_contains(&built.argv, "/dev/nvidia-uvm"));
-        assert!(!argv_contains(&built.argv, "/dev/nvidia-modeset"));
+        assert!(argv_contains(&built.argv, "/dev/nvidia-modeset"));
         assert!(argv_has_pair(&built.argv, "--ro-bind", "/sys/dev"));
         assert!(argv_has_pair(&built.argv, "--ro-bind", "/sys/devices"));
         assert!(!argv_has_pair(&built.argv, "--ro-bind", "/sys"));
@@ -3123,6 +3626,13 @@ mod tests {
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod proton");
         let found = find_proton(None, None, &home).expect("discover");
         assert_eq!(found, newer);
+        // Per-game selection lists every build newest-first, and an
+        // aliased Steam base does not duplicate the same build.
+        let alias = home.join(".steam/root");
+        fs::create_dir_all(alias.parent().unwrap()).expect("mkdir alias parent");
+        std::os::unix::fs::symlink(home.join(".local/share/Steam"), &alias)
+            .expect("alias steam base");
+        assert_eq!(discover_proton_builds(&home, None), vec![newer, older]);
         let _ = fs::remove_dir_all(&home);
     }
 
@@ -3399,6 +3909,18 @@ mod tests {
             fs::create_dir_all(home_dir.join(sub)).expect("mkdir home sub");
         }
         fs::create_dir_all(base.join("profiles/other/work")).expect("mkdir other profile");
+        for sub in [
+            "profiles/game/home/proton-compat/pfx/drive_c/Program Files/Installed Game",
+            "profiles/game/work/Installed Game",
+            "profiles/other/home/proton-compat/pfx/drive_c/Program Files/Installed Game",
+        ] {
+            fs::create_dir_all(base.join(sub)).expect("mkdir installed game");
+        }
+        std::os::unix::fs::symlink(
+            base.join("profiles/other/home"),
+            base.join("profiles/game/home/escape"),
+        )
+        .expect("plant cross-profile symlink");
         let home_canon = fs::canonicalize(&home_dir).expect("canon home");
         let mut h = host();
         h.home = home_canon.clone();
@@ -3429,6 +3951,16 @@ mod tests {
                 built.warnings
             );
         }
+        // The installed game inside this request's own profile is the
+        // one profile bind allowed (Proton game drive), in home or work.
+        for ok_src in [
+            base.join("profiles/game/home/proton-compat/pfx/drive_c/Program Files/Installed Game"),
+            base.join("profiles/game/work/Installed Game"),
+        ] {
+            build_with(ok_src.clone(), true).unwrap_or_else(|e| {
+                panic!("expected own-profile allow for {}: {e}", ok_src.display())
+            });
+        }
         // Generic/sensitive sources are refused.
         for bad_src in [
             home_canon.clone(),
@@ -3437,8 +3969,13 @@ mod tests {
             home_canon.join("Downloads"),
             home_canon.join("Games"),
             h.runtime_dir.clone(),
+            base.clone(),
+            base.join("profiles"),
+            base.join("profiles/game"),
             base.join("profiles/other"),
             base.join("profiles/other/work"),
+            base.join("profiles/other/home/proton-compat/pfx/drive_c/Program Files/Installed Game"),
+            base.join("profiles/game/home/escape"),
             PathBuf::from("/etc"),
             PathBuf::from("/sys"),
             PathBuf::from("/proc"),
@@ -3692,7 +4229,6 @@ mod tests {
         for denied in [
             "/dev/nvidia-uvm-tools",
             "/dev/nvidia-caps-imex-channels",
-            "/dev/nvidia-modeset",
             "/tmp/nvidia1",
             "/dev/input/event0",
             "/tmp/js0",
@@ -3724,6 +4260,7 @@ mod tests {
             "__NV_PRIME_RENDER_OFFLOAD_PROVIDER",
             "__VK_LAYER_NV_optimus",
             "DRI_PRIME",
+            "__GLX_VENDOR_LIBRARY_NAME",
             "SDL_HINT_VIDEO_WAYLAND_ALLOW_LIBDECOR",
         ] {
             assert!(validate_env_key(key).is_ok(), "expected allow {key}");
@@ -3884,5 +4421,71 @@ mod tests {
         assert_eq!(doctor_exit_code(&optional_fail), 0);
         let required_fail = vec![check("bwrap", false, "none".into(), "fix")];
         assert_eq!(doctor_exit_code(&required_fail), 1);
+    }
+    #[test]
+    fn synthetic_machine_id_is_stable_and_bound() {
+        let base = temp_base("machine-id");
+        let profile = ensure_profile(&base, "game").expect("ensure profile");
+        let path = profile.join(".machine-id");
+        let first = fs::read_to_string(&path).expect("read machine-id");
+        assert_eq!(first.trim().len(), 32);
+        assert!(first.trim().bytes().all(|b| b.is_ascii_hexdigit()));
+        ensure_profile(&base, "game").expect("ensure again");
+        assert_eq!(fs::read_to_string(&path).unwrap(), first);
+        let built = build_command(
+            &base,
+            &req(),
+            &ExecOptions::default(),
+            &host(),
+            &probe_with_etc(),
+        )
+        .expect("build command");
+        assert!(argv_has_pair(
+            &built.argv,
+            &path.to_string_lossy(),
+            "/etc/machine-id"
+        ));
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn request_compatibility_env_wins_and_is_allowlisted() {
+        let base = temp_base("compat-env");
+        let mut r = req();
+        r.extra_env = vec![
+            ("PROTON_USE_WINED3D".into(), "1".into()),
+            ("DRI_PRIME".into(), "1".into()),
+        ];
+        let opts = ExecOptions {
+            extra_env: vec![
+                ("PROTON_USE_WINED3D".into(), "0".into()),
+                ("DXVK_HUD".into(), "1".into()),
+            ],
+            ..ExecOptions::default()
+        };
+        let built = build_command(&base, &r, &opts, &host(), &probe_with_etc())
+            .expect("build compatibility env");
+        assert!(built
+            .argv
+            .windows(3)
+            .any(|w| { w[0] == "--setenv" && w[1] == "PROTON_USE_WINED3D" && w[2] == "1" }));
+        assert!(!built
+            .argv
+            .windows(3)
+            .any(|w| { w[0] == "--setenv" && w[1] == "PROTON_USE_WINED3D" && w[2] == "0" }));
+        assert!(built
+            .argv
+            .windows(3)
+            .any(|w| w[0] == "--setenv" && w[1] == "DXVK_HUD" && w[2] == "1"));
+
+        r.extra_env = vec![("VK_ICD_FILENAMES".into(), "/tmp/evil.json".into())];
+        assert!(build_command(
+            &base,
+            &r,
+            &ExecOptions::default(),
+            &host(),
+            &probe_with_etc()
+        )
+        .is_err());
+        let _ = fs::remove_dir_all(&base);
     }
 }

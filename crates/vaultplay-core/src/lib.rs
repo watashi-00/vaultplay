@@ -5,10 +5,21 @@
 //! the typed [`RunRequest`].
 
 mod covers;
+mod dll_catalog;
+mod features;
+mod gpu;
+mod input;
 mod pe;
+mod room;
+pub mod sha256;
 
 pub use covers::{fetch_url_capped, find_steam_cover, COVER_CAP, STEAM_RESPONSE_CAP};
+pub use dll_catalog::*;
+pub use features::*;
+pub use gpu::*;
+pub use input::*;
 pub use pe::extract_exe_icon;
+pub use room::*;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -91,9 +102,32 @@ const ENTRY_RESERVED_KEYS: &[&str] = &[
     "category",
     "play_seconds",
     "cover",
+    "launch_args",
+    "install_args",
+    "network_mode",
+    "instances",
+    "input_device",
+    "instance_inputs",
+    "instance_layout",
+    "instance_remote",
+    "graphics_renderer",
+    "window_mode",
+    "window_resolution",
+    "gpu_preference",
+    "frame_rate_limit",
+    "proton_dir",
 ];
 const PROFILE_RESERVED_KEYS: &[&str] = &["id", "name", "description", "icon"];
-const SETTINGS_RESERVED_KEYS: &[&str] = &["net", "cpu", "mem", "steam_covers"];
+const SETTINGS_RESERVED_KEYS: &[&str] = &[
+    "net",
+    "cpu",
+    "mem",
+    "steam_covers",
+    "update_checks",
+    "proton_dir",
+    "last_seen_version",
+    "proton_onboarding_dismissed",
+];
 
 fn now_secs() -> i64 {
     SystemTime::now()
@@ -354,9 +388,257 @@ pub struct RunRequest {
     pub mem: String,
     pub pids: u32,
     pub net: bool,
+    /// "off" | "lan" | "room". LAN is the default for new entries:
+    /// the host network namespace is shared, so localhost and LAN
+    /// broadcast game discovery work. "room" additionally requires
+    /// the EasyTier room sidecar (see docs/multiplayer.md).
+    pub network_mode: String,
     pub proton: bool,
     pub binds: Vec<Bind>,
     pub command: Vec<String>,
+    /// Working directory inside the sandbox. Games are launched from
+    /// their own folder, like Steam does; launching from /work breaks
+    /// titles that load data relative to the current directory.
+    pub cwd: Option<String>,
+    /// Input devices assigned to this instance (e.g. /dev/input/js0
+    /// or /dev/input/event12). Empty means the executor default
+    /// (every joystick node). Non-empty binds exactly these nodes.
+    pub input_devices: Vec<String>,
+    /// True when `input_devices` is the exact assignment for this
+    /// instance (possibly empty). False keeps the legacy executor
+    /// default of exposing every joystick node.
+    pub input_devices_explicit: bool,
+    /// Per-game compatibility environment (renderer, GPU preference,
+    /// frame-rate cap). The executor validates every key against the
+    /// same exact allowlist as `--env`; request values win over
+    /// executor-option values for the same key.
+    pub extra_env: Vec<(String, String)>,
+}
+
+pub const NETWORK_OFF: &str = "off";
+pub const NETWORK_LAN: &str = "lan";
+pub const NETWORK_ROOM: &str = "room";
+
+pub fn default_network_mode() -> String {
+    NETWORK_LAN.to_string()
+}
+
+pub const GRAPHICS_AUTO: &str = "auto";
+pub const GRAPHICS_DXVK: &str = "dxvk";
+pub const GRAPHICS_WINED3D: &str = "wined3d";
+pub const WINDOW_DEFAULT: &str = "default";
+pub const WINDOW_VIRTUAL_DESKTOP: &str = "virtual-desktop";
+pub const GPU_AUTO: &str = "auto";
+pub const GPU_DISCRETE: &str = "discrete";
+pub const GPU_INTEGRATED: &str = "integrated";
+pub const DEFAULT_WINDOW_RESOLUTION: &str = "1280x720";
+
+fn default_graphics_renderer() -> String {
+    GRAPHICS_AUTO.to_string()
+}
+fn default_window_mode() -> String {
+    WINDOW_DEFAULT.to_string()
+}
+fn default_window_resolution() -> String {
+    DEFAULT_WINDOW_RESOLUTION.to_string()
+}
+fn default_gpu_preference() -> String {
+    GPU_AUTO.to_string()
+}
+fn is_default_graphics_renderer(value: &str) -> bool {
+    value == GRAPHICS_AUTO
+}
+fn is_default_window_mode(value: &str) -> bool {
+    value == WINDOW_DEFAULT
+}
+fn is_default_window_resolution(value: &str) -> bool {
+    value == DEFAULT_WINDOW_RESOLUTION
+}
+fn is_default_gpu_preference(value: &str) -> bool {
+    value == GPU_AUTO
+}
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+/// Validate and normalize a Wine virtual-desktop resolution. The
+/// bounds keep a typo from creating an unusable desktop while still
+/// covering old 640x480 titles and large modern displays.
+pub fn validate_window_resolution(value: &str) -> Result<String> {
+    let value = value.trim().to_ascii_lowercase();
+    let Some((width, height)) = value.split_once('x') else {
+        return Err(Error::msg("Window resolution must look like 1280x720."));
+    };
+    let parse = |part: &str| -> Option<u32> {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            None
+        } else {
+            part.parse().ok()
+        }
+    };
+    let (Some(width), Some(height)) = (parse(width), parse(height)) else {
+        return Err(Error::msg("Window resolution must look like 1280x720."));
+    };
+    if !(320..=7680).contains(&width) || !(200..=4320).contains(&height) {
+        return Err(Error::msg(
+            "Window resolution must be between 320x200 and 7680x4320.",
+        ));
+    }
+    Ok(format!("{width}x{height}"))
+}
+
+/// Validate all per-game graphics compatibility fields and return
+/// their normalized values. Unknown enum values are rejected here
+/// rather than silently becoming a different renderer at launch.
+pub fn validate_graphics_compatibility(
+    renderer: &str,
+    window_mode: &str,
+    window_resolution: &str,
+    gpu_preference: &str,
+    frame_rate_limit: u32,
+) -> Result<(String, String, String, String, u32)> {
+    let renderer = renderer.trim().to_ascii_lowercase();
+    if ![GRAPHICS_AUTO, GRAPHICS_DXVK, GRAPHICS_WINED3D].contains(&renderer.as_str()) {
+        return Err(Error::msg(
+            "Graphics renderer must be Auto, DXVK or WineD3D.",
+        ));
+    }
+    let window_mode = window_mode.trim().to_ascii_lowercase();
+    if ![WINDOW_DEFAULT, WINDOW_VIRTUAL_DESKTOP].contains(&window_mode.as_str()) {
+        return Err(Error::msg(
+            "Window mode must be Default or Virtual desktop.",
+        ));
+    }
+    let gpu_preference = gpu_preference.trim().to_ascii_lowercase();
+    if ![GPU_AUTO, GPU_DISCRETE, GPU_INTEGRATED].contains(&gpu_preference.as_str()) {
+        return Err(Error::msg(
+            "GPU preference must be Auto, Discrete or Integrated.",
+        ));
+    }
+    if frame_rate_limit > 1000 {
+        return Err(Error::msg(
+            "Frame-rate limit must be 0 (unlimited) or between 1 and 1000 FPS.",
+        ));
+    }
+    Ok((
+        renderer,
+        window_mode,
+        validate_window_resolution(window_resolution)?,
+        gpu_preference,
+        frame_rate_limit,
+    ))
+}
+
+/// Environment for an entry's graphics compatibility choices.
+/// `play=false` is used for installers/redistributables: renderer
+/// and GPU choices still apply, but the DXVK frame cap is a game
+/// presentation setting and stays out of setup runs.
+pub fn graphics_compatibility_env(entry: &Entry, play: bool) -> Result<Vec<(String, String)>> {
+    let (renderer, _, _, gpu, frame_rate_limit) = validate_graphics_compatibility(
+        &entry.graphics_renderer,
+        &entry.window_mode,
+        &entry.window_resolution,
+        &entry.gpu_preference,
+        entry.frame_rate_limit,
+    )?;
+    let mut env = Vec::new();
+    match renderer.as_str() {
+        GRAPHICS_DXVK => {
+            env.push(("PROTON_USE_WINED3D".into(), "0".into()));
+            // Old Direct3D 8 titles are a common black-screen case;
+            // DXVK's D3D8 frontend is opt-in in Proton.
+            env.push(("PROTON_DXVK_D3D8".into(), "1".into()));
+        }
+        GRAPHICS_WINED3D => {
+            // WineD3D/OpenGL bypasses DXVK/Vulkan entirely. This is
+            // slower, but it is the standard fallback when a title
+            // plays audio over a black DXVK surface.
+            env.push(("PROTON_USE_WINED3D".into(), "1".into()));
+        }
+        _ => {}
+    }
+    let gpus = detect_gpus();
+    env.extend(gpu_preference_env(&gpu, &gpus));
+    if play && frame_rate_limit > 0 && renderer != GRAPHICS_WINED3D {
+        env.push(("DXVK_FRAME_RATE".into(), frame_rate_limit.to_string()));
+    }
+    Ok(env)
+}
+
+/// Apply the conservative preset for old Direct3D titles that load
+/// and then page-fault under a modern fullscreen DXVK surface:
+/// DXVK in a 1024x768 Wine virtual desktop, capped at 30 FPS. The
+/// integrated GPU is selected only when one was actually detected;
+/// forcing `non_NVIDIA_only` on a discrete-only desktop would make
+/// Vulkan enumeration fail instead of helping.
+pub fn apply_legacy_compatibility(entry: &mut Entry, has_integrated_gpu: bool) {
+    entry.graphics_renderer = GRAPHICS_DXVK.to_string();
+    entry.window_mode = WINDOW_VIRTUAL_DESKTOP.to_string();
+    entry.window_resolution = "1024x768".to_string();
+    entry.gpu_preference = if has_integrated_gpu {
+        GPU_INTEGRATED.to_string()
+    } else {
+        GPU_AUTO.to_string()
+    };
+    entry.frame_rate_limit = 30;
+}
+
+/// Normalize a per-game Proton override. Empty means inherit the
+/// global Settings choice / auto-discovery. A stored override must
+/// be absolute so it never depends on the caller's working directory;
+/// existence and Proton-build shape are validated by the executor at
+/// launch, where a missing build is an explicit error.
+pub fn validate_proton_dir(value: Option<&str>) -> Result<Option<String>> {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    if !Path::new(value).is_absolute() {
+        return Err(Error::msg("Proton build path must be absolute."));
+    }
+    Ok(Some(value.to_string()))
+}
+
+/// GPU-selection environment. `DRI_PRIME=1` is Mesa device
+/// selection: on a proprietary-NVIDIA hybrid it points Mesa at the
+/// NVIDIA render node, Mesa has no nvidia-drm driver, and GLX dies
+/// with `failed to load driver: nvidia-drm` / zink swapchain
+/// errors. NVIDIA discrete therefore uses PRIME offload + the
+/// NVIDIA GLX vendor only; Mesa discrete (AMD) uses DRI_PRIME.
+pub fn gpu_preference_env(gpu: &str, gpus: &[GpuInfo]) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    match gpu {
+        GPU_DISCRETE => {
+            let discrete_nvidia = gpus.iter().any(|g| g.discrete && g.is_nvidia());
+            env.push(("__NV_PRIME_RENDER_OFFLOAD".into(), "1".into()));
+            env.push(("__VK_LAYER_NV_optimus".into(), "NVIDIA_only".into()));
+            if discrete_nvidia {
+                env.push(("__GLX_VENDOR_LIBRARY_NAME".into(), "nvidia".into()));
+            } else {
+                env.push(("DRI_PRIME".into(), "1".into()));
+            }
+        }
+        GPU_INTEGRATED => {
+            env.push(("__NV_PRIME_RENDER_OFFLOAD".into(), "0".into()));
+            env.push(("__VK_LAYER_NV_optimus".into(), "non_NVIDIA_only".into()));
+            env.push(("DRI_PRIME".into(), "0".into()));
+            env.push(("__GLX_VENDOR_LIBRARY_NAME".into(), "mesa".into()));
+        }
+        _ => {}
+    }
+    env
+}
+
+/// Resolve an entry's effective network mode. Legacy entries carry an
+/// empty mode and fall back to the old `net` boolean, so upgrading
+/// never silently shares the network for a game that was isolated.
+pub fn effective_network_mode(entry: &Entry) -> &'static str {
+    match entry.network_mode.as_str() {
+        NETWORK_OFF => NETWORK_OFF,
+        NETWORK_ROOM => NETWORK_ROOM,
+        NETWORK_LAN => NETWORK_LAN,
+        _ if entry.net => NETWORK_LAN,
+        _ => NETWORK_OFF,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -377,6 +659,10 @@ fn default_cpu() -> String {
 fn default_mem() -> String {
     "8G".to_string()
 }
+fn default_instances() -> u32 {
+    1
+}
+
 fn default_sandbox_profile() -> String {
     "default".to_string()
 }
@@ -422,6 +708,78 @@ pub struct Entry {
     pub play_seconds: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover: Option<String>,
+    /// Arguments appended to the game executable on Play.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launch_args: Vec<String>,
+    /// Arguments appended to the setup executable on Install.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub install_args: Vec<String>,
+    /// "off" | "lan" | "room"; empty = legacy, derive from `net`.
+    /// New entries default to LAN (see Settings).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub network_mode: String,
+    /// How many instances of this game may run at once. Instance 1
+    /// uses the entry profile; instance N uses `<profile>-N` with
+    /// its own Wine prefix, sharing the installed game folder.
+    #[serde(default = "default_instances")]
+    pub instances: u32,
+    /// Controller assigned to this game/instance, e.g.
+    /// "/dev/input/js0" (Bluetooth/USB gamepad) or an evdev node.
+    /// Keyboard and mouse follow window focus; see
+    /// docs/multiplayer.md for the seat model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_device: Option<String>,
+    /// Input assignment per instance, index 0 = instance 1. Tokens
+    /// are detected `/dev/input/js<N>` / `event<N>` nodes plus the
+    /// virtual seat/auto tokens from `input.rs`. A device belongs to
+    /// at most one instance; see `normalize_multiplayer`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instance_inputs: Vec<Vec<String>>,
+    /// Screen layout preset "COLSxROWS" for the instances, or
+    /// "auto" for the default grid for the instance count.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instance_layout: String,
+    /// Person each instance is ceded to remotely (empty = local).
+    /// A remote slot takes input from that guest, never from a
+    /// local device on the host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instance_remote: Vec<String>,
+    /// Per-game Direct3D renderer: "auto" (Proton default, normally
+    /// DXVK), "dxvk" (force DXVK incl. D3D8) or "wined3d" (OpenGL
+    /// fallback for black-screen/audio-only DXVK failures).
+    #[serde(
+        default = "default_graphics_renderer",
+        skip_serializing_if = "is_default_graphics_renderer"
+    )]
+    pub graphics_renderer: String,
+    /// "default" lets the game choose fullscreen/windowed;
+    /// "virtual-desktop" runs it inside a Wine desktop window.
+    #[serde(
+        default = "default_window_mode",
+        skip_serializing_if = "is_default_window_mode"
+    )]
+    pub window_mode: String,
+    #[serde(
+        default = "default_window_resolution",
+        skip_serializing_if = "is_default_window_resolution"
+    )]
+    pub window_resolution: String,
+    /// Vulkan/OpenGL GPU selection on hybrid systems:
+    /// "auto", "discrete" or "integrated".
+    #[serde(
+        default = "default_gpu_preference",
+        skip_serializing_if = "is_default_gpu_preference"
+    )]
+    pub gpu_preference: String,
+    /// DXVK frame-rate cap in FPS; 0 means unlimited.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub frame_rate_limit: u32,
+    /// Per-game Proton build override (absolute path). `None`
+    /// inherits the global Settings choice, then auto-discovery.
+    /// Old titles often need an older/newer Proton than the rest of
+    /// the library, so this is deliberately per game.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proton_dir: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -446,6 +804,20 @@ impl Default for Entry {
             category: default_category(),
             play_seconds: 0,
             cover: None,
+            launch_args: Vec::new(),
+            install_args: Vec::new(),
+            network_mode: String::new(),
+            instances: 1,
+            input_device: None,
+            instance_inputs: Vec::new(),
+            instance_layout: String::new(),
+            instance_remote: Vec::new(),
+            graphics_renderer: default_graphics_renderer(),
+            window_mode: default_window_mode(),
+            window_resolution: default_window_resolution(),
+            gpu_preference: default_gpu_preference(),
+            frame_rate_limit: 0,
+            proton_dir: None,
             extra: Map::new(),
         }
     }
@@ -462,6 +834,21 @@ pub struct Settings {
     /// Opt-in for automatic Steam cover lookup (sends the game name out).
     #[serde(default)]
     pub steam_covers: bool,
+    /// Opt-in automatic VaultPlay update check at startup.
+    #[serde(default)]
+    pub update_checks: bool,
+    /// Explicit Proton build chosen in onboarding/Settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proton_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_version: Option<String>,
+    #[serde(default)]
+    pub proton_onboarding_dismissed: bool,
+    /// Network mode for newly added games. LAN by default so local
+    /// multiplayer and localhost servers work out of the box; the
+    /// add flow shows it and Settings can switch it to "off".
+    #[serde(default = "default_network_mode")]
+    pub network_mode: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -473,6 +860,11 @@ impl Default for Settings {
             cpu: default_cpu(),
             mem: default_mem(),
             steam_covers: false,
+            update_checks: false,
+            proton_dir: None,
+            last_seen_version: None,
+            proton_onboarding_dismissed: false,
+            network_mode: default_network_mode(),
             extra: Map::new(),
         }
     }
@@ -576,7 +968,7 @@ fn stem_tokens(stem: &str) -> Vec<String> {
 
 /// Setup classification by exact stem token, so `Installment.exe` is a
 /// game and `updater.exe` is not playable as one.
-fn is_setup_stem(stem: &str) -> bool {
+pub(crate) fn is_setup_stem(stem: &str) -> bool {
     stem_tokens(stem).iter().any(|t| {
         matches!(
             t.as_str(),
@@ -657,7 +1049,7 @@ fn read_regular_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
 
 /// True when `path` is a regular file starting with the DOS/PE `MZ`
 /// magic. Used for manually chosen executables.
-fn has_mz_magic(path: &Path) -> bool {
+pub(crate) fn has_mz_magic(path: &Path) -> bool {
     let mut file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(_) => return false,
@@ -1061,6 +1453,7 @@ impl Library {
             }
         }
 
+        lib.migrate_generic_profiles(lock.is_some());
         if !quarantined.is_empty() {
             let payload = serde_json::json!({
                 "quarantined_at": now_secs(),
@@ -1098,6 +1491,64 @@ impl Library {
         // `lock` drops here, after any quarantine write.
         drop(lock);
         Ok(lib)
+    }
+
+    /// Migrate an isolated profile literally named setup/install/
+    /// installer (created by older builds) to a game-specific profile.
+    /// The directory is renamed in place and installed_exe rewritten;
+    /// on any failure the old profile is kept and a notice is shown.
+    fn migrate_generic_profiles(&mut self, can_rename: bool) {
+        let generic = ["setup", "install", "installer"];
+        for index in 0..self.entries.len() {
+            if !generic.contains(&self.entries[index].profile.as_str()) {
+                continue;
+            }
+            let old_profile = self.entries[index].profile.clone();
+            let name = self.entries[index].name.clone();
+            if generic.contains(&fold(&name).as_str()) {
+                continue;
+            }
+            let base_id = slugify(&name);
+            let mut target = base_id.clone();
+            let mut n = 2;
+            while self
+                .entries
+                .iter()
+                .enumerate()
+                .any(|(i, e)| i != index && (e.profile == target || e.id == target))
+                || self.base.join("profiles").join(&target).exists()
+            {
+                target = format!("{base_id}-{n}");
+                n += 1;
+            }
+            let old_dir = self.base.join("profiles").join(&old_profile);
+            let new_dir = self.base.join("profiles").join(&target);
+            if old_dir.exists() {
+                if !can_rename {
+                    self.notices.push(format!(
+                        "Entry '{}' still uses generic profile '{old_profile}'; reopen VaultPlay to migrate it to '{target}'.",
+                        self.entries[index].id
+                    ));
+                    continue;
+                }
+                if let Err(e) = std::fs::rename(&old_dir, &new_dir) {
+                    self.notices.push(format!(
+                        "Could not migrate generic profile '{old_profile}' to '{target}': {e}"
+                    ));
+                    continue;
+                }
+            }
+            if let Some(installed) = self.entries[index].installed_exe.clone() {
+                if let Ok(rel) = Path::new(&installed).strip_prefix(&old_dir) {
+                    self.entries[index].installed_exe =
+                        Some(new_dir.join(rel).to_string_lossy().into_owned());
+                }
+            }
+            self.entries[index].profile = target.clone();
+            self.notices.push(format!(
+                "Migrated '{name}' from generic profile '{old_profile}' to '{target}'."
+            ));
+        }
     }
 
     fn quarantine_corrupt(
@@ -1229,6 +1680,25 @@ impl Library {
                 )));
             }
             validate_limits(&entry.cpu, &entry.mem)?;
+            {
+                let mut instances = entry.instances;
+                let mut inputs = entry.instance_inputs.clone();
+                let mut layout = entry.instance_layout.clone();
+                let mut legacy = entry.input_device.clone();
+                let clean =
+                    normalize_multiplayer(&mut instances, &mut inputs, &mut layout, &mut legacy);
+                if !clean
+                    || instances != entry.instances
+                    || inputs != entry.instance_inputs
+                    || layout != entry.instance_layout
+                    || legacy != entry.input_device
+                {
+                    return Err(Error::msg(format!(
+                        "entry '{}' has invalid multiplayer input/layout settings",
+                        entry.id
+                    )));
+                }
+            }
             for key in entry.extra.keys() {
                 if ENTRY_RESERVED_KEYS.contains(&key.as_str()) {
                     return Err(Error::msg(format!(
@@ -1524,6 +1994,22 @@ fn parse_entry(
         }
         other => return Err(format!("entry '{id}' has invalid kind {other:?}")),
     }
+    // Older builds could persist a bare setup/installer stem as the
+    // game name. The parent folder carries the identity; repair it so
+    // cards and Playing/Installing labels name the game, not "setup".
+    if matches!(fold(name).as_str(), "setup" | "install" | "installer") {
+        if let Some(folder) = Path::new(source)
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.trim().is_empty())
+        {
+            notices.push(format!(
+                "Entry '{id}' had generic name '{name}'; renamed to '{folder}' from its folder."
+            ));
+            cleaned.insert("name".to_string(), Value::String(folder));
+        }
+    }
     // Dangling grouping profile: repair instead of making the entry
     // invisible in every grouping.
     if let Some(value) = cleaned.get("sandbox_profile") {
@@ -1623,6 +2109,149 @@ fn parse_entry(
             cleaned.insert("exe_snapshot".to_string(), Value::Object(snapshot));
         }
     }
+    for key in ["launch_args", "install_args"] {
+        if let Some(value) = cleaned.get(key).cloned() {
+            let parsed: std::result::Result<Vec<String>, _> = serde_json::from_value(value);
+            match parsed {
+                Ok(args) => match validate_command_args(&args) {
+                    Ok(args) => {
+                        cleaned.insert(key.to_string(), serde_json::json!(args));
+                    }
+                    Err(_) => {
+                        notices.push(format!(
+                            "Entry '{id}' had invalid {key}; they were cleared."
+                        ));
+                        cleaned.insert(key.to_string(), Value::Array(Vec::new()));
+                    }
+                },
+                Err(_) => {
+                    notices.push(format!(
+                        "Entry '{id}' had malformed {key}; they were cleared."
+                    ));
+                    cleaned.insert(key.to_string(), Value::Array(Vec::new()));
+                }
+            }
+        }
+    }
+    // Multiplayer assignment is a preference too: migrate the
+    // legacy single controller, resize to the instance count, drop
+    // duplicate/invalid tokens and repair the layout instead of
+    // quarantining the game.
+    {
+        let mut instances = cleaned
+            .get("instances")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(1);
+        let mut inputs: Vec<Vec<String>> = cleaned
+            .get("instance_inputs")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let mut layout = get_str("instance_layout").unwrap_or_default().to_string();
+        let mut legacy = get_str("input_device").map(str::to_string);
+        let types_ok = cleaned.get("instances").map(Value::is_u64).unwrap_or(true)
+            && cleaned
+                .get("instance_inputs")
+                .map(|v| serde_json::from_value::<Vec<Vec<String>>>(v.clone()).is_ok())
+                .unwrap_or(true)
+            && cleaned
+                .get("instance_layout")
+                .map(Value::is_string)
+                .unwrap_or(true)
+            && cleaned
+                .get("input_device")
+                .map(|v| v.is_string() || v.is_null())
+                .unwrap_or(true);
+        let clean = normalize_multiplayer(&mut instances, &mut inputs, &mut layout, &mut legacy);
+        if !clean || !types_ok {
+            notices.push(format!(
+                "Entry '{id}' had invalid multiplayer input/layout settings; they were repaired."
+            ));
+        }
+        cleaned.insert("instances".into(), serde_json::json!(instances));
+        cleaned.insert("instance_inputs".into(), serde_json::json!(inputs));
+        cleaned.insert("instance_layout".into(), Value::String(layout));
+        cleaned.insert(
+            "input_device".into(),
+            legacy.map(Value::String).unwrap_or(Value::Null),
+        );
+    }
+    // Graphics compatibility is a preference, not identity: repair
+    // malformed values to Auto/Default instead of quarantining a
+    // playable game because one compatibility field was hand-edited.
+    {
+        let renderer = get_str("graphics_renderer").unwrap_or(GRAPHICS_AUTO);
+        let window_mode = get_str("window_mode").unwrap_or(WINDOW_DEFAULT);
+        let resolution = get_str("window_resolution").unwrap_or(DEFAULT_WINDOW_RESOLUTION);
+        let gpu = get_str("gpu_preference").unwrap_or(GPU_AUTO);
+        let frame_rate = cleaned
+            .get("frame_rate_limit")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        let types_ok = [
+            "graphics_renderer",
+            "window_mode",
+            "window_resolution",
+            "gpu_preference",
+        ]
+        .iter()
+        .all(|key| cleaned.get(*key).map(Value::is_string).unwrap_or(true))
+            && cleaned
+                .get("frame_rate_limit")
+                .map(|v| v.as_u64().is_some())
+                .unwrap_or(true);
+        match validate_graphics_compatibility(renderer, window_mode, resolution, gpu, frame_rate) {
+            Ok((renderer, window_mode, resolution, gpu, frame_rate)) if types_ok => {
+                cleaned.insert("graphics_renderer".into(), Value::String(renderer));
+                cleaned.insert("window_mode".into(), Value::String(window_mode));
+                cleaned.insert("window_resolution".into(), Value::String(resolution));
+                cleaned.insert("gpu_preference".into(), Value::String(gpu));
+                cleaned.insert("frame_rate_limit".into(), serde_json::json!(frame_rate));
+            }
+            _ => {
+                notices.push(format!(
+                    "Entry '{id}' had invalid graphics compatibility settings; reset to Auto/Default."
+                ));
+                cleaned.insert(
+                    "graphics_renderer".into(),
+                    Value::String(default_graphics_renderer()),
+                );
+                cleaned.insert("window_mode".into(), Value::String(default_window_mode()));
+                cleaned.insert(
+                    "window_resolution".into(),
+                    Value::String(default_window_resolution()),
+                );
+                cleaned.insert(
+                    "gpu_preference".into(),
+                    Value::String(default_gpu_preference()),
+                );
+                cleaned.insert("frame_rate_limit".into(), serde_json::json!(0));
+            }
+        }
+    }
+    {
+        let raw = cleaned.get("proton_dir").cloned();
+        let parsed = match raw.as_ref() {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) => validate_proton_dir(Some(value)),
+            Some(_) => Err(Error::msg("wrong type")),
+        };
+        match parsed {
+            Ok(value) => {
+                cleaned.insert(
+                    "proton_dir".into(),
+                    value.map(Value::String).unwrap_or(Value::Null),
+                );
+            }
+            Err(_) => {
+                notices.push(format!(
+                    "Entry '{id}' had an invalid Proton build override; reset to the global choice."
+                ));
+                cleaned.insert("proton_dir".into(), Value::Null);
+            }
+        }
+    }
     if let Some(confirmed) = cleaned.get(GENERIC_PARENT_CONFIRMED_KEY).cloned() {
         let ok = confirmed
             .as_str()
@@ -1653,6 +2282,32 @@ fn parse_settings(map: &Map<String, Value>, notices: &mut Vec<String>) -> Settin
                 Some(v) => settings.steam_covers = v,
                 None => notices
                     .push("Setting 'steam_covers' had a wrong type; reset to off.".to_string()),
+            },
+            "update_checks" => match value.as_bool() {
+                Some(v) => settings.update_checks = v,
+                None => notices
+                    .push("Setting 'update_checks' had a wrong type; reset to off.".to_string()),
+            },
+            "proton_dir" | "last_seen_version" => {
+                let parsed = match value {
+                    Value::Null => Some(None),
+                    Value::String(v) if !v.trim().is_empty() => Some(Some(v.clone())),
+                    _ => None,
+                };
+                match parsed {
+                    Some(v) if key == "proton_dir" => settings.proton_dir = v,
+                    Some(v) => settings.last_seen_version = v,
+                    None => {
+                        notices.push(format!("Setting '{key}' had a wrong type; it was cleared."))
+                    }
+                }
+            }
+            "proton_onboarding_dismissed" => match value.as_bool() {
+                Some(v) => settings.proton_onboarding_dismissed = v,
+                None => notices.push(
+                    "Setting 'proton_onboarding_dismissed' had a wrong type; reset to off."
+                        .to_string(),
+                ),
             },
             "cpu" | "mem" => {}
             _ => {
@@ -1868,6 +2523,31 @@ impl Library {
             let (cpu, mem) = validate_limits(&entry.cpu, &entry.mem)?;
             entry.cpu = cpu;
             entry.mem = mem;
+            let (renderer, window_mode, resolution, gpu, frame_rate) =
+                validate_graphics_compatibility(
+                    &entry.graphics_renderer,
+                    &entry.window_mode,
+                    &entry.window_resolution,
+                    &entry.gpu_preference,
+                    entry.frame_rate_limit,
+                )?;
+            entry.graphics_renderer = renderer;
+            entry.window_mode = window_mode;
+            entry.window_resolution = resolution;
+            entry.gpu_preference = gpu;
+            entry.frame_rate_limit = frame_rate;
+            entry.proton_dir = validate_proton_dir(entry.proton_dir.as_deref())?;
+            if entry.instances == 0 || entry.instances > MAX_INSTANCES {
+                return Err(Error::msg(format!(
+                    "instances must be between 1 and {MAX_INSTANCES}"
+                )));
+            }
+            normalize_multiplayer(
+                &mut entry.instances,
+                &mut entry.instance_inputs,
+                &mut entry.instance_layout,
+                &mut entry.input_device,
+            );
             Ok(())
         })
     }
@@ -2245,7 +2925,7 @@ impl Library {
             installed_exe: None,
             cpu,
             mem,
-            net: self.settings.net,
+            net: self.settings.network_mode != NETWORK_OFF,
             write_game_dir: false,
             exe_snapshot: BTreeMap::new(),
             created: now_secs(),
@@ -2254,6 +2934,23 @@ impl Library {
             category,
             play_seconds: 0,
             cover: None,
+            launch_args: Vec::new(),
+            install_args: Vec::new(),
+            network_mode: self.settings.network_mode.clone(),
+            instances: 1,
+            input_device: None,
+            instance_inputs: vec![vec![
+                INPUT_AUTO_CONTROLLERS.to_string(),
+                INPUT_SEAT.to_string(),
+            ]],
+            instance_layout: "auto".to_string(),
+            instance_remote: Vec::new(),
+            graphics_renderer: default_graphics_renderer(),
+            window_mode: default_window_mode(),
+            window_resolution: default_window_resolution(),
+            gpu_preference: default_gpu_preference(),
+            frame_rate_limit: 0,
+            proton_dir: None,
             extra: {
                 let mut extra = Map::new();
                 if generic_parent && opts.confirmed_generic_parent {
@@ -2600,6 +3297,28 @@ impl Library {
     /// Set or clear the installed executable. A set path must be a real
     /// (non-symlink) `.exe` file inside the entry's isolated profile.
     pub fn set_installed_exe(&mut self, id: &str, path: Option<PathBuf>) -> Result<()> {
+        self.set_installed_exe_with_name(id, path, None)
+    }
+
+    /// Set the installed executable and, atomically with it, a display
+    /// name derived from that executable. Entry id/profile identity is
+    /// unchanged, so the isolated profile directory never moves.
+    pub fn set_installed_exe_with_name(
+        &mut self,
+        id: &str,
+        path: Option<PathBuf>,
+        display_name: Option<&str>,
+    ) -> Result<()> {
+        let display_name = match display_name {
+            Some(name) => {
+                let name = name.trim();
+                if name.is_empty() || name.chars().any(|c| c.is_control()) {
+                    return Err(Error::msg("game name is empty or invalid"));
+                }
+                Some(name.to_string())
+            }
+            None => None,
+        };
         let entry = self
             .get(id)
             .cloned()
@@ -2659,6 +3378,9 @@ impl Library {
         self.transact(|lib| {
             if let Some(entry) = lib.entries.iter_mut().find(|e| e.id == id) {
                 entry.installed_exe = value;
+                if let Some(name) = display_name {
+                    entry.name = name;
+                }
             }
             Ok(())
         })
@@ -2741,6 +3463,40 @@ impl Library {
         Library::check_bind_parent(entry, &parent).is_ok()
     }
 
+    /// Executor input surface for one instance. A single instance
+    /// is in-game split-screen and is never limited to one input:
+    /// every controller stays available, plus any assigned
+    /// keyboard/mouse evdev node. With multiple instances the auto
+    /// token keeps the every-controller default and any other
+    /// assignment is exact, so an instance never sees another
+    /// player's pad.
+    fn assigned_input_devices(entry: &Entry, instance: u32) -> (Vec<String>, bool) {
+        let assigned = entry
+            .instance_inputs
+            .get(instance.saturating_sub(1) as usize)
+            .cloned()
+            .unwrap_or_default();
+        if entry.instances <= 1 {
+            return (
+                assigned
+                    .into_iter()
+                    .filter(|t| is_physical_input_token(t))
+                    .collect(),
+                false,
+            );
+        }
+        if assigned.iter().any(|t| t == INPUT_AUTO_CONTROLLERS) {
+            return (Vec::new(), false);
+        }
+        (
+            assigned
+                .into_iter()
+                .filter(|t| is_physical_input_token(t))
+                .collect(),
+            true,
+        )
+    }
+
     fn base_request(&self, entry: &Entry) -> Result<RunRequest> {
         if !valid_id(&entry.profile) {
             return Err(Error::msg(format!(
@@ -2749,15 +3505,21 @@ impl Library {
             )));
         }
         let (cpu, mem) = validate_limits(&entry.cpu, &entry.mem)?;
+        let mode = effective_network_mode(entry);
         Ok(RunRequest {
             profile: entry.profile.clone(),
             cpu,
             mem,
             pids: DEFAULT_PIDS,
-            net: entry.net,
+            net: mode != NETWORK_OFF,
+            network_mode: mode.to_string(),
             proton: true,
             binds: Vec::new(),
             command: Vec::new(),
+            cwd: None,
+            input_devices: Self::assigned_input_devices(entry, 1).0,
+            input_devices_explicit: Self::assigned_input_devices(entry, 1).1,
+            extra_env: Vec::new(),
         })
     }
 
@@ -2807,12 +3569,49 @@ impl Library {
             writable,
         });
         request.command = vec![format!("{GAME_BIND_DST}/{file_name}")];
+        request.cwd = Some(GAME_BIND_DST.to_string());
         Ok(request)
+    }
+
+    fn apply_play_compatibility(entry: &Entry, request: &mut RunRequest) -> Result<()> {
+        request.extra_env = graphics_compatibility_env(entry, true)?;
+        let (_, window_mode, resolution, _, _) = validate_graphics_compatibility(
+            &entry.graphics_renderer,
+            &entry.window_mode,
+            &entry.window_resolution,
+            &entry.gpu_preference,
+            entry.frame_rate_limit,
+        )?;
+        if window_mode == WINDOW_VIRTUAL_DESKTOP {
+            // Wine's virtual desktop contains old fullscreen titles
+            // in a real window instead of letting them seize/change
+            // the host display mode. Proton forwards this command to
+            // Wine; the game path and its arguments stay untouched.
+            let mut command = vec![
+                "explorer".to_string(),
+                format!("/desktop=VaultPlay,{resolution}"),
+            ];
+            command.append(&mut request.command);
+            request.command = command;
+        }
+        Ok(())
     }
 
     /// Run the setup with its folder bind-mounted read-only.
     pub fn install_request(&self, entry: &Entry) -> Result<RunRequest> {
-        self.source_bind_request(entry, false)
+        let mut request = self.source_bind_request(entry, false)?;
+        // Installers run isolated even when the game defaults to LAN:
+        // setup does not need localhost or broadcast discovery.
+        request.net = false;
+        request.network_mode = NETWORK_OFF.to_string();
+        // Installers get no controller/keyboard evdev surface.
+        request.input_devices = Vec::new();
+        request.input_devices_explicit = true;
+        request.extra_env = graphics_compatibility_env(entry, false)?;
+        request
+            .command
+            .extend(validate_command_args(&entry.install_args)?);
+        Ok(request)
     }
 
     /// Play: installed executable from inside the profile (no bind), or a
@@ -2821,7 +3620,62 @@ impl Library {
     pub fn play_request(&self, entry: &Entry) -> Result<RunRequest> {
         if let Some(installed) = self.valid_installed(entry) {
             let mut request = self.base_request(entry)?;
-            request.command = vec![self.host_to_sandbox(entry, &installed)?];
+            // Bind the installed game root at Proton's expected game
+            // drive. The profile home is already mounted, but Proton
+            // validates STEAM_COMPAT_INSTALL_PATH=/work/steamapps/
+            // common/game; without this bind it points at an empty
+            // directory and can refuse or misidentify the game.
+            let profile = self.profile_dir(entry);
+            let mut game_root = installed
+                .parent()
+                .map(Path::to_path_buf)
+                .ok_or_else(|| Error::msg("installed executable has no parent folder"))?;
+            // Prefer Program Files/<Game> over a bin/ subfolder so
+            // sibling data stays visible through the bind.
+            let mut cursor = game_root.as_path();
+            while let Some(parent) = cursor.parent() {
+                if parent
+                    .file_name()
+                    .map(|n| {
+                        let n = n.to_string_lossy();
+                        n.eq_ignore_ascii_case("Program Files")
+                            || n.eq_ignore_ascii_case("Program Files (x86)")
+                    })
+                    .unwrap_or(false)
+                {
+                    game_root = cursor.to_path_buf();
+                    break;
+                }
+                if cursor == profile {
+                    break;
+                }
+                cursor = parent;
+            }
+            let rel = installed
+                .strip_prefix(&game_root)
+                .map_err(|_| Error::msg("installed executable is outside its game folder"))?;
+            let rel = rel
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            request.binds.push(Bind {
+                src: game_root,
+                dst: GAME_BIND_DST.to_string(),
+                writable: true,
+            });
+            request.cwd = Some(match rel.rsplit_once('/') {
+                Some((dir, _)) => format!("{GAME_BIND_DST}/{dir}"),
+                None => GAME_BIND_DST.to_string(),
+            });
+            request.command = vec![format!("{GAME_BIND_DST}/{rel}")];
+            request
+                .command
+                .extend(validate_command_args(&entry.launch_args)?);
+            Self::apply_play_compatibility(entry, &mut request)?;
             return Ok(request);
         }
         if entry.kind == "setup" {
@@ -2830,7 +3684,51 @@ impl Library {
                 entry.name
             )));
         }
-        self.source_bind_request(entry, entry.write_game_dir)
+        let mut request = self.source_bind_request(entry, entry.write_game_dir)?;
+        request
+            .command
+            .extend(validate_command_args(&entry.launch_args)?);
+        Self::apply_play_compatibility(entry, &mut request)?;
+        Ok(request)
+    }
+
+    /// Isolated profile name for instance `n` (1-based) of an entry.
+    /// Instance 1 keeps the entry profile; extra instances get their
+    /// own profile and Wine prefix so several copies of the same game
+    /// can run at once without prefix locks or save collisions.
+    pub fn instance_profile(entry: &Entry, instance: u32) -> Result<String> {
+        if instance == 0 || instance > 16 {
+            return Err(Error::msg(format!(
+                "instance must be between 1 and 16, got {instance}"
+            )));
+        }
+        if instance == 1 {
+            return Ok(entry.profile.clone());
+        }
+        let profile = format!("{}-{instance}", entry.profile);
+        if !valid_id(&profile) {
+            return Err(Error::msg(format!(
+                "instance profile name '{profile}' is not valid"
+            )));
+        }
+        Ok(profile)
+    }
+
+    /// Play request for one instance of a game. The installed game
+    /// folder is shared (bind-mounted) from instance 1's profile;
+    /// every instance keeps its own prefix, saves and settings.
+    pub fn play_request_instance(&self, entry: &Entry, instance: u32) -> Result<RunRequest> {
+        if instance == 0 || instance > MAX_INSTANCES {
+            return Err(Error::msg(format!(
+                "instance must be between 1 and {MAX_INSTANCES}, got {instance}"
+            )));
+        }
+        let mut request = self.play_request(entry)?;
+        request.profile = Self::instance_profile(entry, instance)?;
+        let (devices, explicit) = Self::assigned_input_devices(entry, instance);
+        request.input_devices = devices;
+        request.input_devices_explicit = explicit;
+        Ok(request)
     }
 
     /// Map a host path inside the isolated profile to its sandbox path.

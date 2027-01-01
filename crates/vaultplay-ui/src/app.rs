@@ -12,11 +12,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use slint::{Image, Model, ModelRc, VecModel};
-use vaultplay_core::{Candidate, Entry, Library};
+use vaultplay_core::{Candidate, DllPackage, Entry, ImportCandidate, Library, UpdateInfo};
 use vaultplay_exec::DoctorCheck;
 
 use crate::util;
-use crate::{AppWindow, CandidateItem, CardItem, CardRow, DoctorItem, ProfileItem, ProfileRow};
+use crate::{
+    AppWindow, CandidateItem, CardItem, CardRow, ChangelogBlockItem, DoctorItem, InputDeviceItem,
+    InstanceSlotItem, InstanceSlotRow, LayoutPresetItem, ProfileItem, ProfileRow,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DialogKind {
@@ -35,6 +38,10 @@ pub enum DialogKind {
     About,
     WriteFolder,
     GenericParent,
+    Changelog,
+    ProtonSetup,
+    ImportPreview,
+    DllPrompt,
 }
 
 impl DialogKind {
@@ -55,6 +62,10 @@ impl DialogKind {
             DialogKind::About => 12,
             DialogKind::WriteFolder => 13,
             DialogKind::GenericParent => 14,
+            DialogKind::Changelog => 15,
+            DialogKind::ProtonSetup => 16,
+            DialogKind::ImportPreview => 17,
+            DialogKind::DllPrompt => 18,
         }
     }
 }
@@ -63,6 +74,7 @@ impl DialogKind {
 pub enum RunKind {
     Install,
     Play,
+    Redist,
 }
 
 pub struct RunState {
@@ -101,6 +113,9 @@ pub struct DialogState {
     pub target_id: Option<String>,
     pub candidates: Vec<Candidate>,
     pub candidate_index: usize,
+    pub import_candidates: Vec<ImportCandidate>,
+    pub import_selected: HashSet<usize>,
+    pub dll_packages: Vec<&'static DllPackage>,
     /// Run to retry after a generic-parent confirmation.
     pub pending_run: Option<RunKind>,
 }
@@ -126,6 +141,9 @@ impl Default for DialogState {
             target_id: None,
             candidates: Vec::new(),
             candidate_index: 0,
+            import_candidates: Vec::new(),
+            import_selected: HashSet::new(),
+            dll_packages: Vec::new(),
             pending_run: None,
         }
     }
@@ -145,9 +163,30 @@ pub struct AppState {
     pub visible_ids: Vec<String>,
     pub selected_id: Option<String>,
     pub detail_id: Option<String>,
+    pub mp_entry_id: Option<String>,
+    pub mp_selected_instance: usize,
+    pub mp_selected_device: Option<String>,
+    pub mp_devices: Vec<vaultplay_core::InputDevice>,
+    pub mp_room_invite: String,
+    pub room_session: Option<Arc<vaultplay_exec::room::RoomSession>>,
+    pub room_invite: Option<vaultplay_core::RoomInvite>,
+    pub room_role: Option<vaultplay_exec::room::RoomRole>,
+    pub room_entry_id: Option<String>,
+    pub room_busy: bool,
+    pub room_status: String,
+    pub room_last_state: String,
+    pub room_log_lines: usize,
+    /// Kept alive so Linux selection ownership keeps serving the
+    /// copied invite until another app takes the clipboard.
+    pub clipboard: Option<arboard::Clipboard>,
+    pub invite_copied_at: Option<Instant>,
+    pub mp_popup_open: bool,
+    pub gs_join_status: String,
     pub running: Option<RunState>,
     /// Per-game execution logs, keyed by entry id.
     pub logs: HashMap<String, util::LogBuffer>,
+    pub log_generations: HashMap<String, u64>,
+    pub next_log_generation: u64,
     pub log_owner: Option<String>,
     /// Once the user hides/shows the log manually, runs stop forcing it.
     pub log_user_toggled: bool,
@@ -177,6 +216,15 @@ pub struct AppState {
     pub add_queue: VecDeque<PathBuf>,
     pub doctor: Vec<DoctorCheck>,
     pub doctor_loading: bool,
+    pub update_loading: bool,
+    pub update_info: Option<UpdateInfo>,
+    pub update_error: String,
+    pub proton_loading: bool,
+    pub proton_status: String,
+    pub import_loading: bool,
+    pub dll_attempted: HashSet<(String, &'static str)>,
+    pub dll_queue: VecDeque<(&'static DllPackage, usize)>,
+    pub dll_entry_id: Option<String>,
     pub cover_cache: HashMap<String, Image>,
     pub cover_broken: HashSet<String>,
     pub cover_inflight: HashSet<String>,
@@ -196,6 +244,17 @@ pub struct AppState {
     pub category_names_model: Rc<VecModel<slint::SharedString>>,
     pub doctor_model: Rc<VecModel<DoctorItem>>,
     pub candidates_model: Rc<VecModel<CandidateItem>>,
+    pub import_model: Rc<VecModel<CandidateItem>>,
+    pub changelog_model: Rc<VecModel<ChangelogBlockItem>>,
+    pub mp_game_names_model: Rc<VecModel<slint::SharedString>>,
+    pub mp_devices_model: Rc<VecModel<InputDeviceItem>>,
+    pub mp_slot_rows_model: Rc<VecModel<InstanceSlotRow>>,
+    pub mp_layouts_model: Rc<VecModel<LayoutPresetItem>>,
+    pub sb_gpu_names_model: Rc<VecModel<slint::SharedString>>,
+    pub sb_proton_names_model: Rc<VecModel<slint::SharedString>>,
+    /// Discovered Proton builds behind the combo, index 0 of the
+    /// combo is Auto/global, so combo index N maps to dirs[N - 1].
+    pub sb_proton_dirs: Vec<std::path::PathBuf>,
 }
 
 impl AppState {
@@ -217,8 +276,27 @@ impl AppState {
             visible_ids: Vec::new(),
             selected_id: None,
             detail_id: None,
+            mp_entry_id: None,
+            mp_selected_instance: 0,
+            mp_selected_device: None,
+            mp_devices: Vec::new(),
+            mp_room_invite: String::new(),
+            room_session: None,
+            room_invite: None,
+            room_role: None,
+            room_entry_id: None,
+            room_busy: false,
+            room_status: String::new(),
+            room_last_state: String::new(),
+            room_log_lines: 0,
+            clipboard: None,
+            invite_copied_at: None,
+            mp_popup_open: false,
+            gs_join_status: String::new(),
             running: None,
             logs: HashMap::new(),
+            log_generations: HashMap::new(),
+            next_log_generation: 0,
             log_owner: None,
             log_user_toggled: false,
             removing_id: None,
@@ -244,6 +322,15 @@ impl AppState {
             add_queue: VecDeque::new(),
             doctor: Vec::new(),
             doctor_loading: false,
+            update_loading: false,
+            update_info: None,
+            update_error: String::new(),
+            proton_loading: false,
+            proton_status: String::new(),
+            import_loading: false,
+            dll_attempted: HashSet::new(),
+            dll_queue: VecDeque::new(),
+            dll_entry_id: None,
             cover_cache: HashMap::new(),
             cover_broken: HashSet::new(),
             cover_inflight: HashSet::new(),
@@ -262,6 +349,15 @@ impl AppState {
             category_names_model: Rc::new(VecModel::default()),
             doctor_model: Rc::new(VecModel::default()),
             candidates_model: Rc::new(VecModel::default()),
+            import_model: Rc::new(VecModel::default()),
+            changelog_model: Rc::new(VecModel::default()),
+            mp_game_names_model: Rc::new(VecModel::default()),
+            mp_devices_model: Rc::new(VecModel::default()),
+            mp_slot_rows_model: Rc::new(VecModel::default()),
+            mp_layouts_model: Rc::new(VecModel::default()),
+            sb_gpu_names_model: Rc::new(VecModel::default()),
+            sb_proton_names_model: Rc::new(VecModel::default()),
+            sb_proton_dirs: Vec::new(),
         }
     }
 }
@@ -339,6 +435,32 @@ pub fn show_error(ui: &AppWindow, state: &mut AppState, message: &str) {
         .push(&format!("{prefix}: {message}"), true, blocked);
     state.banner_since = Some(Instant::now());
     sync_banner(ui, state);
+}
+
+/// Append lines to one game's execution log and mirror them when that
+/// game is on screen. Used for preparation/execution errors, which must
+/// remain in the log after the banner is dismissed.
+pub fn append_game_log(ui: &AppWindow, state: &mut AppState, entry_id: &str, lines: &[String]) {
+    if lines.is_empty() {
+        return;
+    }
+    state.log_owner = Some(entry_id.to_string());
+    let log = state.logs.entry(entry_id.to_string()).or_default();
+    log.push_batch(lines);
+    if state.detail_id.as_deref() == Some(entry_id) {
+        ui.set_log_text(log.text().to_string().into());
+        ui.set_log_count(log.line_count() as i32);
+        if !state.log_user_toggled {
+            ui.set_log_expanded(true);
+        }
+    }
+}
+
+/// Execution/preparation error: banner for immediate visibility and the
+/// game's execution log for the complete record.
+pub fn show_execution_error(ui: &AppWindow, state: &mut AppState, entry_id: &str, message: &str) {
+    append_game_log(ui, state, entry_id, &util::execution_error_lines(message));
+    show_error(ui, state, message);
 }
 
 pub fn show_info(ui: &AppWindow, state: &mut AppState, message: &str) {
@@ -467,6 +589,9 @@ pub fn refresh_all(ui: &AppWindow, state: &mut AppState) {
     }
     if state.page == 2 {
         refresh_settings(ui, state, false);
+    }
+    if state.page == 3 {
+        refresh_multiplayer(ui, state, false);
     }
     refresh_dialog(ui, state);
 }
@@ -816,9 +941,80 @@ pub fn refresh_detail(ui: &AppWindow, state: &mut AppState, force_fields: bool) 
         .position(|c| c.eq_ignore_ascii_case(&entry.category))
         .unwrap_or(0);
     ui.set_sb_category_index(sb_category as i32);
-    ui.set_sb_net(entry.net);
+    ui.set_sb_net(vaultplay_core::effective_network_mode(&entry) != "off");
+    ui.set_sb_network_mode(vaultplay_core::effective_network_mode(&entry).into());
     ui.set_sb_write(entry.write_game_dir);
+    ui.set_sb_renderer_index(match entry.graphics_renderer.as_str() {
+        vaultplay_core::GRAPHICS_DXVK => 1,
+        vaultplay_core::GRAPHICS_WINED3D => 2,
+        _ => 0,
+    });
+    ui.set_sb_window_index(
+        if entry.window_mode == vaultplay_core::WINDOW_VIRTUAL_DESKTOP {
+            1
+        } else {
+            0
+        },
+    );
+    state.sb_gpu_names_model.set_vec(
+        vaultplay_core::gpu_dropdown_labels(&vaultplay_core::detect_gpus())
+            .into_iter()
+            .map(slint::SharedString::from)
+            .collect::<Vec<_>>(),
+    );
+    ui.set_sb_gpu_index(match entry.gpu_preference.as_str() {
+        vaultplay_core::GPU_DISCRETE => 1,
+        vaultplay_core::GPU_INTEGRATED => 2,
+        _ => 0,
+    });
+    {
+        let home = vaultplay_exec::HostEnv::from_env().home;
+        let mut dirs = vaultplay_exec::discover_proton_builds(&home, Some(&state.base));
+        // A saved override that is no longer installed stays visible
+        // and selected; launching then fails explicitly naming it,
+        // instead of silently running a different Proton.
+        if let Some(saved) = entry.proton_dir.as_deref() {
+            let saved_path = std::path::PathBuf::from(saved);
+            if !dirs.iter().any(|dir| dir == &saved_path) {
+                dirs.insert(0, saved_path);
+            }
+        }
+        let mut labels = vec!["Auto (global Proton choice)".to_string()];
+        labels.extend(dirs.iter().map(|dir| {
+            let name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| dir.display().to_string());
+            if dir.join("proton").is_file() {
+                name
+            } else {
+                format!("Missing: {name}")
+            }
+        }));
+        state.sb_proton_names_model.set_vec(
+            labels
+                .into_iter()
+                .map(slint::SharedString::from)
+                .collect::<Vec<_>>(),
+        );
+        ui.set_sb_proton_index(match entry.proton_dir.as_deref() {
+            Some(saved) => dirs
+                .iter()
+                .position(|dir| dir == &std::path::PathBuf::from(saved))
+                .map(|pos| pos as i32 + 1)
+                .unwrap_or(0),
+            None => 0,
+        });
+        state.sb_proton_dirs = dirs;
+    }
+    ui.set_d_is_setup(entry.kind == "setup" && !playable);
     if force_fields {
+        ui.set_sb_launch_args(vaultplay_core::format_command_args(&entry.launch_args).into());
+        ui.set_sb_install_args(vaultplay_core::format_command_args(&entry.install_args).into());
+        ui.set_sb_args_error(String::new().into());
+        ui.set_sb_window_resolution(entry.window_resolution.clone().into());
+        ui.set_sb_frame_rate(entry.frame_rate_limit.to_string().into());
+        ui.set_sb_compat_error(String::new().into());
         ui.set_sb_cpu(entry.cpu.clone().into());
         ui.set_sb_mem(entry.mem.clone().into());
         ui.set_sb_error(String::new().into());
@@ -842,6 +1038,29 @@ pub fn refresh_detail(ui: &AppWindow, state: &mut AppState, force_fields: bool) 
 pub fn refresh_settings(ui: &AppWindow, state: &mut AppState, force_fields: bool) {
     ui.set_set_net(state.lib.settings.net);
     ui.set_steam_covers(state.lib.settings.steam_covers);
+    ui.set_update_checks(state.lib.settings.update_checks);
+    ui.set_update_loading(state.update_loading);
+    ui.set_update_status(update_status_text(state).into());
+    ui.set_update_available(
+        state
+            .update_info
+            .as_ref()
+            .map(|info| info.update_available)
+            .unwrap_or(false),
+    );
+    ui.set_proton_path(
+        state
+            .lib
+            .settings
+            .proton_dir
+            .clone()
+            .unwrap_or_default()
+            .into(),
+    );
+    ui.set_proton_loading(state.proton_loading);
+    ui.set_proton_status(state.proton_status.clone().into());
+    ui.set_proton_found(proton_found(state));
+    ui.set_import_loading(state.import_loading);
     if force_fields {
         ui.set_set_cpu(state.lib.settings.cpu.clone().into());
         ui.set_set_mem(state.lib.settings.mem.clone().into());
@@ -956,9 +1175,25 @@ pub fn refresh_dialog(ui: &AppWindow, state: &mut AppState) {
     let kind = d.kind;
     refresh_combo_models(state);
     refresh_candidates(ui, state);
+    refresh_import_candidates(ui, state);
     // Kind last: the overlay (and its initial-focus elements) is only
     // created once every bound property already holds its final value.
     ui.set_dialog_kind(kind.as_i32());
+}
+
+pub fn refresh_import_candidates(_ui: &AppWindow, state: &mut AppState) {
+    let items: Vec<CandidateItem> = state
+        .dialog
+        .import_candidates
+        .iter()
+        .enumerate()
+        .map(|(i, c)| CandidateItem {
+            label: c.name.clone().into(),
+            detail: format!("{} · {} · {}", c.kind, c.origin, c.exe.display()).into(),
+            selected: state.dialog.import_selected.contains(&i),
+        })
+        .collect();
+    state.import_model.set_vec(items);
 }
 
 pub fn refresh_candidates(_ui: &AppWindow, state: &mut AppState) {
@@ -1018,8 +1253,14 @@ pub fn open_dialog(ui: &AppWindow, state: &mut AppState, dialog: DialogState) {
     ui.set_dlg_ack(false);
     ui.set_dlg_profile_index(state.dialog.profile_index);
     ui.set_dlg_category_index(state.dialog.category_index);
-    state.dlg_focus_slot =
-        util::dialog_initial_slot(state.dialog.kind.as_i32(), state.dialog.candidates.len());
+    state.dlg_focus_slot = util::dialog_initial_slot(
+        state.dialog.kind.as_i32(),
+        if state.dialog.kind == DialogKind::ImportPreview {
+            state.dialog.import_candidates.len()
+        } else {
+            state.dialog.candidates.len()
+        },
+    );
     state.dlg_focus_token = state.dlg_focus_token.wrapping_add(1);
     ui.set_dlg_focus_index(state.dlg_focus_slot);
     ui.set_dlg_focus_token(state.dlg_focus_token);
@@ -1066,7 +1307,11 @@ pub fn dialog_tab(ui: &AppWindow, state: &mut AppState, shift: bool) {
     let sequence = util::dialog_focus_sequence(
         state.dialog.kind.as_i32(),
         !state.dialog.warning.is_empty(),
-        state.dialog.candidates.len(),
+        if state.dialog.kind == DialogKind::ImportPreview {
+            state.dialog.import_candidates.len()
+        } else {
+            state.dialog.candidates.len()
+        },
         confirm_enabled,
     );
     state.dlg_focus_slot = util::next_focus_slot(&sequence, state.dlg_focus_slot, shift);
@@ -1130,6 +1375,12 @@ pub fn nav(ui: &AppWindow, state: &mut AppState, page: i32) {
             }
         }
         2 => refresh_settings(ui, state, true),
+        3 => {
+            if was_detail {
+                state.mp_entry_id = state.detail_id.clone();
+            }
+            refresh_multiplayer(ui, state, true);
+        }
         _ => {}
     }
 }
@@ -1638,10 +1889,32 @@ pub fn primary_action(ui: &AppWindow, state: &mut AppState) {
     let mem = ui.get_sb_mem().to_string();
     if vaultplay_core::validate_limits(cpu.trim(), mem.trim()).is_err() {
         sb_limits_commit(ui, state, &cpu, &mem);
-        show_error(ui, state, "fix the CPU/RAM limit before playing");
+        show_execution_error(ui, state, &entry_id, "fix the CPU/RAM limit before playing");
         return;
     }
     sb_limits_commit(ui, state, &cpu, &mem);
+    let launch_args = ui.get_sb_launch_args().to_string();
+    let install_args = ui.get_sb_install_args().to_string();
+    if !sb_args_commit(ui, state, &launch_args, &install_args) {
+        show_execution_error(
+            ui,
+            state,
+            &entry_id,
+            "fix the launch arguments before playing",
+        );
+        return;
+    }
+    let resolution = ui.get_sb_window_resolution().to_string();
+    let frame_rate = ui.get_sb_frame_rate().to_string();
+    if !sb_compat_text_commit(ui, state, &resolution, &frame_rate) {
+        show_execution_error(
+            ui,
+            state,
+            &entry_id,
+            "fix the compatibility settings before playing",
+        );
+        return;
+    }
     let Some(entry) = state.lib.get(&entry_id).cloned() else {
         return;
     };
@@ -1670,16 +1943,18 @@ pub fn detect_flow(ui: &AppWindow, state: &mut AppState, entry_id: &str) {
     let report = state.lib.detect_installed_report(&entry);
     let candidates = report.candidates;
     if report.truncated {
-        show_error(
+        show_execution_error(
             ui,
             state,
+            entry_id,
             "the executable scan was truncated (too many files or an unreadable folder), so detection may be incomplete; use Browse if the game is not listed",
         );
     }
     if let Err(e) = state.lib.update_snapshot(entry_id) {
-        show_error(
+        show_execution_error(
             ui,
             state,
+            entry_id,
             &format!("could not update the install snapshot: {e}"),
         );
     }
@@ -1725,12 +2000,27 @@ pub fn detect_flow(ui: &AppWindow, state: &mut AppState, entry_id: &str) {
 }
 
 pub fn apply_installed(ui: &AppWindow, state: &mut AppState, entry_id: &str, installed: PathBuf) {
-    match state.lib.set_installed_exe(entry_id, Some(installed)) {
+    // A setup entry still named after its source setup folder takes the
+    // installed game's name (Program Files folder / executable stem).
+    // A custom Add-dialog name is preserved.
+    let display_name = state.lib.get(entry_id).and_then(|entry| {
+        util::installed_name_replaces_source(
+            &entry.kind,
+            &entry.name,
+            std::path::Path::new(&entry.source_exe),
+        )
+        .then(|| util::derive_installed_name(&installed))
+    });
+    match state
+        .lib
+        .set_installed_exe_with_name(entry_id, Some(installed), display_name.as_deref())
+    {
         Ok(()) => {
             if let Err(e) = state.lib.update_snapshot(entry_id) {
-                show_error(
+                show_execution_error(
                     ui,
                     state,
+                    entry_id,
                     &format!("could not update the install snapshot: {e}"),
                 );
             }
@@ -1739,7 +2029,12 @@ pub fn apply_installed(ui: &AppWindow, state: &mut AppState, entry_id: &str, ins
             refresh_all(ui, state);
         }
         Err(e) => {
-            show_error(ui, state, &format!("could not save the executable: {e}"));
+            show_execution_error(
+                ui,
+                state,
+                entry_id,
+                &format!("could not save the executable: {e}"),
+            );
             let _ = state.lib.reload();
             refresh_all(ui, state);
         }
@@ -1755,7 +2050,10 @@ pub fn browse_exe(_ui: &AppWindow, state: &mut AppState) {
     }
     // The chooser (if open) stays open behind the file picker; picking
     // a file applies it and closes the chooser, cancelling returns to it.
-    let start_dir = state.lib.get(&entry_id).map(|e| state.lib.profile_dir(e));
+    let start_dir = state.lib.get(&entry_id).map(|entry| {
+        let installed = state.lib.valid_installed(entry);
+        util::installed_browse_start_dir(&state.lib.profile_dir(entry), installed.as_deref())
+    });
     std::thread::spawn(move || {
         let mut dialog = rfd::FileDialog::new()
             .set_title("Choose the game executable (inside the isolated profile)");
@@ -1997,8 +2295,27 @@ pub fn sb_category_changed(ui: &AppWindow, state: &mut AppState, index: i32) {
     refresh_detail(ui, state, false);
 }
 
+fn multiplayer_target_id(state: &AppState) -> Option<String> {
+    if state.page == 3 {
+        state
+            .mp_entry_id
+            .clone()
+            .or_else(|| state.detail_id.clone())
+    } else {
+        state.detail_id.clone()
+    }
+}
+
+fn refresh_multiplayer_target(ui: &AppWindow, state: &mut AppState) {
+    if state.page == 3 {
+        refresh_multiplayer(ui, state, false);
+    } else if state.page == 1 {
+        refresh_detail(ui, state, false);
+    }
+}
+
 pub fn sb_net_toggled(ui: &AppWindow, state: &mut AppState, on: bool) {
-    let Some(entry_id) = state.detail_id.clone() else {
+    let Some(entry_id) = multiplayer_target_id(state) else {
         return;
     };
     if on {
@@ -2027,17 +2344,984 @@ pub fn sb_net_toggled(ui: &AppWindow, state: &mut AppState, on: bool) {
             },
         );
         // The switch itself stays off until confirmed.
-        refresh_detail(ui, state, false);
+        refresh_multiplayer_target(ui, state);
     } else {
         if let Some(entry) = state.lib.get_mut(&entry_id) {
             entry.net = false;
+            entry.network_mode = "off".to_string();
         }
         persist(ui, state);
         if state.running.is_some() {
             show_info(ui, state, "Network off applies from the next run.");
         }
-        refresh_detail(ui, state, false);
+        refresh_multiplayer_target(ui, state);
     }
+}
+
+pub fn sb_open_to_world(ui: &AppWindow, state: &mut AppState) {
+    let Some(entry_id) = multiplayer_target_id(state) else {
+        return;
+    };
+    if state.room_session.is_some() || state.room_busy {
+        show_info(
+            ui,
+            state,
+            "A room is already open; close it before opening another.",
+        );
+        return;
+    }
+    let name = state
+        .lib
+        .get(&entry_id)
+        .map(|e| e.name.clone())
+        .unwrap_or_default();
+    let mut entropy = [0u8; 16];
+    match std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut entropy))
+    {
+        Ok(()) => {}
+        Err(e) => {
+            show_error(ui, state, &format!("could not mint a room invite: {e}"));
+            return;
+        }
+    }
+    let invite = vaultplay_core::RoomInvite::mint(&name, &entropy);
+    if let Some(entry) = state.lib.get_mut(&entry_id) {
+        entry.net = true;
+        entry.network_mode = "room".to_string();
+    }
+    persist(ui, state);
+    start_room_session(
+        ui,
+        state,
+        entry_id,
+        invite,
+        vaultplay_exec::room::RoomRole::Host,
+    );
+}
+
+/// Start (or restart) the EasyTier room sidecars on a worker
+/// thread: first use downloads the pinned EasyTier release, so
+/// this must never block the UI.
+fn start_room_session(
+    ui: &AppWindow,
+    state: &mut AppState,
+    entry_id: String,
+    invite: vaultplay_core::RoomInvite,
+    role: vaultplay_exec::room::RoomRole,
+) {
+    state.room_busy = true;
+    state.room_entry_id = Some(entry_id.clone());
+    state.room_invite = Some(invite.clone());
+    state.room_role = Some(role);
+    state.mp_room_invite = invite.code();
+    state.room_status = "Starting room (provisioning EasyTier if needed)…".to_string();
+    state.room_last_state.clear();
+    state.room_log_lines = 0;
+    state.invite_copied_at = None;
+    sync_room_ui(ui, state);
+    let base = state.base.clone();
+    std::thread::spawn(move || {
+        let config = vaultplay_exec::room::RoomConfig::new(base, invite, role);
+        let mut progress = |_message: &str| {};
+        let result =
+            vaultplay_exec::room::start_room(config, &mut progress).map_err(|e| e.to_string());
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(move |ui, state| {
+                state.room_busy = false;
+                match result {
+                    Ok(session) => {
+                        let snapshot = session.snapshot();
+                        state.room_session = Some(session);
+                        show_info(
+                            ui,
+                            state,
+                            &format!(
+                                "Room open as {} at {}. Invite: {}",
+                                snapshot.role.label(),
+                                snapshot.own_ipv4,
+                                snapshot.invite_code
+                            ),
+                        );
+                    }
+                    Err(error) => {
+                        state.room_status = format!("Room failed to start: {error}");
+                        show_error(ui, state, &format!("Could not open room: {error}"));
+                    }
+                }
+                sync_room_ui(ui, state);
+                refresh_multiplayer_target(ui, state);
+            });
+        });
+    });
+}
+
+/// Copy the active room invite to the system clipboard. The
+/// Clipboard object stays in AppState: on X11/Wayland the copying
+/// app owns the selection and must keep serving paste requests.
+pub fn sb_copy_invite(ui: &AppWindow, state: &mut AppState) {
+    let invite = state
+        .room_invite
+        .as_ref()
+        .map(|invite| invite.code())
+        .unwrap_or_else(|| state.mp_room_invite.trim().to_string());
+    if invite.is_empty() {
+        show_error(ui, state, "No room invite to copy yet.");
+        return;
+    }
+    if state.clipboard.is_none() {
+        match arboard::Clipboard::new() {
+            Ok(clipboard) => state.clipboard = Some(clipboard),
+            Err(e) => {
+                show_error(ui, state, &format!("Could not open the clipboard: {e}"));
+                return;
+            }
+        }
+    }
+    let result = state
+        .clipboard
+        .as_mut()
+        .expect("clipboard initialized above")
+        .set_text(invite);
+    match result {
+        Ok(()) => {
+            state.invite_copied_at = Some(Instant::now());
+            sync_room_ui(ui, state);
+            show_info(ui, state, "Invite copied to clipboard.");
+        }
+        Err(e) => {
+            state.clipboard = None;
+            state.invite_copied_at = None;
+            sync_room_ui(ui, state);
+            show_error(ui, state, &format!("Could not copy the invite: {e}"));
+        }
+    }
+}
+
+/// Debug screenshot fixture: show Game Servers with a room online
+/// without starting sidecars or minting a real invite.
+#[cfg(debug_assertions)]
+pub fn snapshot_room_online(ui: &AppWindow, state: &mut AppState) {
+    state.mp_room_invite =
+        "vaultplay://room/vaultplay-example/0123456789abcdef?host=10.144.144.1&ports=9999"
+            .to_string();
+    state.room_busy = true;
+    state.room_status =
+        "Room waiting for peers as host at 10.144.144.1 (TUN). Peers: none yet.".to_string();
+    sync_room_ui(ui, state);
+}
+
+pub fn sb_close_room(ui: &AppWindow, state: &mut AppState) {
+    if let Some(session) = state.room_session.take() {
+        session.stop();
+    }
+    if let Some(entry_id) = state.room_entry_id.take() {
+        if let Some(entry) = state.lib.get_mut(&entry_id) {
+            if entry.network_mode == "room" {
+                entry.network_mode = "lan".to_string();
+            }
+        }
+        persist(ui, state);
+    }
+    state.room_invite = None;
+    state.room_role = None;
+    state.mp_room_invite.clear();
+    state.invite_copied_at = None;
+    state.room_status = "Room closed. The invite code no longer works.".to_string();
+    state.room_last_state.clear();
+    sync_room_ui(ui, state);
+    refresh_multiplayer_target(ui, state);
+    show_info(ui, state, "Room closed.");
+}
+
+/// One-time polkit grant (CAP_NET_ADMIN + CAP_NET_RAW). After a
+/// successful grant, a degraded no-TUN room restarts itself with
+/// the same invite so the code players already have keeps working.
+pub fn sb_room_grant(ui: &AppWindow, state: &mut AppState) {
+    if state.room_busy {
+        return;
+    }
+    state.room_busy = true;
+    state.room_status = "Waiting for the system permission prompt…".to_string();
+    sync_room_ui(ui, state);
+    let base = state.base.clone();
+    std::thread::spawn(move || {
+        let mut progress = |_message: &str| {};
+        let result = vaultplay_exec::room::ensure_easytier(&base, &mut progress)
+            .and_then(|_| vaultplay_exec::room::grant_room_capabilities(&base))
+            .map_err(|e| e.to_string());
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(move |ui, state| {
+                state.room_busy = false;
+                match result {
+                    Ok(()) => {
+                        show_info(
+                            ui,
+                            state,
+                            "Room permission granted (TUN + broadcast capture).",
+                        );
+                        let restart = match (
+                            state.room_session.take(),
+                            state.room_entry_id.clone(),
+                            state.room_invite.clone(),
+                            state.room_role,
+                        ) {
+                            (Some(session), Some(entry_id), Some(invite), Some(role)) => {
+                                session.stop();
+                                Some((entry_id, invite, role))
+                            }
+                            (session, _, _, _) => {
+                                state.room_session = session;
+                                None
+                            }
+                        };
+                        if let Some((entry_id, invite, role)) = restart {
+                            start_room_session(ui, state, entry_id, invite, role);
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        state.room_status = format!("Permission not granted: {error}");
+                        show_error(ui, state, &format!("Permission not granted: {error}"));
+                    }
+                }
+                sync_room_ui(ui, state);
+            });
+        });
+    });
+}
+
+fn sync_room_ui(ui: &AppWindow, state: &AppState) {
+    ui.set_mp_room_invite(state.mp_room_invite.clone().into());
+    ui.set_sb_room_invite(state.mp_room_invite.clone().into());
+    ui.set_mp_room_status(state.room_status.clone().into());
+    ui.set_mp_room_active(state.room_session.is_some() || state.room_busy);
+    ui.set_mp_invite_copied(state.invite_copied_at.is_some());
+}
+
+/// Called from the 500ms UI timer: reflect sidecar state, peers
+/// and log lines into the Game Servers page and the game log.
+pub fn room_tick(ui: &AppWindow, state: &mut AppState) {
+    let Some(session) = state.room_session.clone() else {
+        return;
+    };
+    let snapshot = session.snapshot();
+    if snapshot.log_tail.len() > state.room_log_lines {
+        if let Some(entry_id) = state.room_entry_id.clone() {
+            let lines: Vec<String> = snapshot
+                .log_tail
+                .iter()
+                .skip(state.room_log_lines)
+                .cloned()
+                .collect();
+            append_game_log(ui, state, &entry_id, &lines);
+        }
+        state.room_log_lines = snapshot.log_tail.len();
+    }
+    let peers: Vec<String> = snapshot
+        .peers
+        .iter()
+        .filter(|peer| {
+            !peer.is_local() && peer.ipv4.map(vaultplay_core::is_room_ip).unwrap_or(false)
+        })
+        .map(|peer| {
+            format!(
+                "{} {} ({} ms)",
+                peer.hostname,
+                peer.ipv4.map(|ip| ip.to_string()).unwrap_or_default(),
+                peer.lat_ms
+            )
+        })
+        .collect();
+    let mut status = format!(
+        "Room {} as {} at {} ({}). Host: {}. Peers: {}.",
+        snapshot.state.label(),
+        snapshot.role.label(),
+        snapshot.own_ipv4,
+        snapshot.transport.label(),
+        snapshot.host_ipv4,
+        if peers.is_empty() {
+            "none yet".to_string()
+        } else {
+            peers.join(", ")
+        }
+    );
+    if !snapshot.reflector_stats.is_empty() {
+        status.push_str(&format!(" Reflector: {}.", snapshot.reflector_stats));
+    }
+    if status != state.room_status {
+        state.room_status = status;
+        sync_room_ui(ui, state);
+    }
+    let state_label = snapshot.state.label();
+    if state_label != state.room_last_state {
+        if state_label == "connected" {
+            show_info(ui, state, "Room connected: a peer joined the room LAN.");
+        } else if state_label.starts_with("failed") {
+            show_error(ui, state, &format!("Room {state_label}"));
+        }
+        state.room_last_state = state_label;
+    }
+}
+
+// ---------------------------------------------------------------------
+// Multiplayer page: detected input devices, per-instance assignment
+// and screen layout. No device path is ever typed by the user.
+// ---------------------------------------------------------------------
+
+fn mp_entries(state: &AppState) -> Vec<Entry> {
+    let mut entries = state.lib.entries.clone();
+    entries.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    entries
+}
+
+fn mp_normalized(entry: &Entry) -> Entry {
+    let mut entry = entry.clone();
+    vaultplay_core::normalize_multiplayer(
+        &mut entry.instances,
+        &mut entry.instance_inputs,
+        &mut entry.instance_layout,
+        &mut entry.input_device,
+    );
+    vaultplay_core::normalize_remote_instances(
+        &mut entry.instance_inputs,
+        &mut entry.instance_remote,
+        entry.instances,
+    );
+    entry
+}
+
+pub fn refresh_multiplayer(ui: &AppWindow, state: &mut AppState, detect: bool) {
+    if detect || state.mp_devices.is_empty() {
+        state.mp_devices = vaultplay_core::detect_input_devices();
+    }
+    let entries = mp_entries(state);
+    let names: Vec<slint::SharedString> = entries.iter().map(|e| e.name.clone().into()).collect();
+    state.mp_game_names_model.set_vec(names);
+    if state
+        .mp_entry_id
+        .as_ref()
+        .map(|id| !entries.iter().any(|e| &e.id == id))
+        .unwrap_or(true)
+    {
+        state.mp_entry_id = state
+            .detail_id
+            .clone()
+            .filter(|id| entries.iter().any(|e| &e.id == id))
+            .or_else(|| {
+                state
+                    .selected_id
+                    .clone()
+                    .filter(|id| entries.iter().any(|e| &e.id == id))
+            })
+            .or_else(|| entries.first().map(|e| e.id.clone()));
+    }
+    let Some(entry_id) = state.mp_entry_id.clone() else {
+        ui.set_mp_has_game(false);
+        ui.set_mp_game_index(0);
+        ui.set_mp_devices(ModelRc::from(state.mp_devices_model.clone()));
+        state.mp_devices_model.set_vec(Vec::new());
+        state.mp_slot_rows_model.set_vec(Vec::new());
+        state.mp_layouts_model.set_vec(Vec::new());
+        ui.set_mp_device_count(state.mp_devices.len() as i32);
+        return;
+    };
+    let index = entries.iter().position(|e| e.id == entry_id).unwrap_or(0);
+    ui.set_mp_game_index(index as i32);
+    let Some(raw_entry) = entries.get(index).cloned() else {
+        ui.set_mp_has_game(false);
+        return;
+    };
+    let entry = mp_normalized(&raw_entry);
+    state.mp_selected_instance = state
+        .mp_selected_instance
+        .min(entry.instances.saturating_sub(1) as usize);
+    ui.set_mp_has_game(true);
+    ui.set_mp_game_name(entry.name.clone().into());
+    ui.set_mp_game_status(state.lib.status(&raw_entry).into());
+    ui.set_mp_instances(entry.instances as i32);
+    let (cols, rows) =
+        vaultplay_core::effective_instance_layout(&entry.instance_layout, entry.instances);
+    ui.set_mp_layout_cols(cols as i32);
+    ui.set_mp_layout_rows(rows as i32);
+    ui.set_mp_layout_label(format!("{cols} x {rows}").into());
+    ui.set_mp_net(vaultplay_core::effective_network_mode(&entry) != "off");
+    ui.set_mp_network_mode(vaultplay_core::effective_network_mode(&entry).into());
+    ui.set_mp_room_invite(state.mp_room_invite.clone().into());
+    ui.set_mp_invite_copied(state.invite_copied_at.is_some());
+    ui.set_mp_device_count(state.mp_devices.len() as i32);
+
+    // Layout presets: Auto plus every grid that holds the instances.
+    let mut layouts = vec![LayoutPresetItem {
+        label: "Auto".into(),
+        cols: 0,
+        rows: 0,
+        selected: entry.instance_layout == "auto" || entry.instance_layout.is_empty(),
+    }];
+    for (preset_cols, preset_rows) in vaultplay_core::instance_layout_presets(entry.instances) {
+        layouts.push(LayoutPresetItem {
+            label: format!("{preset_cols} x {preset_rows}").into(),
+            cols: preset_cols as i32,
+            rows: preset_rows as i32,
+            selected: entry.instance_layout == format!("{preset_cols}x{preset_rows}"),
+        });
+    }
+    state.mp_layouts_model.set_vec(layouts);
+
+    // Device pool: virtual assignments first, then every detected
+    // physical device, then disconnected assignments so they stay
+    // visible and removable.
+    let assigned_instance = |token: &str| -> i32 {
+        entry
+            .instance_inputs
+            .iter()
+            .position(|assigned| assigned.iter().any(|t| t == token))
+            .map(|i| i as i32 + 1)
+            .unwrap_or(0)
+    };
+    // Physical devices only. The focused keyboard/mouse seat and
+    // the all-controllers pool are defaults, not selectable cards:
+    // showing them beside the real keyboard/mouse duplicated them.
+    let mut cards: Vec<vaultplay_core::InputDevice> = state.mp_devices.clone();
+    for assigned in &entry.instance_inputs {
+        for token in assigned {
+            if vaultplay_core::is_physical_input_token(token)
+                && !cards.iter().any(|card| &card.id == token)
+            {
+                cards.push(vaultplay_core::input_device_card(token, &state.mp_devices));
+            }
+        }
+    }
+    let selected_name = state
+        .mp_selected_device
+        .as_ref()
+        .and_then(|token| cards.iter().find(|card| &card.id == token))
+        .map(|card| card.name.clone())
+        .unwrap_or_default();
+    if selected_name.is_empty() {
+        state.mp_selected_device = None;
+    }
+    ui.set_mp_selected_device(selected_name.into());
+    state.mp_devices_model.set_vec(
+        cards
+            .iter()
+            .map(|card| InputDeviceItem {
+                id: card.id.clone().into(),
+                name: card.name.clone().into(),
+                kind: card.kind.as_str().into(),
+                detail: card.detail.clone().into(),
+                assigned_instance: assigned_instance(&card.id),
+                selected: state.mp_selected_device.as_deref() == Some(card.id.as_str()),
+                connected: card.connected,
+            })
+            .collect::<Vec<_>>(),
+    );
+
+    // Instance slots in the chosen screen layout, with empty cells
+    // when the grid is larger than the instance count.
+    let mut slot_rows: Vec<InstanceSlotRow> = Vec::new();
+    for row in 0..rows {
+        let mut slots: Vec<InstanceSlotItem> = Vec::new();
+        for col in 0..cols {
+            let index = (row * cols + col) as usize;
+            if index < entry.instances as usize {
+                let remote_person = entry
+                    .instance_remote
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_default();
+                let devices = if !remote_person.trim().is_empty() {
+                    format!(
+                        "Remote player: {remote_person}\nInput comes from their session; local devices are disabled for this instance."
+                    )
+                } else {
+                    let physical: Vec<&String> = entry
+                        .instance_inputs
+                        .get(index)
+                        .map(|assigned| {
+                            assigned
+                                .iter()
+                                .filter(|t| vaultplay_core::is_physical_input_token(t))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if physical.is_empty() {
+                        if entry.instances == 1 {
+                            "Focused keyboard + mouse and every controller (split-screen)"
+                                .to_string()
+                        } else {
+                            "No input assigned\nDrop a device here".to_string()
+                        }
+                    } else {
+                        physical
+                            .iter()
+                            .map(|token| {
+                                let card =
+                                    vaultplay_core::input_device_card(token, &state.mp_devices);
+                                format!("\u{2022} {} ({})", card.name, card.kind.as_str())
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    }
+                };
+                slots.push(InstanceSlotItem {
+                    index: index as i32,
+                    label: format!("Instance {}", index + 1).into(),
+                    profile: if index == 0 {
+                        format!("Profile {}", entry.profile).into()
+                    } else {
+                        format!("Profile {}-{}", entry.profile, index + 1).into()
+                    },
+                    devices: devices.into(),
+                    selected: state.mp_selected_instance == index,
+                    empty: false,
+                    remote: !entry
+                        .instance_remote
+                        .get(index)
+                        .map(|person| person.trim().is_empty())
+                        .unwrap_or(true),
+                });
+            } else {
+                slots.push(InstanceSlotItem {
+                    index: -1,
+                    label: "Empty".into(),
+                    profile: String::new().into(),
+                    devices: String::new().into(),
+                    selected: false,
+                    empty: true,
+                    remote: false,
+                });
+            }
+        }
+        slot_rows.push(InstanceSlotRow {
+            slots: ModelRc::new(VecModel::from(slots)),
+        });
+    }
+    state.mp_slot_rows_model.set_vec(slot_rows);
+}
+
+fn mp_mutate(ui: &AppWindow, state: &mut AppState, mutate: impl FnOnce(&mut Entry)) {
+    let Some(entry_id) = state.mp_entry_id.clone() else {
+        return;
+    };
+    if let Some(entry) = state.lib.get_mut(&entry_id) {
+        mutate(entry);
+        vaultplay_core::normalize_multiplayer(
+            &mut entry.instances,
+            &mut entry.instance_inputs,
+            &mut entry.instance_layout,
+            &mut entry.input_device,
+        );
+        vaultplay_core::normalize_remote_instances(
+            &mut entry.instance_inputs,
+            &mut entry.instance_remote,
+            entry.instances,
+        );
+    }
+    persist(ui, state);
+    refresh_multiplayer(ui, state, false);
+}
+
+pub fn mp_game_changed(ui: &AppWindow, state: &mut AppState, index: i32) {
+    let entries = mp_entries(state);
+    if let Some(entry) = entries.get(index.max(0) as usize) {
+        state.mp_entry_id = Some(entry.id.clone());
+        state.mp_selected_instance = 0;
+        state.mp_selected_device = None;
+        if state.room_session.is_none() && !state.room_busy {
+            state.mp_room_invite.clear();
+            state.invite_copied_at = None;
+        }
+    }
+    refresh_multiplayer(ui, state, true);
+}
+
+pub fn mp_refresh_devices(ui: &AppWindow, state: &mut AppState) {
+    refresh_multiplayer(ui, state, true);
+    show_info(
+        ui,
+        state,
+        &format!(
+            "Detected {} input device(s) on this computer.",
+            state.mp_devices.len()
+        ),
+    );
+}
+
+pub fn mp_instances_delta(ui: &AppWindow, state: &mut AppState, delta: i32) {
+    mp_mutate(ui, state, |entry| {
+        let next = (entry.instances as i32 + delta).clamp(1, vaultplay_core::MAX_INSTANCES as i32);
+        entry.instances = next as u32;
+        if let Some((cols, rows)) = vaultplay_core::parse_instance_layout(&entry.instance_layout) {
+            if cols * rows < entry.instances {
+                entry.instance_layout = "auto".to_string();
+            }
+        }
+    });
+}
+
+pub fn mp_layout_selected(ui: &AppWindow, state: &mut AppState, cols: i32, rows: i32) {
+    mp_mutate(ui, state, |entry| {
+        entry.instance_layout = if cols <= 0 || rows <= 0 {
+            "auto".to_string()
+        } else {
+            format!("{cols}x{rows}")
+        };
+    });
+}
+
+pub fn mp_device_clicked(ui: &AppWindow, state: &mut AppState, token: &str) {
+    if state.mp_selected_device.as_deref() == Some(token) {
+        state.mp_selected_device = None;
+    } else if vaultplay_core::valid_input_token(token) {
+        state.mp_selected_device = Some(token.to_string());
+    }
+    refresh_multiplayer(ui, state, false);
+}
+
+pub fn mp_device_unassign(ui: &AppWindow, state: &mut AppState, token: &str) {
+    let token = token.to_string();
+    if state.mp_selected_device.as_deref() == Some(token.as_str()) {
+        state.mp_selected_device = None;
+    }
+    mp_mutate(ui, state, |entry| {
+        for assigned in &mut entry.instance_inputs {
+            assigned.retain(|t| t != &token);
+        }
+    });
+}
+
+pub fn mp_slot_clicked(ui: &AppWindow, state: &mut AppState, index: i32) {
+    if index < 0 {
+        return;
+    }
+    state.mp_selected_instance = index as usize;
+    if let Some(token) = state.mp_selected_device.take() {
+        let instance = index as usize;
+        mp_mutate(ui, state, |entry| {
+            vaultplay_core::assign_input_guarded(
+                &mut entry.instance_inputs,
+                &entry.instance_remote.clone(),
+                instance,
+                &token,
+            );
+        });
+    } else {
+        refresh_multiplayer(ui, state, false);
+    }
+}
+
+pub fn mp_slot_clear(ui: &AppWindow, state: &mut AppState, index: i32) {
+    if index < 0 {
+        return;
+    }
+    state.mp_selected_instance = index as usize;
+    let instance = index as usize;
+    mp_mutate(ui, state, |entry| {
+        if let Some(assigned) = entry.instance_inputs.get_mut(instance) {
+            assigned.clear();
+        }
+    });
+}
+
+pub fn mp_input_dropped(ui: &AppWindow, state: &mut AppState, index: i32, payload: &str) {
+    if index < 0 {
+        return;
+    }
+    let instance = index as usize;
+    state.mp_selected_instance = instance;
+    state.mp_selected_device = None;
+    if let Some(token) = payload.strip_prefix("vaultplay-input:") {
+        let token = token.to_string();
+        mp_mutate(ui, state, |entry| {
+            vaultplay_core::assign_input_guarded(
+                &mut entry.instance_inputs,
+                &entry.instance_remote.clone(),
+                instance,
+                &token,
+            );
+        });
+    } else if let Some(source) = payload
+        .strip_prefix("vaultplay-instance:")
+        .and_then(|value| value.parse::<usize>().ok())
+    {
+        mp_mutate(ui, state, |entry| {
+            let remote = |index: usize| {
+                entry
+                    .instance_remote
+                    .get(index)
+                    .map(|person| !person.trim().is_empty())
+                    .unwrap_or(false)
+            };
+            if source < entry.instance_inputs.len()
+                && instance < entry.instance_inputs.len()
+                && source != instance
+                && !remote(source)
+                && !remote(instance)
+            {
+                entry.instance_inputs.swap(source, instance);
+            }
+        });
+    }
+}
+
+pub fn mp_open_game(ui: &AppWindow, state: &mut AppState) {
+    if let Some(entry_id) = state.mp_entry_id.clone() {
+        open_detail(ui, state, &entry_id);
+    }
+}
+
+/// Multiplayer configuration lives in a popup on the game page;
+/// Game Servers is only for finding/joining/hosting sessions.
+pub fn mp_configure(ui: &AppWindow, state: &mut AppState) {
+    if let Some(entry_id) = state.detail_id.clone() {
+        state.mp_entry_id = Some(entry_id);
+    }
+    state.mp_popup_open = true;
+    ui.set_mp_popup_open(true);
+    refresh_multiplayer(ui, state, true);
+}
+
+pub fn mp_popup_close(ui: &AppWindow, state: &mut AppState) {
+    state.mp_popup_open = false;
+    ui.set_mp_popup_open(false);
+}
+
+/// Host cedes an instance to a remote player (or takes it back).
+/// Local input assignment for a remote slot is cleared and refused.
+pub fn mp_slot_remote(ui: &AppWindow, state: &mut AppState, index: i32) {
+    if index < 0 {
+        return;
+    }
+    let instance = index as usize;
+    state.mp_selected_instance = instance;
+    mp_mutate(ui, state, |entry| {
+        if entry.instance_remote.len() < entry.instances as usize {
+            entry
+                .instance_remote
+                .resize(entry.instances as usize, String::new());
+        }
+        if let Some(person) = entry.instance_remote.get_mut(instance) {
+            *person = if person.trim().is_empty() {
+                "Remote player".to_string()
+            } else {
+                String::new()
+            };
+        }
+    });
+}
+
+/// Game Servers join: validate the invite and record how this
+/// player enters. Mode 0 = own local instance (input configured
+/// in the game's Multiplayer popup); mode 1 = instance ceded by
+/// the host (no local input mapping, input is sent to the host).
+pub fn gs_join(ui: &AppWindow, state: &mut AppState, invite: &str, mode: i32) {
+    let parsed = match vaultplay_core::RoomInvite::parse(invite) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            state.gs_join_status = format!("Invalid invite: {error}");
+            ui.set_gs_join_status(state.gs_join_status.clone().into());
+            return;
+        }
+    };
+    if mode == 1 {
+        // Instance ceded by the host is the future remote-streaming
+        // slice (docs/remote-multiplayer.md); never pretend it runs.
+        state.gs_join_status = "Invite valid, but playing on an instance ceded by the host is not implemented yet (remote streaming is a future slice). Choose \"My own local instance\" to join the room LAN from this computer.".to_string();
+        ui.set_gs_join_status(state.gs_join_status.clone().into());
+        return;
+    }
+    let Some(entry_id) = multiplayer_target_id(state) else {
+        state.gs_join_status = "Add a game first, then join with it.".to_string();
+        ui.set_gs_join_status(state.gs_join_status.clone().into());
+        return;
+    };
+    if state.room_session.is_some() || state.room_busy {
+        state.gs_join_status =
+            "A room is already open; close it before joining another.".to_string();
+        ui.set_gs_join_status(state.gs_join_status.clone().into());
+        return;
+    }
+    if let Some(entry) = state.lib.get_mut(&entry_id) {
+        entry.net = true;
+        entry.network_mode = "room".to_string();
+    }
+    persist(ui, state);
+    state.gs_join_status = format!(
+        "Joining room {} as guest; host is at {}. Configure instances and input in the game's Multiplayer popup, then Play.",
+        parsed.network_name, parsed.host_ipv4
+    );
+    ui.set_gs_join_status(state.gs_join_status.clone().into());
+    start_room_session(
+        ui,
+        state,
+        entry_id,
+        parsed,
+        vaultplay_exec::room::RoomRole::Guest,
+    );
+}
+
+pub fn sb_compat_changed(
+    ui: &AppWindow,
+    state: &mut AppState,
+    renderer_index: i32,
+    window_index: i32,
+    gpu_index: i32,
+) {
+    let Some(entry_id) = state.detail_id.clone() else {
+        return;
+    };
+    if state.removing_id.as_deref() == Some(entry_id.as_str()) {
+        refresh_detail(ui, state, false);
+        return;
+    }
+    let renderer = match renderer_index {
+        1 => vaultplay_core::GRAPHICS_DXVK,
+        2 => vaultplay_core::GRAPHICS_WINED3D,
+        _ => vaultplay_core::GRAPHICS_AUTO,
+    };
+    let window_mode = if window_index == 1 {
+        vaultplay_core::WINDOW_VIRTUAL_DESKTOP
+    } else {
+        vaultplay_core::WINDOW_DEFAULT
+    };
+    let gpu = match gpu_index {
+        1 => vaultplay_core::GPU_DISCRETE,
+        2 => vaultplay_core::GPU_INTEGRATED,
+        _ => vaultplay_core::GPU_AUTO,
+    };
+    if let Some(entry) = state.lib.get_mut(&entry_id) {
+        entry.graphics_renderer = renderer.to_string();
+        entry.window_mode = window_mode.to_string();
+        entry.gpu_preference = gpu.to_string();
+    }
+    ui.set_sb_compat_error(String::new().into());
+    if persist(ui, state) {
+        ui.set_sb_saved(true);
+        state.sb_saved_at = Some(Instant::now());
+        if state.running.is_some() {
+            show_info(ui, state, "Compatibility changes apply from the next run.");
+        }
+    }
+    refresh_detail(ui, state, false);
+}
+
+pub fn sb_compat_text_commit(
+    ui: &AppWindow,
+    state: &mut AppState,
+    resolution: &str,
+    frame_rate: &str,
+) -> bool {
+    let Some(entry_id) = state.detail_id.clone() else {
+        return false;
+    };
+    let Some(entry) = state.lib.get(&entry_id).cloned() else {
+        return false;
+    };
+    let frame_rate = match frame_rate.trim().parse::<u32>() {
+        Ok(value) => value,
+        Err(_) => {
+            ui.set_sb_compat_error(
+                "Frame-rate limit must be 0 (unlimited) or a whole number of FPS.".into(),
+            );
+            return false;
+        }
+    };
+    let normalized = vaultplay_core::validate_graphics_compatibility(
+        &entry.graphics_renderer,
+        &entry.window_mode,
+        resolution,
+        &entry.gpu_preference,
+        frame_rate,
+    );
+    let (_, _, resolution, _, frame_rate) = match normalized {
+        Ok(values) => values,
+        Err(e) => {
+            ui.set_sb_compat_error(e.to_string().into());
+            return false;
+        }
+    };
+    ui.set_sb_compat_error(String::new().into());
+    ui.set_sb_window_resolution(resolution.clone().into());
+    ui.set_sb_frame_rate(frame_rate.to_string().into());
+    let changed = entry.window_resolution != resolution || entry.frame_rate_limit != frame_rate;
+    if changed {
+        if let Some(entry) = state.lib.get_mut(&entry_id) {
+            entry.window_resolution = resolution;
+            entry.frame_rate_limit = frame_rate;
+        }
+        if persist(ui, state) {
+            ui.set_sb_saved(true);
+            state.sb_saved_at = Some(Instant::now());
+        }
+    }
+    true
+}
+
+pub fn sb_proton_changed(ui: &AppWindow, state: &mut AppState, index: i32) {
+    let Some(entry_id) = state.detail_id.clone() else {
+        return;
+    };
+    if state.removing_id.as_deref() == Some(entry_id.as_str()) {
+        refresh_detail(ui, state, false);
+        return;
+    }
+    let chosen = if index <= 0 {
+        None
+    } else {
+        state
+            .sb_proton_dirs
+            .get((index - 1) as usize)
+            .map(|dir| dir.display().to_string())
+    };
+    if index > 0 && chosen.is_none() {
+        refresh_detail(ui, state, false);
+        return;
+    }
+    if let Some(entry) = state.lib.get_mut(&entry_id) {
+        entry.proton_dir = chosen;
+    }
+    ui.set_sb_compat_error(String::new().into());
+    if persist(ui, state) {
+        ui.set_sb_saved(true);
+        state.sb_saved_at = Some(Instant::now());
+        if state.running.is_some() {
+            show_info(ui, state, "Proton build changes apply from the next run.");
+        }
+    }
+    refresh_detail(ui, state, false);
+}
+
+pub fn sb_legacy_preset(ui: &AppWindow, state: &mut AppState) {
+    let Some(entry_id) = state.detail_id.clone() else {
+        return;
+    };
+    if state.removing_id.as_deref() == Some(entry_id.as_str()) {
+        refresh_detail(ui, state, false);
+        return;
+    }
+    let has_integrated = vaultplay_core::detect_gpus()
+        .iter()
+        .any(|gpu| !gpu.discrete);
+    if let Some(entry) = state.lib.get_mut(&entry_id) {
+        vaultplay_core::apply_legacy_compatibility(entry, has_integrated);
+    }
+    ui.set_sb_compat_error(String::new().into());
+    if persist(ui, state) {
+        ui.set_sb_saved(true);
+        state.sb_saved_at = Some(Instant::now());
+        show_info(
+            ui,
+            state,
+            "Legacy preset applied: DXVK, 1024x768 virtual desktop, 30 FPS cap. Applies from the next run.",
+        );
+    }
+    refresh_detail(ui, state, true);
 }
 
 pub fn sb_write_toggled(ui: &AppWindow, state: &mut AppState, on: bool) {
@@ -2267,6 +3551,500 @@ pub fn doctor_refresh(ui: &AppWindow, state: &mut AppState) {
                 state.doctor_loading = false;
                 refresh_settings(ui, state, false);
                 refresh_doctor_summary(ui, state);
+                maybe_proton_onboarding(ui, state);
+            });
+        });
+    });
+}
+
+// ---------------------------------------------------------------------
+// Changelog, updates, Proton onboarding, import and launch arguments
+// ---------------------------------------------------------------------
+
+pub fn changelog_text() -> &'static str {
+    include_str!("../../../CHANGELOG.md")
+}
+
+fn changelog_blocks(markdown: &str) -> Vec<ChangelogBlockItem> {
+    let mut blocks = util::parse_markdown_blocks(markdown);
+    // The dialog title already says "What's new in VaultPlay <version>";
+    // repeating the document's own "# Changelog" heading is noise.
+    if matches!(
+        blocks.first(),
+        Some(util::MarkdownBlock::Heading { level: 1, text }) if text.eq_ignore_ascii_case("changelog")
+    ) {
+        blocks.remove(0);
+    }
+    blocks
+        .into_iter()
+        .map(|block| match block {
+            util::MarkdownBlock::Heading { level, text } => ChangelogBlockItem {
+                kind: i32::from(level),
+                text: text.into(),
+                body: slint::StyledText::from_plain_text(""),
+            },
+            util::MarkdownBlock::Body(markdown) => ChangelogBlockItem {
+                kind: 0,
+                text: String::new().into(),
+                body: slint::StyledText::from_markdown(&markdown)
+                    .unwrap_or_else(|_| slint::StyledText::from_plain_text(&markdown)),
+            },
+            util::MarkdownBlock::Code(code) => ChangelogBlockItem {
+                kind: 7,
+                text: code.into(),
+                body: slint::StyledText::from_plain_text(""),
+            },
+            util::MarkdownBlock::Rule => ChangelogBlockItem {
+                kind: 8,
+                text: String::new().into(),
+                body: slint::StyledText::from_plain_text(""),
+            },
+        })
+        .collect()
+}
+
+pub fn changelog_clicked(ui: &AppWindow, state: &mut AppState) {
+    state
+        .changelog_model
+        .set_vec(changelog_blocks(changelog_text()));
+    open_dialog(
+        ui,
+        state,
+        DialogState {
+            kind: DialogKind::Changelog,
+            title: format!("What's new in VaultPlay {}", env!("CARGO_PKG_VERSION")),
+            confirm_label: "Close".to_string(),
+            ..DialogState::default()
+        },
+    );
+}
+
+fn update_status_text(state: &AppState) -> String {
+    if state.update_loading {
+        return "Checking GitHub releases…".to_string();
+    }
+    if !state.update_error.is_empty() {
+        return state.update_error.clone();
+    }
+    match &state.update_info {
+        Some(info) if info.update_available => format!(
+            "VaultPlay {} is available — you have {}.",
+            info.latest_version, info.current_version
+        ),
+        Some(info) => format!("VaultPlay {} is up to date.", info.current_version),
+        None => "No update check has run yet.".to_string(),
+    }
+}
+
+pub fn update_toggled(ui: &AppWindow, state: &mut AppState, on: bool) {
+    state.lib.settings.update_checks = on;
+    persist(ui, state);
+    refresh_settings(ui, state, false);
+}
+
+pub fn update_check(ui: &AppWindow, state: &mut AppState, manual: bool) {
+    if state.update_loading {
+        return;
+    }
+    state.update_loading = true;
+    state.update_error.clear();
+    refresh_settings(ui, state, false);
+    std::thread::spawn(move || {
+        let result = vaultplay_core::check_for_update(env!("CARGO_PKG_VERSION"));
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(move |ui, state| {
+                state.update_loading = false;
+                match result {
+                    Ok(info) => {
+                        if info.update_available {
+                            show_info(
+                                ui,
+                                state,
+                                &format!("VaultPlay {} is available.", info.latest_version),
+                            );
+                        } else if manual {
+                            show_info(ui, state, "VaultPlay is up to date.");
+                        }
+                        state.update_info = Some(info);
+                    }
+                    Err(e) => {
+                        state.update_error = format!("Update check failed: {e}");
+                        if manual {
+                            show_error(ui, state, &state.update_error.clone());
+                        }
+                    }
+                }
+                refresh_settings(ui, state, false);
+            });
+        });
+    });
+}
+
+pub fn open_release(ui: &AppWindow, state: &mut AppState) {
+    if let Some(info) = &state.update_info {
+        let _ = std::process::Command::new("xdg-open")
+            .arg(&info.release_url)
+            .spawn();
+    } else {
+        show_error(ui, state, "run an update check first");
+    }
+}
+
+fn proton_found(state: &AppState) -> bool {
+    state
+        .doctor
+        .iter()
+        .any(|check| check.name == "Proton" && check.ok)
+}
+
+pub fn proton_setup_clicked(ui: &AppWindow, state: &mut AppState) {
+    open_dialog(
+        ui,
+        state,
+        DialogState {
+            kind: DialogKind::ProtonSetup,
+            title: "Set up Proton".to_string(),
+            body: "Windows games run through Proton. VaultPlay can download the latest UMU-Proton into its own managed folder after verifying the publisher SHA-512 checksum, or you can choose an existing Proton folder. Nothing is installed into Steam or system folders.".to_string(),
+            confirm_label: "Close".to_string(),
+            ..DialogState::default()
+        },
+    );
+}
+
+pub fn proton_install_clicked(ui: &AppWindow, state: &mut AppState) {
+    if state.proton_loading {
+        return;
+    }
+    state.proton_loading = true;
+    state.proton_status = "Preparing Proton download…".to_string();
+    refresh_settings(ui, state, false);
+    let base = state.base.clone();
+    std::thread::spawn(move || {
+        let mut progress = |message: &str| {
+            let message = message.to_string();
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(move |ui, state| {
+                    state.proton_status = message;
+                    refresh_settings(ui, state, false);
+                });
+            });
+        };
+        let result = vaultplay_exec::install_managed_proton(&base, &mut progress);
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(move |ui, state| {
+                state.proton_loading = false;
+                match result {
+                    Ok(path) => {
+                        state.proton_status = format!("Proton installed: {}", path.display());
+                        state.lib.settings.proton_onboarding_dismissed = true;
+                        persist(ui, state);
+                        show_info(ui, state, "Proton is ready.");
+                        close_dialog(ui, state);
+                        doctor_refresh(ui, state);
+                    }
+                    Err(e) => {
+                        state.proton_status = format!("Proton setup failed: {e}");
+                        show_error(ui, state, &state.proton_status.clone());
+                    }
+                }
+                refresh_settings(ui, state, false);
+            });
+        });
+    });
+}
+
+pub fn proton_choose_clicked(_ui: &AppWindow, _state: &mut AppState) {
+    std::thread::spawn(|| {
+        let picked = rfd::FileDialog::new()
+            .set_title("Choose a Proton build folder")
+            .pick_folder();
+        if let Some(path) = picked {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(move |ui, state| {
+                    let home = vaultplay_exec::HostEnv::from_env().home;
+                    match vaultplay_exec::find_proton(Some(&path), None, &home) {
+                        Ok(found) => {
+                            state.lib.settings.proton_dir =
+                                Some(found.to_string_lossy().into_owned());
+                            state.lib.settings.proton_onboarding_dismissed = true;
+                            state.proton_status = format!("Using Proton: {}", found.display());
+                            persist(ui, state);
+                            show_info(ui, state, "Proton folder saved.");
+                            close_dialog(ui, state);
+                            doctor_refresh(ui, state);
+                        }
+                        Err(e) => set_dialog_error(ui, state, &format!("{e}")),
+                    }
+                    refresh_settings(ui, state, false);
+                });
+            });
+        }
+    });
+}
+
+pub fn proton_clear_clicked(ui: &AppWindow, state: &mut AppState) {
+    state.lib.settings.proton_dir = None;
+    state.proton_status = "Using automatic Proton discovery.".to_string();
+    persist(ui, state);
+    refresh_settings(ui, state, false);
+    doctor_refresh(ui, state);
+}
+
+pub fn maybe_proton_onboarding(ui: &AppWindow, state: &mut AppState) {
+    if state.lib.entries.is_empty()
+        && !state.lib.settings.proton_onboarding_dismissed
+        && !state.doctor.is_empty()
+        && !proton_found(state)
+        && state.dialog.kind == DialogKind::None
+    {
+        proton_setup_clicked(ui, state);
+    }
+}
+
+#[cfg(debug_assertions)]
+pub fn open_import_preview_snapshot(
+    ui: &AppWindow,
+    state: &mut AppState,
+    report: vaultplay_core::ImportReport,
+) {
+    open_import_preview(ui, state, "Import games", report)
+}
+
+fn open_import_preview(
+    ui: &AppWindow,
+    state: &mut AppState,
+    title: &str,
+    report: vaultplay_core::ImportReport,
+) {
+    let existing: HashSet<String> = state
+        .lib
+        .entries
+        .iter()
+        .map(|e| e.source_exe.clone())
+        .collect();
+    let candidates: Vec<ImportCandidate> = report
+        .candidates
+        .into_iter()
+        .filter(|c| !existing.contains(&c.exe.to_string_lossy().into_owned()))
+        .collect();
+    if candidates.is_empty() {
+        show_info(ui, state, "No new games were found to import.");
+        return;
+    }
+    let selected: HashSet<usize> = (0..candidates.len()).collect();
+    open_dialog(
+        ui,
+        state,
+        DialogState {
+            kind: DialogKind::ImportPreview,
+            title: title.to_string(),
+            body: format!(
+                "Select the games to add. Each gets its own isolated profile; nothing runs during import.{}",
+                if report.truncated {
+                    " The scan hit a safety cap, so some games may be missing."
+                } else {
+                    ""
+                }
+            ),
+            confirm_label: format!("Import {} games", candidates.len()),
+            import_candidates: candidates,
+            import_selected: selected,
+            ..DialogState::default()
+        },
+    );
+}
+
+pub fn import_folder_clicked(ui: &AppWindow, state: &mut AppState) {
+    if state.import_loading {
+        return;
+    }
+    state.import_loading = true;
+    refresh_settings(ui, state, false);
+    std::thread::spawn(|| {
+        let picked = rfd::FileDialog::new()
+            .set_title("Import games from a folder")
+            .pick_folder();
+        let result = picked.map(|folder| vaultplay_core::scan_import_folder(&folder));
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(move |ui, state| {
+                state.import_loading = false;
+                match result {
+                    Some(Ok(report)) => {
+                        open_import_preview(ui, state, "Import from folder", report)
+                    }
+                    Some(Err(e)) => show_error(ui, state, &format!("import scan failed: {e}")),
+                    None => {}
+                }
+                refresh_settings(ui, state, false);
+            });
+        });
+    });
+}
+
+pub fn import_steam_clicked(ui: &AppWindow, state: &mut AppState) {
+    if state.import_loading {
+        return;
+    }
+    state.import_loading = true;
+    refresh_settings(ui, state, false);
+    let home = vaultplay_exec::HostEnv::from_env().home;
+    std::thread::spawn(move || {
+        let report = vaultplay_core::scan_steam_library(&home);
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(move |ui, state| {
+                state.import_loading = false;
+                open_import_preview(ui, state, "Import Steam games", report);
+                refresh_settings(ui, state, false);
+            });
+        });
+    });
+}
+
+pub fn import_item_toggled(ui: &AppWindow, state: &mut AppState, index: i32) {
+    if index < 0 || index as usize >= state.dialog.import_candidates.len() {
+        return;
+    }
+    let index = index as usize;
+    if !state.dialog.import_selected.remove(&index) {
+        state.dialog.import_selected.insert(index);
+    }
+    state.dialog.confirm_label = format!("Import {} games", state.dialog.import_selected.len());
+    state.dialog.confirm_enabled = !state.dialog.import_selected.is_empty();
+    refresh_dialog(ui, state);
+    state.dlg_focus_slot = 8 + index as i32;
+    state.dlg_focus_token = state.dlg_focus_token.wrapping_add(1);
+    ui.set_dlg_focus_index(state.dlg_focus_slot);
+    ui.set_dlg_focus_token(state.dlg_focus_token);
+}
+
+fn confirm_import(ui: &AppWindow, state: &mut AppState) {
+    let selected: Vec<ImportCandidate> = state
+        .dialog
+        .import_candidates
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| state.dialog.import_selected.contains(i))
+        .map(|(_, c)| c.clone())
+        .collect();
+    let mut added = 0usize;
+    let mut skipped = Vec::new();
+    for candidate in selected {
+        let options = vaultplay_core::AddOptions {
+            name: Some(candidate.name.clone()),
+            sandbox_profile: Some(state.lib.active_profile.clone()),
+            category: Some("Games".to_string()),
+            confirmed_generic_parent: false,
+        };
+        match state.lib.add(&candidate.exe, options) {
+            Ok(entry) => {
+                if let Err(e) = vaultplay_exec::ensure_profile(&state.base, &entry.profile) {
+                    skipped.push(format!("{}: {e}", candidate.name));
+                } else {
+                    added += 1;
+                }
+            }
+            Err(e) => skipped.push(format!("{}: {e}", candidate.name)),
+        }
+    }
+    persist(ui, state);
+    close_dialog(ui, state);
+    refresh_library(ui, state);
+    if added > 0 {
+        show_info(ui, state, &format!("Imported {added} game(s)."));
+    }
+    if !skipped.is_empty() {
+        show_error(
+            ui,
+            state,
+            &format!("Some imports were skipped: {}", skipped.join("; ")),
+        );
+    }
+}
+
+pub fn sb_args_edited(ui: &AppWindow, _state: &mut AppState, launch: &str, install: &str) {
+    let error = vaultplay_core::parse_command_args(launch)
+        .and_then(|_| vaultplay_core::parse_command_args(install))
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    ui.set_sb_args_error(error.into());
+}
+
+pub fn sb_args_commit(ui: &AppWindow, state: &mut AppState, launch: &str, install: &str) -> bool {
+    let Some(entry_id) = state.detail_id.clone() else {
+        return false;
+    };
+    let launch_args = match vaultplay_core::parse_command_args(launch) {
+        Ok(args) => args,
+        Err(e) => {
+            ui.set_sb_args_error(e.to_string().into());
+            return false;
+        }
+    };
+    let install_args = match vaultplay_core::parse_command_args(install) {
+        Ok(args) => args,
+        Err(e) => {
+            ui.set_sb_args_error(e.to_string().into());
+            return false;
+        }
+    };
+    ui.set_sb_args_error(String::new().into());
+    ui.set_sb_launch_args(vaultplay_core::format_command_args(&launch_args).into());
+    ui.set_sb_install_args(vaultplay_core::format_command_args(&install_args).into());
+    let changed = state
+        .lib
+        .get(&entry_id)
+        .map(|e| e.launch_args != launch_args || e.install_args != install_args)
+        .unwrap_or(false);
+    if changed {
+        if let Some(entry) = state.lib.get_mut(&entry_id) {
+            entry.launch_args = launch_args;
+            entry.install_args = install_args;
+        }
+        if persist(ui, state) {
+            ui.set_sb_saved(true);
+            state.sb_saved_at = Some(Instant::now());
+        }
+    }
+    true
+}
+
+fn confirm_dll_prompt(ui: &AppWindow, state: &mut AppState) {
+    let Some(entry_id) = state.dialog.target_id.clone() else {
+        close_dialog(ui, state);
+        return;
+    };
+    let packages = state.dialog.dll_packages.clone();
+    for package in &packages {
+        state.dll_attempted.insert((entry_id.clone(), package.id));
+    }
+    close_dialog(ui, state);
+    show_info(
+        ui,
+        state,
+        "Downloading official Microsoft redistributable(s)…",
+    );
+    let base = state.base.clone();
+    std::thread::spawn(move || {
+        let result: std::result::Result<Vec<PathBuf>, String> = packages
+            .iter()
+            .map(|package| {
+                vaultplay_core::download_dll_package(&base, package).map_err(|e| e.to_string())
+            })
+            .collect();
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(move |ui, state| match result {
+                Ok(_) => {
+                    state.dll_entry_id = Some(entry_id.clone());
+                    state.dll_queue = packages.into_iter().map(|package| (package, 0)).collect();
+                    crate::runner::start_next_redist(ui, state);
+                }
+                Err(e) => show_execution_error(
+                    ui,
+                    state,
+                    &entry_id,
+                    &format!("redistributable download failed: {e}"),
+                ),
             });
         });
     });
@@ -2288,13 +4066,15 @@ pub fn dialog_confirm(ui: &AppWindow, state: &mut AppState) {
             if let Some(entry_id) = state.dialog.target_id.clone() {
                 if let Some(entry) = state.lib.get_mut(&entry_id) {
                     entry.net = true;
+                    entry.network_mode = "lan".to_string();
                 }
                 persist(ui, state);
-                refresh_detail(ui, state, false);
+                refresh_multiplayer_target(ui, state);
                 close_dialog(ui, state);
             } else {
                 // Settings default (no target entry).
                 state.lib.settings.net = true;
+                state.lib.settings.network_mode = "lan".to_string();
                 persist(ui, state);
                 refresh_settings(ui, state, false);
                 close_dialog(ui, state);
@@ -2322,7 +4102,7 @@ pub fn dialog_confirm(ui: &AppWindow, state: &mut AppState) {
                             crate::runner::start_run(ui, state, &entry_id, kind);
                         }
                     }
-                    Err(e) => show_error(ui, state, &format!("{e}")),
+                    Err(e) => show_execution_error(ui, state, &entry_id, &format!("{e}")),
                 }
             }
         }
@@ -2348,13 +4128,30 @@ pub fn dialog_confirm(ui: &AppWindow, state: &mut AppState) {
                 let _ = slint::quit_event_loop();
             } else {
                 close_dialog(ui, state);
-                show_error(
-                    ui,
-                    state,
-                    "the sandbox did not stop, so VaultPlay stayed open",
-                );
+                if let Some(entry_id) = state.running.as_ref().map(|run| run.entry_id.clone()) {
+                    show_execution_error(
+                        ui,
+                        state,
+                        &entry_id,
+                        "the sandbox did not stop, so VaultPlay stayed open",
+                    );
+                } else {
+                    show_error(
+                        ui,
+                        state,
+                        "the sandbox did not stop, so VaultPlay stayed open",
+                    );
+                }
             }
         }
+        DialogKind::ImportPreview => confirm_import(ui, state),
+        DialogKind::DllPrompt => confirm_dll_prompt(ui, state),
+        DialogKind::Changelog => {
+            state.lib.settings.last_seen_version = Some(env!("CARGO_PKG_VERSION").to_string());
+            persist(ui, state);
+            close_dialog(ui, state);
+        }
+        DialogKind::ProtonSetup => close_dialog(ui, state),
         DialogKind::Message | DialogKind::About | DialogKind::ProfileMenu | DialogKind::None => {
             close_dialog(ui, state)
         }
@@ -2362,6 +4159,14 @@ pub fn dialog_confirm(ui: &AppWindow, state: &mut AppState) {
 }
 
 pub fn dialog_cancel(ui: &AppWindow, state: &mut AppState) {
+    if state.dialog.kind == DialogKind::ProtonSetup {
+        state.lib.settings.proton_onboarding_dismissed = true;
+        persist(ui, state);
+    }
+    if state.dialog.kind == DialogKind::Changelog {
+        state.lib.settings.last_seen_version = Some(env!("CARGO_PKG_VERSION").to_string());
+        persist(ui, state);
+    }
     // close_dialog drains queued dialogs and the add queue for every
     // kind, and restores focus when nothing else opens.
     close_dialog(ui, state);
@@ -2381,8 +4186,9 @@ pub fn dialog_enter(ui: &AppWindow, state: &mut AppState) {
         | DialogKind::DeleteProfile
         | DialogKind::CloseRunning
         | DialogKind::WriteFolder
-        | DialogKind::NetworkOn => dialog_cancel(ui, state),
-        DialogKind::ProfileMenu => {}
+        | DialogKind::NetworkOn
+        | DialogKind::DllPrompt => dialog_cancel(ui, state),
+        DialogKind::ProfileMenu | DialogKind::ProtonSetup => {}
         DialogKind::Add => {
             if state.dialog.warning.is_empty() || ui.get_dlg_ack() {
                 dialog_confirm(ui, state);

@@ -1,0 +1,948 @@
+//! UDP broadcast reflector for EasyTier rooms.
+//!
+//! EasyTier's own UDP broadcast relay is Windows-only, so on Linux
+//! LAN server-browser discovery needs this: capture UDP broadcast
+//! on the room's discovery ports, encapsulate it to every room
+//! peer, and reinject it on the other side with the origin peer's
+//! room address as source so the game sees a joinable IP and
+//! replies route back through the TUN.
+//!
+//! Capture uses an AF_PACKET socket (CAP_NET_RAW, granted once to
+//! the `vaultplay-room-helper` binary through polkit) instead of
+//! binding the discovery ports: binding them would break a game
+//! that plain-binds the same port, in either start order (verified
+//! empirically). A bind-based capture exists only as an explicit
+//! test/fallback mode.
+//!
+//! This engine runs inside the helper process; the supervisor in
+//! `room` owns the helper and feeds it peer updates.
+
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::os::unix::io::{FromRawFd, RawFd};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use vaultplay_core::{
+    decode_reflector_packet, encode_reflector_packet, reflector_dedup_key, ReflectorKind,
+    ReflectorPacket, REFLECTOR_MAX_PAYLOAD,
+};
+
+use crate::{err, Result};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureMode {
+    /// AF_PACKET raw capture; needs CAP_NET_RAW. The real mode.
+    Packet,
+    /// Bind each discovery port with SO_REUSEADDR. Test/fallback
+    /// only: a game plain-binding the same port will conflict.
+    Bind,
+    /// No capture; reinject/relay only.
+    Off,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReflectorConfig {
+    pub secret: String,
+    /// This machine's room address; peers see it as packet origin.
+    pub own_ipv4: Ipv4Addr,
+    /// Address the control socket binds (room address in TUN mode,
+    /// loopback in tests).
+    pub control_bind: Ipv4Addr,
+    pub control_port: u16,
+    pub discovery_ports: Vec<u16>,
+    /// Control addresses of peers known up front (the host, for a
+    /// guest). More are learned from hellos and supervisor updates.
+    /// (room address, control address) pairs.
+    pub initial_peers: Vec<(Ipv4Addr, SocketAddrV4)>,
+    pub capture: CaptureMode,
+    /// Local address reinjected packets are sent from when raw
+    /// source spoofing is unavailable (room address, or loopback
+    /// in tests).
+    pub reinject_bind: Ipv4Addr,
+}
+
+#[derive(Default, Debug)]
+pub struct ReflectorStats {
+    pub captured: AtomicU64,
+    pub relayed: AtomicU64,
+    pub reinjected: AtomicU64,
+    pub replies: AtomicU64,
+    pub dropped_auth: AtomicU64,
+    pub dropped_duplicate: AtomicU64,
+    pub dropped_rate: AtomicU64,
+    pub peers: AtomicU64,
+}
+
+impl ReflectorStats {
+    pub fn summary(&self) -> String {
+        format!(
+            "captured={} relayed={} reinjected={} replies={} peers={} dropped_auth={} dropped_duplicate={} dropped_rate={}",
+            self.captured.load(Ordering::Relaxed),
+            self.relayed.load(Ordering::Relaxed),
+            self.reinjected.load(Ordering::Relaxed),
+            self.replies.load(Ordering::Relaxed),
+            self.peers.load(Ordering::Relaxed),
+            self.dropped_auth.load(Ordering::Relaxed),
+            self.dropped_duplicate.load(Ordering::Relaxed),
+            self.dropped_rate.load(Ordering::Relaxed),
+        )
+    }
+}
+
+type Logger = Arc<dyn Fn(String) + Send + Sync>;
+
+struct Shared {
+    config: ReflectorConfig,
+    log: Logger,
+    stats: Arc<ReflectorStats>,
+    stop: AtomicBool,
+    /// Control addresses of room peers, keyed by room address.
+    peers: Mutex<HashMap<Ipv4Addr, SocketAddrV4>>,
+    /// Recently relayed/reinjected packets, for dedup.
+    seen: Mutex<HashMap<[u8; 16], Instant>>,
+    /// Local game sockets that sent discovery packets, keyed by
+    /// (discovery port, source port), so unicast replies relayed
+    /// back can be delivered to the exact socket that asked.
+    pending: Mutex<HashMap<(u16, u16), (SocketAddrV4, Instant)>>,
+    /// Reply-catcher sockets already running, by origin port.
+    catchers: Mutex<HashMap<u16, Instant>>,
+    rate: Mutex<(Instant, u32)>,
+}
+
+impl Shared {
+    fn log(&self, message: String) {
+        (self.log)(message);
+    }
+
+    fn peer_addrs(&self) -> Vec<SocketAddrV4> {
+        self.peers
+            .lock()
+            .map(|peers| peers.values().copied().collect())
+            .unwrap_or_default()
+    }
+
+    fn learn_peer(&self, room_ip: Ipv4Addr, control: SocketAddrV4) {
+        if room_ip == self.config.own_ipv4 {
+            return;
+        }
+        if let Ok(mut peers) = self.peers.lock() {
+            let is_new = peers.insert(room_ip, control).is_none();
+            self.stats
+                .peers
+                .store(peers.len() as u64, Ordering::Relaxed);
+            if is_new {
+                self.log(format!("reflector: peer {room_ip} reachable at {control}"));
+            }
+        }
+    }
+
+    /// True if this packet was already handled recently.
+    fn already_seen(&self, key: [u8; 16]) -> bool {
+        let now = Instant::now();
+        if let Ok(mut seen) = self.seen.lock() {
+            seen.retain(|_, at| now.duration_since(*at) < Duration::from_secs(3));
+            if seen.contains_key(&key) {
+                return true;
+            }
+            seen.insert(key, now);
+        }
+        false
+    }
+
+    fn rate_ok(&self) -> bool {
+        // Discovery is bursty but small; cap relay at 300 pkt/s so
+        // a broadcast storm cannot amplify across the room.
+        let now = Instant::now();
+        if let Ok(mut rate) = self.rate.lock() {
+            if now.duration_since(rate.0) >= Duration::from_secs(1) {
+                *rate = (now, 0);
+            }
+            rate.1 += 1;
+            return rate.1 <= 300;
+        }
+        true
+    }
+}
+
+pub struct ReflectorHandle {
+    shared: Arc<Shared>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl ReflectorHandle {
+    pub fn stats(&self) -> Arc<ReflectorStats> {
+        self.shared.stats.clone()
+    }
+
+    pub fn set_peers(&self, peers: &[(Ipv4Addr, SocketAddrV4)]) {
+        for (room_ip, control) in peers {
+            self.shared.learn_peer(*room_ip, *control);
+        }
+    }
+
+    pub fn stop(mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// UDP socket with SO_REUSEADDR set before bind.
+pub fn udp_socket_reuse(bind: SocketAddrV4) -> std::io::Result<UdpSocket> {
+    // SO_REUSEADDR must be set before bind, and std does not expose
+    // it, so the socket is created through libc. Control/reply
+    // sockets must coexist with a previous session and, for the
+    // reply catcher, with the game's own bind when it allows reuse.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let one: libc::c_int = 1;
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            &one as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let mut addr: libc::sockaddr_in = std::mem::zeroed();
+        addr.sin_family = libc::AF_INET as libc::sa_family_t;
+        addr.sin_port = bind.port().to_be();
+        addr.sin_addr.s_addr = u32::from_ne_bytes(bind.ip().octets());
+        if libc::bind(
+            fd,
+            &addr as *const libc::sockaddr_in as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        ) != 0
+        {
+            let error = std::io::Error::last_os_error();
+            libc::close(fd);
+            return Err(error);
+        }
+        Ok(UdpSocket::from_raw_fd(fd))
+    }
+}
+
+/// Start the reflector engine. Fails only when the control socket
+/// cannot bind; capture problems are logged and reflected in stats
+/// so direct-IP play still works without discovery relay.
+pub fn start_reflector(config: ReflectorConfig, log: Logger) -> Result<ReflectorHandle> {
+    let control = udp_socket_reuse(SocketAddrV4::new(config.control_bind, config.control_port))
+        .map_err(|e| {
+            crate::ExecError::Message(format!(
+                "reflector control socket {}:{} cannot bind: {e}",
+                config.control_bind, config.control_port
+            ))
+        })?;
+    control
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .ok();
+    let shared = Arc::new(Shared {
+        log,
+        stats: Arc::new(ReflectorStats::default()),
+        stop: AtomicBool::new(false),
+        peers: Mutex::new(HashMap::new()),
+        seen: Mutex::new(HashMap::new()),
+        pending: Mutex::new(HashMap::new()),
+        catchers: Mutex::new(HashMap::new()),
+        rate: Mutex::new((Instant::now(), 0)),
+        config,
+    });
+    for (room_ip, control) in shared.config.initial_peers.clone() {
+        shared.learn_peer(room_ip, control);
+    }
+    let control = Arc::new(control);
+    let mut threads = Vec::new();
+
+    // Control receive: hellos, broadcasts to reinject, replies.
+    {
+        let shared = shared.clone();
+        let control = control.clone();
+        threads.push(std::thread::spawn(move || control_loop(&shared, &control)));
+    }
+    // Hello + peer refresh.
+    {
+        let shared = shared.clone();
+        let control = control.clone();
+        threads.push(std::thread::spawn(move || hello_loop(&shared, &control)));
+    }
+    // Capture.
+    match shared.config.capture {
+        CaptureMode::Packet => {
+            let shared = shared.clone();
+            let control = control.clone();
+            threads.push(std::thread::spawn(move || {
+                packet_capture_loop(&shared, &control)
+            }));
+        }
+        CaptureMode::Bind => {
+            for port in shared.config.discovery_ports.clone() {
+                let shared = shared.clone();
+                let control = control.clone();
+                threads.push(std::thread::spawn(move || {
+                    bind_capture_loop(&shared, &control, port)
+                }));
+            }
+        }
+        CaptureMode::Off => {}
+    }
+    shared.log(format!(
+        "reflector: control on {}:{}, discovery ports {:?}, capture {:?}",
+        shared.config.control_bind,
+        shared.config.control_port,
+        shared.config.discovery_ports,
+        shared.config.capture
+    ));
+    Ok(ReflectorHandle { shared, threads })
+}
+
+fn send_packet(shared: &Shared, control: &UdpSocket, to: SocketAddrV4, packet: &ReflectorPacket) {
+    if let Some(encoded) = encode_reflector_packet(&shared.config.secret, packet) {
+        let _ = control.send_to(&encoded, to);
+    }
+}
+
+fn hello_loop(shared: &Arc<Shared>, control: &Arc<UdpSocket>) {
+    while !shared.stop.load(Ordering::Relaxed) {
+        let hello = ReflectorPacket {
+            kind: ReflectorKind::Hello,
+            origin_ipv4: shared.config.own_ipv4,
+            origin_port: shared.config.control_port,
+            discovery_port: 0,
+            payload: Vec::new(),
+        };
+        for peer in shared.peer_addrs() {
+            send_packet(shared, control, peer, &hello);
+        }
+        for _ in 0..20 {
+            if shared.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+fn control_loop(shared: &Arc<Shared>, control: &Arc<UdpSocket>) {
+    let mut buffer = vec![0u8; REFLECTOR_MAX_PAYLOAD + 1024];
+    while !shared.stop.load(Ordering::Relaxed) {
+        let (len, from) = match control.recv_from(&mut buffer) {
+            Ok((len, from)) => (len, from),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+        };
+        let Some(packet) = decode_reflector_packet(&shared.config.secret, &buffer[..len]) else {
+            shared.stats.dropped_auth.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        let from_v4 = match from {
+            std::net::SocketAddr::V4(addr) => addr,
+            _ => continue,
+        };
+        shared.learn_peer(packet.origin_ipv4, from_v4);
+        match packet.kind {
+            ReflectorKind::Hello => {}
+            ReflectorKind::Broadcast => reinject(shared, control, &packet),
+            ReflectorKind::Reply => deliver_reply(shared, &packet),
+        }
+    }
+}
+
+/// A captured local broadcast: encapsulate to every known peer.
+fn relay_captured(
+    shared: &Arc<Shared>,
+    control: &Arc<UdpSocket>,
+    src: SocketAddrV4,
+    discovery_port: u16,
+    payload: &[u8],
+) {
+    if payload.is_empty() || payload.len() > REFLECTOR_MAX_PAYLOAD {
+        return;
+    }
+    if !shared.rate_ok() {
+        shared.stats.dropped_rate.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let key = reflector_dedup_key(shared.config.own_ipv4, src.port(), discovery_port, payload);
+    if shared.already_seen(key) {
+        shared
+            .stats
+            .dropped_duplicate
+            .fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    shared.stats.captured.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut pending) = shared.pending.lock() {
+        pending.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(30));
+        pending.insert((discovery_port, src.port()), (src, Instant::now()));
+    }
+    let packet = ReflectorPacket {
+        kind: ReflectorKind::Broadcast,
+        origin_ipv4: shared.config.own_ipv4,
+        origin_port: src.port(),
+        discovery_port,
+        payload: payload.to_vec(),
+    };
+    for peer in shared.peer_addrs() {
+        send_packet(shared, control, peer, &packet);
+        shared.stats.relayed.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Reinject a peer's broadcast locally. Source is the origin
+/// peer's room address (raw-spoofed when CAP_NET_RAW allows) so
+/// the game browser shows a joinable room IP; destination is
+/// loopback on the discovery port, which reaches games listening
+/// on 0.0.0.0 without spraying the physical LAN again.
+fn reinject(shared: &Arc<Shared>, control: &Arc<UdpSocket>, packet: &ReflectorPacket) {
+    if !shared
+        .config
+        .discovery_ports
+        .contains(&packet.discovery_port)
+    {
+        return;
+    }
+    let key = reflector_dedup_key(
+        packet.origin_ipv4,
+        packet.origin_port,
+        packet.discovery_port,
+        &packet.payload,
+    );
+    if shared.already_seen(key) {
+        shared
+            .stats
+            .dropped_duplicate
+            .fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    // Mark the non-spoofed form too, so our own capture of the
+    // reinjected packet does not relay it back.
+    let _ = shared.already_seen(reflector_dedup_key(
+        shared.config.own_ipv4,
+        packet.origin_port,
+        packet.discovery_port,
+        &packet.payload,
+    ));
+    let dst = SocketAddrV4::new(Ipv4Addr::LOCALHOST, packet.discovery_port);
+    let src = SocketAddrV4::new(packet.origin_ipv4, packet.origin_port);
+    if !send_spoofed(src, dst, &packet.payload) {
+        // Fallback: send from our room address with the origin
+        // port preserved. The game sees our address as source;
+        // replies land on the catcher below and are relayed back.
+        match udp_socket_reuse(SocketAddrV4::new(
+            shared.config.reinject_bind,
+            packet.origin_port,
+        ))
+        .or_else(|_| UdpSocket::bind((shared.config.reinject_bind, 0)))
+        {
+            Ok(socket) => {
+                let _ = socket.set_broadcast(true);
+                let _ = socket.send_to(&packet.payload, dst);
+            }
+            Err(e) => {
+                shared.log(format!("reflector: reinject send failed: {e}"));
+                return;
+            }
+        }
+    }
+    shared.stats.reinjected.fetch_add(1, Ordering::Relaxed);
+    start_reply_catcher(shared, control, packet);
+}
+
+/// Catch unicast replies addressed to (our room address, origin
+/// port) — the fallback path when the game replies to the
+/// reinjector instead of routing straight to the origin peer —
+/// and relay them back encapsulated.
+fn start_reply_catcher(shared: &Arc<Shared>, control: &Arc<UdpSocket>, packet: &ReflectorPacket) {
+    {
+        let mut catchers = match shared.catchers.lock() {
+            Ok(catchers) => catchers,
+            Err(_) => return,
+        };
+        catchers.retain(|_, at| at.elapsed() < Duration::from_secs(15));
+        if catchers.contains_key(&packet.origin_port) {
+            return;
+        }
+        catchers.insert(packet.origin_port, Instant::now());
+    }
+    let bind = SocketAddrV4::new(shared.config.reinject_bind, packet.origin_port);
+    let socket = match udp_socket_reuse(bind) {
+        Ok(socket) => socket,
+        Err(_) => return, // game owns the port; direct route only
+    };
+    let shared = shared.clone();
+    let control = control.clone();
+    let origin = packet.origin_ipv4;
+    let discovery_port = packet.discovery_port;
+    std::thread::spawn(move || {
+        let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut buffer = vec![0u8; REFLECTOR_MAX_PAYLOAD];
+        while Instant::now() < deadline && !shared.stop.load(Ordering::Relaxed) {
+            match socket.recv_from(&mut buffer) {
+                Ok((len, from)) => {
+                    let from_port = from.port();
+                    let reply = ReflectorPacket {
+                        kind: ReflectorKind::Reply,
+                        origin_ipv4: shared.config.own_ipv4,
+                        origin_port: from_port,
+                        discovery_port,
+                        payload: buffer[..len].to_vec(),
+                    };
+                    if let Some(peer) = shared
+                        .peers
+                        .lock()
+                        .ok()
+                        .and_then(|peers| peers.get(&origin).copied())
+                    {
+                        send_packet(&shared, &control, peer, &reply);
+                        shared.stats.replies.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+/// Deliver a relayed reply to the local game socket that asked.
+fn deliver_reply(shared: &Arc<Shared>, packet: &ReflectorPacket) {
+    let target = shared.pending.lock().ok().and_then(|pending| {
+        pending
+            .iter()
+            .find(|((port, _), _)| *port == packet.discovery_port)
+            .map(|(_, (addr, _))| *addr)
+    });
+    let Some(target) = target else {
+        return;
+    };
+    let src = SocketAddrV4::new(packet.origin_ipv4, packet.origin_port);
+    if !send_spoofed(src, target, &packet.payload) {
+        if let Ok(socket) = UdpSocket::bind((shared.config.reinject_bind, packet.origin_port))
+            .or_else(|_| UdpSocket::bind((shared.config.reinject_bind, 0)))
+        {
+            let _ = socket.send_to(&packet.payload, target);
+        }
+    }
+    shared.stats.replies.fetch_add(1, Ordering::Relaxed);
+}
+
+// ---------------------------------------------------------------------
+// Raw sockets (AF_PACKET capture, IP_HDRINCL spoofed reinject).
+// Both need CAP_NET_RAW; failure is reported, never fatal.
+// ---------------------------------------------------------------------
+
+struct RawFdGuard(RawFd);
+impl Drop for RawFdGuard {
+    fn drop(&mut self) {
+        unsafe { libc::close(self.0) };
+    }
+}
+
+/// Send one UDP packet with an arbitrary source address.
+/// Returns false when raw sockets are not permitted.
+fn send_spoofed(src: SocketAddrV4, dst: SocketAddrV4, payload: &[u8]) -> bool {
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_RAW);
+        if fd < 0 {
+            return false;
+        }
+        let _guard = RawFdGuard(fd);
+        let one: libc::c_int = 1;
+        if libc::setsockopt(
+            fd,
+            libc::IPPROTO_IP,
+            libc::IP_HDRINCL,
+            &one as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        ) != 0
+        {
+            return false;
+        }
+        let total = 20 + 8 + payload.len();
+        let mut packet = vec![0u8; total];
+        packet[0] = 0x45; // IPv4, 20-byte header
+        packet[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        packet[6] = 0x40; // don't fragment
+        packet[8] = 64; // TTL
+        packet[9] = 17; // UDP
+        packet[12..16].copy_from_slice(&src.ip().octets());
+        packet[16..20].copy_from_slice(&dst.ip().octets());
+        let checksum = ip_checksum(&packet[..20]);
+        packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+        packet[20..22].copy_from_slice(&src.port().to_be_bytes());
+        packet[22..24].copy_from_slice(&dst.port().to_be_bytes());
+        packet[24..26].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        // UDP checksum 0 = not computed (valid for IPv4).
+        packet[28..].copy_from_slice(payload);
+        let mut addr: libc::sockaddr_in = std::mem::zeroed();
+        addr.sin_family = libc::AF_INET as libc::sa_family_t;
+        addr.sin_port = dst.port().to_be();
+        addr.sin_addr.s_addr = u32::from_ne_bytes(dst.ip().octets());
+        libc::sendto(
+            fd,
+            packet.as_ptr() as *const libc::c_void,
+            packet.len(),
+            0,
+            &addr as *const libc::sockaddr_in as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        ) == packet.len() as isize
+    }
+}
+
+fn ip_checksum(header: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let (pairs, _) = header.as_chunks::<2>();
+    for pair in pairs {
+        sum += u16::from_be_bytes(*pair) as u32;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Parsed UDP broadcast from a captured frame.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CapturedBroadcast {
+    pub src: SocketAddrV4,
+    pub dst: Ipv4Addr,
+    pub dst_port: u16,
+    pub payload: Vec<u8>,
+}
+
+/// Parse an Ethernet (or TUN L3) frame down to a UDP packet.
+/// Pure, so it is unit-tested with synthetic frames.
+pub fn parse_udp_frame(frame: &[u8]) -> Option<CapturedBroadcast> {
+    let ip = if frame.first().map(|b| b >> 4) == Some(4)
+        && frame.len() >= 20
+        && u16::from_be_bytes([frame[2], frame[3]]) as usize == frame.len()
+    {
+        frame // TUN / L3 device: no Ethernet header
+    } else {
+        if frame.len() < 14 {
+            return None;
+        }
+        let mut offset = 12;
+        let mut ethertype = u16::from_be_bytes([frame[offset], frame[offset + 1]]);
+        if ethertype == 0x8100 {
+            // 802.1Q VLAN tag
+            if frame.len() < 18 {
+                return None;
+            }
+            offset += 4;
+            ethertype = u16::from_be_bytes([frame[offset], frame[offset + 1]]);
+        }
+        if ethertype != 0x0800 {
+            return None;
+        }
+        &frame[offset + 2..]
+    };
+    if ip.len() < 20 || ip[0] >> 4 != 4 {
+        return None;
+    }
+    let ihl = (ip[0] & 0x0f) as usize * 4;
+    if ihl < 20 || ip.len() < ihl + 8 || ip[9] != 17 {
+        return None;
+    }
+    // Fragmented discovery packets are not reassembled; games do
+    // not fragment server-browser queries in practice.
+    let frag = u16::from_be_bytes([ip[6], ip[7]]);
+    if frag & 0x3fff != 0 {
+        return None;
+    }
+    let total = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+    if total < ihl + 8 || total > ip.len() {
+        return None;
+    }
+    let udp = &ip[ihl..total];
+    let udp_len = u16::from_be_bytes([udp[4], udp[5]]) as usize;
+    if udp_len < 8 || udp_len > udp.len() {
+        return None;
+    }
+    Some(CapturedBroadcast {
+        src: SocketAddrV4::new(
+            Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]),
+            u16::from_be_bytes([udp[0], udp[1]]),
+        ),
+        dst: Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]),
+        dst_port: u16::from_be_bytes([udp[2], udp[3]]),
+        payload: udp[8..udp_len].to_vec(),
+    })
+}
+
+fn is_broadcast_or_multicast(ip: Ipv4Addr) -> bool {
+    ip == Ipv4Addr::BROADCAST || ip.octets()[3] == 255 || ip.is_multicast()
+}
+
+fn packet_capture_loop(shared: &Arc<Shared>, control: &Arc<UdpSocket>) {
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_PACKET,
+            libc::SOCK_RAW,
+            (libc::ETH_P_ALL as u16).to_be() as libc::c_int,
+        )
+    };
+    if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        shared.log(format!(
+            "reflector: broadcast capture unavailable ({error}); \
+             grant CAP_NET_RAW to vaultplay-room-helper (Open to world \
+             offers the one-time permission) — direct-IP join still works"
+        ));
+        return;
+    }
+    let _guard = RawFdGuard(fd);
+    // 500ms receive timeout so stop is observed.
+    unsafe {
+        let timeout = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 500_000,
+        };
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            &timeout as *const libc::timeval as *const libc::c_void,
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+    shared.log("reflector: AF_PACKET broadcast capture active".to_string());
+    let mut buffer = vec![0u8; 65536];
+    while !shared.stop.load(Ordering::Relaxed) {
+        let received = unsafe {
+            libc::recv(
+                fd,
+                buffer.as_mut_ptr() as *mut libc::c_void,
+                buffer.len(),
+                0,
+            )
+        };
+        if received <= 0 {
+            continue;
+        }
+        let Some(captured) = parse_udp_frame(&buffer[..received as usize]) else {
+            continue;
+        };
+        if !shared.config.discovery_ports.contains(&captured.dst_port)
+            || !is_broadcast_or_multicast(captured.dst)
+        {
+            continue;
+        }
+        relay_captured(
+            shared,
+            control,
+            captured.src,
+            captured.dst_port,
+            &captured.payload,
+        );
+    }
+}
+
+fn bind_capture_loop(shared: &Arc<Shared>, control: &Arc<UdpSocket>, port: u16) {
+    // Test/fallback capture. Retries because the game may hold the
+    // port first; never fatal.
+    let socket = loop {
+        if shared.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        match udp_socket_reuse(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)) {
+            Ok(socket) => break socket,
+            Err(e) => {
+                shared.log(format!(
+                    "reflector: bind capture on {port} unavailable ({e}), retrying"
+                ));
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+    };
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
+    let mut buffer = vec![0u8; REFLECTOR_MAX_PAYLOAD];
+    while !shared.stop.load(Ordering::Relaxed) {
+        match socket.recv_from(&mut buffer) {
+            Ok((len, from)) => {
+                if let std::net::SocketAddr::V4(src) = from {
+                    relay_captured(shared, control, src, port, &buffer[..len]);
+                }
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(200)),
+        }
+    }
+}
+
+/// Grant-mode entry for the helper binary (run through pkexec as
+/// root): set exactly one file capability on each of the two
+/// binaries, after validating they belong to the invoking user.
+/// This is the whole privilege surface of room mode: easytier-core
+/// gets CAP_NET_ADMIN (create the TUN), the reflector helper gets
+/// CAP_NET_RAW (capture broadcast, spoof reinject source). The
+/// game and the VaultPlay UI never get capabilities.
+pub fn grant_capabilities(easytier_core: &std::path::Path, helper: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if unsafe { libc::geteuid() } != 0 {
+        return err("grant must run as root through pkexec");
+    }
+    let uid: u32 = std::env::var("PKEXEC_UID")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| crate::ExecError::Message("PKEXEC_UID missing".to_string()))?;
+    for (path, cap, name) in [
+        (easytier_core, libc::CAP_NET_ADMIN, "CAP_NET_ADMIN"),
+        (helper, libc::CAP_NET_RAW, "CAP_NET_RAW"),
+    ] {
+        if !path.is_absolute() {
+            return err(format!("grant path must be absolute: {}", path.display()));
+        }
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| crate::ExecError::Message(format!("{}: {e}", path.display())))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return err(format!(
+                "grant target is not a regular file: {}",
+                path.display()
+            ));
+        }
+        if meta.uid() != uid {
+            return err(format!(
+                "grant target {} is not owned by the invoking user",
+                path.display()
+            ));
+        }
+        set_file_capability(path, cap)?;
+        println!("granted {name} to {}", path.display());
+    }
+    Ok(())
+}
+
+/// security.capability xattr, VFS revision 2:
+/// magic_etc (revision | effective bit), permitted[2], inheritable[2].
+fn capability_xattr(cap: i32) -> [u8; 20] {
+    let mut data = [0u8; 20];
+    let magic: u32 = 0x0200_0000 | 1; // revision 2, effective
+    data[0..4].copy_from_slice(&magic.to_ne_bytes());
+    if (0..32).contains(&cap) {
+        let permitted: u32 = 1u32 << cap;
+        data[4..8].copy_from_slice(&permitted.to_ne_bytes());
+    }
+    data
+}
+
+fn set_file_capability(path: &std::path::Path, cap: i32) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| crate::ExecError::Message("path contains NUL".to_string()))?;
+    let name = std::ffi::CString::new("security.capability").expect("static");
+    let data = capability_xattr(cap);
+    let rc = unsafe {
+        libc::setxattr(
+            c_path.as_ptr(),
+            name.as_ptr(),
+            data.as_ptr() as *const libc::c_void,
+            data.len(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return err(format!(
+            "cannot set capability on {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// Does this file carry the given file capability? Used for
+/// status/doctor without spawning getcap.
+pub fn has_file_capability(path: &std::path::Path, cap: i32) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let name = match std::ffi::CString::new("security.capability") {
+        Ok(name) => name,
+        Err(_) => return false,
+    };
+    let mut data = [0u8; 20];
+    let len = unsafe {
+        libc::getxattr(
+            c_path.as_ptr(),
+            name.as_ptr(),
+            data.as_mut_ptr() as *mut libc::c_void,
+            data.len(),
+        )
+    };
+    if len < 8 || !(0..32).contains(&cap) {
+        return false;
+    }
+    let permitted = u32::from_ne_bytes(data[4..8].try_into().expect("4 bytes"));
+    permitted & (1u32 << cap) != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn udp_frame(src: Ipv4Addr, dst: Ipv4Addr, sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {
+        let total = 20 + 8 + payload.len();
+        let mut frame = vec![0u8; 14 + total];
+        frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        let ip = &mut frame[14..];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        ip[8] = 64;
+        ip[9] = 17;
+        ip[12..16].copy_from_slice(&src.octets());
+        ip[16..20].copy_from_slice(&dst.octets());
+        ip[20..22].copy_from_slice(&sport.to_be_bytes());
+        ip[22..24].copy_from_slice(&dport.to_be_bytes());
+        ip[24..26].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        ip[28..].copy_from_slice(payload);
+        frame
+    }
+
+    #[test]
+    fn parses_ethernet_and_tun_frames() {
+        let frame = udp_frame(
+            Ipv4Addr::new(192, 168, 1, 5),
+            Ipv4Addr::BROADCAST,
+            51000,
+            9999,
+            b"query",
+        );
+        let parsed = parse_udp_frame(&frame).expect("ethernet");
+        assert_eq!(parsed.dst_port, 9999);
+        assert_eq!(parsed.payload, b"query");
+        // TUN L3: strip the Ethernet header.
+        let parsed = parse_udp_frame(&frame[14..]).expect("tun");
+        assert_eq!(parsed.src.port(), 51000);
+        assert!(parse_udp_frame(b"junk").is_none());
+        assert!(parse_udp_frame(&frame[..20]).is_none());
+    }
+
+    #[test]
+    fn capability_xattr_layout() {
+        let data = capability_xattr(libc::CAP_NET_ADMIN);
+        let magic = u32::from_ne_bytes(data[0..4].try_into().unwrap());
+        let permitted = u32::from_ne_bytes(data[4..8].try_into().unwrap());
+        assert_eq!(magic, 0x0200_0001);
+        assert_eq!(permitted, 1 << 12);
+    }
+}

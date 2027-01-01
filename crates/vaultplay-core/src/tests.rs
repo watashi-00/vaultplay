@@ -191,9 +191,11 @@ fn play_runs_installed_exe_from_profile_home() {
     lib.set_installed_exe(&setup.id, Some(installed)).unwrap();
     let entry = lib.get(&setup.id).unwrap().clone();
     let request = lib.play_request(&entry).unwrap();
-    assert!(request.binds.is_empty());
-    assert!(request.command[0].starts_with("/home/sandbox/proton-compat/pfx/drive_c/"));
-    assert!(request.command[0].ends_with("MyGame.exe"));
+    assert_eq!(request.binds.len(), 1);
+    assert_eq!(request.binds[0].dst, GAME_BIND_DST);
+    assert!(request.binds[0].writable);
+    assert!(request.binds[0].src.ends_with("Program Files/My Game"));
+    assert_eq!(request.command, vec![format!("{GAME_BIND_DST}/MyGame.exe")]);
     assert_eq!(lib.status(&entry), "Installed");
     assert!(lib.playable(&entry));
 }
@@ -206,10 +208,21 @@ fn direct_game_playable_and_net_toggle() {
     assert_eq!(direct.kind, "game");
     assert!(lib.playable(&direct));
     assert_eq!(lib.status(&direct), "Ready");
-    assert!(!lib.play_request(&direct).unwrap().net);
-    lib.update_entry(&direct.id, |e| e.net = true).unwrap();
+    // New games default to LAN so local multiplayer works.
+    let request = lib.play_request(&direct).unwrap();
+    assert!(request.net);
+    assert_eq!(request.network_mode, "lan");
+    assert_eq!(request.cwd.as_deref(), Some(GAME_BIND_DST));
+    lib.update_entry(&direct.id, |e| {
+        e.net = false;
+        e.network_mode = "off".to_string();
+    })
+    .unwrap();
     let entry = lib.get(&direct.id).unwrap().clone();
-    assert!(lib.play_request(&entry).unwrap().net);
+    assert!(!lib.play_request(&entry).unwrap().net);
+    // Extra instances get their own profile/prefix.
+    let second = lib.play_request_instance(&entry, 2).unwrap();
+    assert_eq!(second.profile, format!("{}-2", entry.profile));
 }
 
 #[test]
@@ -775,8 +788,13 @@ fn set_installed_exe_validates_profile_and_symlink() {
     let link = inside.with_file_name("link.exe");
     std::os::unix::fs::symlink(&inside, &link).unwrap();
     assert!(lib.set_installed_exe(&setup.id, Some(link)).is_err());
-    lib.set_installed_exe(&setup.id, Some(inside)).unwrap();
-    assert!(lib.get(&setup.id).unwrap().installed_exe.is_some());
+    lib.set_installed_exe_with_name(&setup.id, Some(inside), Some("Installed Game Name"))
+        .unwrap();
+    let renamed = lib.get(&setup.id).unwrap();
+    assert!(renamed.installed_exe.is_some());
+    assert_eq!(renamed.name, "Installed Game Name");
+    assert_eq!(renamed.id, setup.id);
+    assert_eq!(renamed.profile, setup.profile);
     lib.set_installed_exe(&setup.id, None).unwrap();
     assert!(lib.get(&setup.id).unwrap().installed_exe.is_none());
 }
@@ -1652,4 +1670,230 @@ fn icon_extractor_hostile_inputs_do_not_panic() {
     let mut mutated = pe.clone();
     put_u16(&mut mutated, 0x84 + 2, 0xffff);
     assert!(extract_exe_icon(&mutated).is_none());
+}
+
+#[test]
+fn legacy_generic_setup_name_and_profile_migrate_to_game() {
+    let td = TempDir::new();
+    let mut lib = open(&td);
+    let setup = add(&mut lib, &td.exe("Example Game/setup.exe", 102));
+    let old_profile_dir = lib.profile_dir(&setup);
+    let generic_dir = td.base().join("profiles/setup");
+    std::fs::create_dir_all(
+        generic_dir.join("home/proton-compat/pfx/drive_c/Program Files/Example Game/bin"),
+    )
+    .unwrap();
+    let installed = generic_dir
+        .join("home/proton-compat/pfx/drive_c/Program Files/Example Game/bin/ExampleGame.exe");
+    std::fs::write(&installed, b"MZ").unwrap();
+    if old_profile_dir.exists() {
+        let _ = std::fs::remove_dir_all(&old_profile_dir);
+    }
+    {
+        let entry = lib.get_mut(&setup.id).unwrap();
+        entry.name = "setup".to_string();
+        entry.profile = "setup".to_string();
+        entry.installed_exe = Some(installed.to_string_lossy().into_owned());
+    }
+    lib.save().unwrap();
+    drop(lib);
+
+    let lib = open(&td);
+    let entry = lib.get(&setup.id).unwrap();
+    assert_eq!(entry.name, "Example Game");
+    assert_eq!(entry.profile, "example-game");
+    assert!(!generic_dir.exists());
+    assert!(td.base().join("profiles/example-game").is_dir());
+    assert!(entry
+        .installed_exe
+        .as_deref()
+        .unwrap()
+        .contains("profiles/example-game/"));
+    let request = lib.play_request(entry).unwrap();
+    assert_eq!(request.binds.len(), 1);
+    assert_eq!(request.binds[0].dst, GAME_BIND_DST);
+    assert!(request.binds[0].src.ends_with("Program Files/Example Game"));
+    assert_eq!(
+        request.command,
+        vec![format!("{GAME_BIND_DST}/bin/ExampleGame.exe")]
+    );
+}
+
+#[test]
+fn graphics_compatibility_wined3d_virtual_desktop_and_gpu_env() {
+    let td = TempDir::new();
+    let mut lib = open(&td);
+    let game = add(&mut lib, &td.exe("Old Game/OldGame.exe", 5000));
+    lib.update_entry(&game.id, |entry| {
+        entry.graphics_renderer = GRAPHICS_WINED3D.to_string();
+        entry.window_mode = WINDOW_VIRTUAL_DESKTOP.to_string();
+        entry.window_resolution = "1024x768".to_string();
+        entry.gpu_preference = GPU_DISCRETE.to_string();
+        entry.frame_rate_limit = 60;
+        entry.launch_args = vec!["-windowed".to_string()];
+    })
+    .unwrap();
+
+    // Persisted per game, not a global/default mutation.
+    let lib = open(&td);
+    let entry = lib.get(&game.id).unwrap();
+    assert_eq!(entry.graphics_renderer, GRAPHICS_WINED3D);
+    assert_eq!(entry.window_mode, WINDOW_VIRTUAL_DESKTOP);
+    assert_eq!(entry.window_resolution, "1024x768");
+    assert_eq!(entry.gpu_preference, GPU_DISCRETE);
+    assert_eq!(entry.frame_rate_limit, 60);
+
+    let request = lib.play_request(entry).unwrap();
+    assert_eq!(
+        request.command,
+        vec![
+            "explorer".to_string(),
+            "/desktop=VaultPlay,1024x768".to_string(),
+            format!("{GAME_BIND_DST}/OldGame.exe"),
+            "-windowed".to_string(),
+        ]
+    );
+    assert!(request
+        .extra_env
+        .contains(&("PROTON_USE_WINED3D".into(), "1".into())));
+    assert!(request
+        .extra_env
+        .contains(&("__NV_PRIME_RENDER_OFFLOAD".into(), "1".into())));
+    // DRI_PRIME depends on the detected discrete vendor (never set
+    // for proprietary NVIDIA); covered deterministically below.
+    // The frame cap is DXVK-only; WineD3D must not receive it.
+    assert!(!request
+        .extra_env
+        .iter()
+        .any(|(key, _)| key == "DXVK_FRAME_RATE"));
+}
+
+#[test]
+fn graphics_compatibility_dxvk_frame_cap_and_integrated_gpu() {
+    let td = TempDir::new();
+    let mut lib = open(&td);
+    let setup = add(&mut lib, &td.exe("Example Game/setup.exe", 102));
+    lib.update_entry(&setup.id, |entry| {
+        entry.graphics_renderer = GRAPHICS_DXVK.to_string();
+        entry.gpu_preference = GPU_INTEGRATED.to_string();
+        entry.frame_rate_limit = 30;
+    })
+    .unwrap();
+    let entry = lib.get(&setup.id).unwrap().clone();
+
+    let play_env = graphics_compatibility_env(&entry, true).unwrap();
+    assert!(play_env.contains(&("PROTON_USE_WINED3D".into(), "0".into())));
+    assert!(play_env.contains(&("PROTON_DXVK_D3D8".into(), "1".into())));
+    assert!(play_env.contains(&("DXVK_FRAME_RATE".into(), "30".into())));
+    assert!(play_env.contains(&("DRI_PRIME".into(), "0".into())));
+
+    // Installers get renderer/GPU choices but no presentation cap,
+    // and never the virtual-desktop wrapper.
+    let install = lib.install_request(&entry).unwrap();
+    assert_eq!(install.command, vec![format!("{GAME_BIND_DST}/setup.exe")]);
+    assert!(!install
+        .extra_env
+        .iter()
+        .any(|(key, _)| key == "DXVK_FRAME_RATE"));
+}
+
+#[test]
+fn graphics_compatibility_validation_rejects_bad_values() {
+    assert!(validate_window_resolution("1280x720").is_ok());
+    assert!(validate_window_resolution("1280X720").is_ok());
+    assert!(validate_window_resolution("1280*720").is_err());
+    assert!(validate_window_resolution("319x720").is_err());
+    assert!(validate_window_resolution("1280x4321").is_err());
+    assert!(validate_graphics_compatibility(
+        "vulkan",
+        WINDOW_DEFAULT,
+        DEFAULT_WINDOW_RESOLUTION,
+        GPU_AUTO,
+        0,
+    )
+    .is_err());
+    assert!(validate_graphics_compatibility(
+        GRAPHICS_AUTO,
+        WINDOW_DEFAULT,
+        DEFAULT_WINDOW_RESOLUTION,
+        GPU_AUTO,
+        1001,
+    )
+    .is_err());
+}
+
+#[test]
+fn discrete_nvidia_env_never_sets_dri_prime() {
+    let gpus = vec![
+        GpuInfo {
+            name: "Intel UHD Graphics".into(),
+            vendor: 0x8086,
+            discrete: false,
+            render_node: "/dev/dri/renderD128".into(),
+        },
+        GpuInfo {
+            name: "NVIDIA GeForce RTX 4050 Max-Q / Mobile".into(),
+            vendor: 0x10de,
+            discrete: true,
+            render_node: "/dev/dri/renderD129".into(),
+        },
+    ];
+    let env = gpu_preference_env(GPU_DISCRETE, &gpus);
+    assert!(env.contains(&("__NV_PRIME_RENDER_OFFLOAD".into(), "1".into())));
+    assert!(env.contains(&("__GLX_VENDOR_LIBRARY_NAME".into(), "nvidia".into())));
+    assert!(!env.iter().any(|(key, _)| key == "DRI_PRIME"));
+    let amd = vec![GpuInfo {
+        name: "AMD Radeon RX 6900 XT".into(),
+        vendor: 0x1002,
+        discrete: true,
+        render_node: "/dev/dri/renderD129".into(),
+    }];
+    assert!(gpu_preference_env(GPU_DISCRETE, &amd).contains(&("DRI_PRIME".into(), "1".into())));
+}
+
+#[test]
+fn legacy_preset_and_per_game_proton_override_persist() {
+    let td = TempDir::new();
+    let mut lib = open(&td);
+    let game = add(&mut lib, &td.exe("Legacy Game/Legacy.exe", 5000));
+    lib.update_entry(&game.id, |entry| {
+        apply_legacy_compatibility(entry, true);
+        entry.proton_dir = Some("/opt/proton/GE-Proton9-20".to_string());
+    })
+    .unwrap();
+
+    let lib = open(&td);
+    let entry = lib.get(&game.id).unwrap();
+    assert_eq!(entry.graphics_renderer, GRAPHICS_DXVK);
+    assert_eq!(entry.window_mode, WINDOW_VIRTUAL_DESKTOP);
+    assert_eq!(entry.window_resolution, "1024x768");
+    assert_eq!(entry.gpu_preference, GPU_INTEGRATED);
+    assert_eq!(entry.frame_rate_limit, 30);
+    assert_eq!(
+        entry.proton_dir.as_deref(),
+        Some("/opt/proton/GE-Proton9-20")
+    );
+
+    let request = lib.play_request(entry).unwrap();
+    assert_eq!(
+        request.command[..2],
+        [
+            "explorer".to_string(),
+            "/desktop=VaultPlay,1024x768".to_string()
+        ]
+    );
+    assert!(request
+        .extra_env
+        .contains(&("DXVK_FRAME_RATE".into(), "30".into())));
+    assert!(request
+        .extra_env
+        .contains(&("__VK_LAYER_NV_optimus".into(), "non_NVIDIA_only".into())));
+
+    // Discrete-only hosts must not be forced onto a nonexistent
+    // integrated GPU, and relative Proton paths are rejected.
+    let mut discrete_only = entry.clone();
+    apply_legacy_compatibility(&mut discrete_only, false);
+    assert_eq!(discrete_only.gpu_preference, GPU_AUTO);
+    assert!(validate_proton_dir(Some("relative/Proton")).is_err());
+    assert_eq!(validate_proton_dir(Some("  ")).unwrap(), None);
 }

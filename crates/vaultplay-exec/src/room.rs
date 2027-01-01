@@ -1,0 +1,1081 @@
+//! EasyTier room runtime: pinned provisioning and sidecar
+//! supervision for "Open to world".
+//!
+//! A room session owns two child processes:
+//!   * `easytier-core` (official release, pinned version + SHA-256,
+//!     provisioned into `<base>/easytier/<version>/`), creating the
+//!     `vaultplay0` TUN with a stable room address, and
+//!   * `vaultplay-room-helper reflect`, the UDP broadcast
+//!     reflector (see `reflector`).
+//!
+//! Privilege is one-time and minimal: file capabilities granted
+//! through polkit (`CAP_NET_ADMIN` on easytier-core, `CAP_NET_RAW`
+//! on the helper). Everything then runs as the user; stopping the
+//! room is a plain SIGTERM. If the grant is declined the session
+//! still runs in no-TUN mode (SOCKS5 + port forwards, direct-IP
+//! only) and says so.
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use vaultplay_core::{
+    easytier_command, easytier_env, parse_peer_list, redact_room_secret, room_ip, EasytierOptions,
+    RoomInvite, RoomPeer, RoomTransport, DEFAULT_RELAYS, REFLECTOR_PORT, ROOM_DEV_NAME,
+    ROOM_GUEST_MAX, ROOM_GUEST_MIN, ROOM_HOST_IP,
+};
+
+use crate::reflector::has_file_capability;
+use crate::{err, ExecError, Result};
+
+/// Pinned official EasyTier release. Bump deliberately: update the
+/// version and both checksums from the GitHub release assets, then
+/// re-run the two-node room test (docs/multiplayer.md).
+pub const EASYTIER_VERSION: &str = "2.6.4";
+const EASYTIER_RELEASES: [(&str, &str, &str); 2] = [
+    (
+        "x86_64",
+        "https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-linux-x86_64-v2.6.4.zip",
+        "61b659eaedba658fa66fe47d17e1426cdd77e5d02fa15fed447bb4357c09dfd6",
+    ),
+    (
+        "aarch64",
+        "https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-linux-aarch64-v2.6.4.zip",
+        "f533ec25a7ea714e09f645615012200278058525795cc3bb690ff011aec1a70f",
+    ),
+];
+const EASYTIER_ZIP_CAP: u64 = 64 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct EasytierBinaries {
+    pub core: PathBuf,
+    pub cli: PathBuf,
+    pub version: String,
+    /// "managed" (provisioned by VaultPlay), "path" or "env".
+    pub source: String,
+}
+
+fn managed_dir(base: &Path) -> PathBuf {
+    base.join("easytier").join(EASYTIER_VERSION)
+}
+
+fn executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+fn easytier_version(core: &Path) -> Option<String> {
+    let output = Command::new(core)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    // "easytier-core 2.6.4-8428a89d"
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .nth(1)
+        .map(|v| v.to_string())
+}
+
+fn binaries_in(dir: &Path, source: &str) -> Option<EasytierBinaries> {
+    let core = dir.join("easytier-core");
+    let cli = dir.join("easytier-cli");
+    if executable(&core) && executable(&cli) {
+        let version = easytier_version(&core)?;
+        return Some(EasytierBinaries {
+            core,
+            cli,
+            version,
+            source: source.to_string(),
+        });
+    }
+    None
+}
+
+/// Locate already-available EasyTier binaries without downloading:
+/// `$VAULTPLAY_EASYTIER_DIR`, the managed provision, then `PATH`.
+pub fn find_easytier(base: &Path) -> Option<EasytierBinaries> {
+    if let Ok(dir) = std::env::var("VAULTPLAY_EASYTIER_DIR") {
+        if let Some(found) = binaries_in(Path::new(&dir), "env") {
+            return Some(found);
+        }
+    }
+    if let Some(found) = binaries_in(&managed_dir(base), "managed") {
+        return Some(found);
+    }
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in path.split(':').filter(|d| !d.is_empty()) {
+            if let Some(found) = binaries_in(Path::new(dir), "path") {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Locate the reflector helper: `$VAULTPLAY_ROOM_HELPER`, next to
+/// the running binary (install layout and cargo target dir), then
+/// `PATH`.
+pub fn find_room_helper() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("VAULTPLAY_ROOM_HELPER") {
+        let path = PathBuf::from(path);
+        if executable(&path) {
+            return Some(path);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join("vaultplay-room-helper");
+            if executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in path.split(':').filter(|d| !d.is_empty()) {
+            let candidate = Path::new(dir).join("vaultplay-room-helper");
+            if executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RoomPrerequisites {
+    pub easytier: Option<EasytierBinaries>,
+    pub helper: Option<PathBuf>,
+    /// easytier-core carries CAP_NET_ADMIN (can create the TUN).
+    pub tun_capability: bool,
+    /// Helper carries CAP_NET_RAW (can capture broadcast).
+    pub capture_capability: bool,
+}
+
+pub fn room_prerequisites(base: &Path) -> RoomPrerequisites {
+    let easytier = find_easytier(base);
+    let helper = find_room_helper();
+    RoomPrerequisites {
+        tun_capability: easytier
+            .as_ref()
+            .map(|b| has_file_capability(&b.core, libc::CAP_NET_ADMIN))
+            .unwrap_or(false),
+        capture_capability: helper
+            .as_ref()
+            .map(|h| has_file_capability(h, libc::CAP_NET_RAW))
+            .unwrap_or(false),
+        easytier,
+        helper,
+    }
+}
+
+/// Provision the pinned EasyTier release into the managed folder
+/// if no usable binaries exist yet. The zip is verified against
+/// the pinned SHA-256 before anything is extracted, and only the
+/// two expected entries are extracted (streamed out with
+/// `unzip -p`, so archive paths never touch the filesystem).
+pub fn ensure_easytier(base: &Path, progress: &mut dyn FnMut(&str)) -> Result<EasytierBinaries> {
+    if let Some(found) = find_easytier(base) {
+        return Ok(found);
+    }
+    let arch = std::env::consts::ARCH;
+    let (_, url, sha256) = EASYTIER_RELEASES
+        .iter()
+        .find(|(name, _, _)| *name == arch)
+        .ok_or_else(|| {
+            ExecError::Message(format!(
+                "no pinned EasyTier build for architecture {arch}; \
+                 install easytier-core/easytier-cli {EASYTIER_VERSION} on PATH"
+            ))
+        })?;
+    crate::require_absolute_base(base)?;
+    crate::reject_symlink(&base.join("easytier"), "managed EasyTier directory")?;
+    let parent = base.join("easytier");
+    std::fs::create_dir_all(&parent)
+        .map_err(|e| crate::io_error("cannot create EasyTier directory", &parent, &e))?;
+    let staging = parent.join(format!(".install-{}", std::process::id()));
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging)
+            .map_err(|e| crate::io_error("cannot clear EasyTier staging", &staging, &e))?;
+    }
+    std::fs::create_dir_all(&staging)
+        .map_err(|e| crate::io_error("cannot create EasyTier staging", &staging, &e))?;
+    let result = (|| -> Result<EasytierBinaries> {
+        progress(&format!(
+            "Downloading EasyTier {EASYTIER_VERSION} (official release)…"
+        ));
+        let zip = staging.join("easytier.zip");
+        crate::download_https(url, &zip, EASYTIER_ZIP_CAP)?;
+        progress("Verifying SHA-256…");
+        let actual = sha256_file(&zip)?;
+        if actual != *sha256 {
+            return err(format!(
+                "EasyTier download checksum mismatch (got {actual}, \
+                 pinned {sha256}); refusing install"
+            ));
+        }
+        progress("Extracting easytier-core and easytier-cli…");
+        for name in ["easytier-core", "easytier-cli"] {
+            extract_zip_entry(
+                &zip,
+                &format!("easytier-linux-{arch}/{name}"),
+                &staging.join(name),
+            )?;
+        }
+        let dest = managed_dir(base);
+        if dest.exists() {
+            if let Some(found) = binaries_in(&dest, "managed") {
+                return Ok(found);
+            }
+            return err(format!(
+                "managed EasyTier destination {} exists but is incomplete; \
+                 remove it and retry",
+                dest.display()
+            ));
+        }
+        std::fs::rename(&staging, &dest)
+            .map_err(|e| crate::io_error("cannot install EasyTier", &dest, &e))?;
+        // The zip itself is not kept.
+        let _ = std::fs::remove_file(dest.join("easytier.zip"));
+        binaries_in(&dest, "managed")
+            .ok_or_else(|| ExecError::Message("installed EasyTier binaries do not run".to_string()))
+    })();
+    if staging.exists() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    if let Ok(found) = &result {
+        progress(&format!(
+            "EasyTier {} ready at {}",
+            found.version,
+            found.core.display()
+        ));
+    }
+    result
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut file =
+        std::fs::File::open(path).map_err(|e| crate::io_error("cannot read download", path, &e))?;
+    let mut hasher = vaultplay_core::sha256::Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|e| crate::io_error("cannot read download", path, &e))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+fn extract_zip_entry(zip: &Path, entry: &str, dest: &Path) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut child = Command::new("unzip")
+        .arg("-p")
+        .arg(zip)
+        .arg(entry)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| ExecError::Message(format!("cannot run unzip: {e} (install unzip)")))?;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o755)
+        .open(dest)
+        .map_err(|e| crate::io_error("cannot create extracted binary", dest, &e))?;
+    let copied = std::io::copy(&mut stdout, &mut file)
+        .map_err(|e| crate::io_error("cannot extract binary", dest, &e))?;
+    let status = child
+        .wait()
+        .map_err(|e| ExecError::Message(format!("unzip failed: {e}")))?;
+    if !status.success() || copied == 0 {
+        return err(format!(
+            "could not extract {entry} from the EasyTier release zip"
+        ));
+    }
+    Ok(())
+}
+
+/// One-time privilege grant through polkit: runs the helper's
+/// `grant` mode via pkexec, which sets CAP_NET_ADMIN on
+/// easytier-core and CAP_NET_RAW on the helper after validating
+/// ownership. Blocks until the user answers the prompt; callers
+/// run it on a worker thread. Returns an error naming the exact
+/// manual command when pkexec is unavailable or declined.
+pub fn grant_room_capabilities(base: &Path) -> Result<()> {
+    let prerequisites = room_prerequisites(base);
+    let easytier = prerequisites
+        .easytier
+        .ok_or_else(|| ExecError::Message("EasyTier is not provisioned yet".to_string()))?;
+    let helper = prerequisites.helper.ok_or_else(|| {
+        ExecError::Message(
+            "vaultplay-room-helper not found next to the VaultPlay binary".to_string(),
+        )
+    })?;
+    if prerequisites.tun_capability && prerequisites.capture_capability {
+        return Ok(());
+    }
+    let manual = format!(
+        "sudo setcap cap_net_admin+ep {} && sudo setcap cap_net_raw+ep {}",
+        easytier.core.display(),
+        helper.display()
+    );
+    let status = Command::new("pkexec")
+        .arg(&helper)
+        .arg("grant")
+        .arg(&easytier.core)
+        .arg(&helper)
+        .stdin(Stdio::null())
+        .status()
+        .map_err(|e| {
+            ExecError::Message(format!("cannot run pkexec ({e}); grant manually: {manual}"))
+        })?;
+    if !status.success() {
+        return err(format!(
+            "permission grant was declined or failed (pkexec {status}); \
+             grant manually: {manual}"
+        ));
+    }
+    let after = room_prerequisites(base);
+    if after.tun_capability && after.capture_capability {
+        Ok(())
+    } else {
+        err(format!(
+            "capabilities still missing after grant (filesystem may not \
+             support file capabilities); grant manually: {manual}"
+        ))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoomRole {
+    Host,
+    Guest,
+}
+
+impl RoomRole {
+    pub fn label(self) -> &'static str {
+        match self {
+            RoomRole::Host => "host",
+            RoomRole::Guest => "guest",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RoomConfig {
+    pub base: PathBuf,
+    pub invite: RoomInvite,
+    pub role: RoomRole,
+    pub hostname: String,
+    /// TUN when capabilities allow; the session degrades to NoTun
+    /// with a named reason instead of failing outright.
+    pub prefer_tun: bool,
+    pub relays: Vec<String>,
+    /// Advanced/testing overrides; empty/None keep production
+    /// defaults (public relays, default listeners, reflector on
+    /// the room address).
+    pub listeners: Vec<String>,
+    pub control_bind: Option<Ipv4Addr>,
+    pub control_port: u16,
+    pub capture_bind_fallback: bool,
+    /// Reflector control address of the host peer, when it is not
+    /// the invite host address + control port (same-machine tests).
+    pub peer_control: Option<SocketAddrV4>,
+}
+
+impl RoomConfig {
+    pub fn new(base: PathBuf, invite: RoomInvite, role: RoomRole) -> RoomConfig {
+        RoomConfig {
+            base,
+            invite,
+            role,
+            hostname: default_hostname(role),
+            prefer_tun: true,
+            relays: DEFAULT_RELAYS.iter().map(|s| s.to_string()).collect(),
+            listeners: Vec::new(),
+            control_bind: None,
+            control_port: REFLECTOR_PORT,
+            capture_bind_fallback: false,
+            peer_control: None,
+        }
+    }
+}
+
+fn default_hostname(role: RoomRole) -> String {
+    let host = std::fs::read_to_string("/etc/hostname")
+        .map(|name| name.trim().to_string())
+        .unwrap_or_default();
+    let slug: String = host
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(24)
+        .collect();
+    if slug.is_empty() {
+        format!("vaultplay-{}", role.label())
+    } else {
+        slug
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RoomState {
+    Starting,
+    /// Sidecar up; waiting for the first peer (host) or for the
+    /// host to appear (guest).
+    WaitingForPeers,
+    Connected,
+    /// Running without TUN; direct-IP only, no discovery relay.
+    DegradedNoTun(String),
+    Failed(String),
+    Stopped,
+}
+
+impl RoomState {
+    pub fn label(&self) -> String {
+        match self {
+            RoomState::Starting => "starting".to_string(),
+            RoomState::WaitingForPeers => "waiting for peers".to_string(),
+            RoomState::Connected => "connected".to_string(),
+            RoomState::DegradedNoTun(reason) => format!("no-TUN fallback ({reason})"),
+            RoomState::Failed(reason) => format!("failed: {reason}"),
+            RoomState::Stopped => "stopped".to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RoomSnapshot {
+    pub state: RoomState,
+    pub role: RoomRole,
+    pub invite_code: String,
+    pub own_ipv4: Ipv4Addr,
+    pub host_ipv4: Ipv4Addr,
+    pub transport: RoomTransport,
+    pub peers: Vec<RoomPeer>,
+    pub reflector_stats: String,
+    pub log_tail: Vec<String>,
+}
+
+struct SessionInner {
+    state: RoomState,
+    peers: Vec<RoomPeer>,
+    reflector_stats: String,
+    logs: VecDeque<String>,
+}
+
+pub struct RoomSession {
+    config: RoomConfig,
+    own_ipv4: Ipv4Addr,
+    transport: RoomTransport,
+    inner: Arc<Mutex<SessionInner>>,
+    stop: Arc<AtomicBool>,
+    easytier_child: Mutex<Option<Child>>,
+    helper_child: Mutex<Option<Child>>,
+    helper_stdin: Mutex<Option<std::process::ChildStdin>>,
+    threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+const LOG_CAP: usize = 300;
+
+fn push_log(inner: &Arc<Mutex<SessionInner>>, secret: &str, line: String) {
+    if let Ok(mut inner) = inner.lock() {
+        inner.logs.push_back(redact_room_secret(&line, secret));
+        while inner.logs.len() > LOG_CAP {
+            inner.logs.pop_front();
+        }
+    }
+}
+
+fn free_loopback_port() -> u16 {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .and_then(|listener| listener.local_addr())
+        .map(|addr| addr.port())
+        .unwrap_or(15888)
+}
+
+fn random_guest_slot() -> u8 {
+    let mut byte = [0u8; 1];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut byte))
+        .is_err()
+    {
+        byte[0] = (std::process::id() % 251) as u8;
+    }
+    ROOM_GUEST_MIN + (byte[0] % (ROOM_GUEST_MAX - ROOM_GUEST_MIN + 1))
+}
+
+fn tun_interface_up() -> bool {
+    Path::new("/sys/class/net").join(ROOM_DEV_NAME).exists()
+}
+
+/// Start a room session: provision EasyTier if needed, spawn the
+/// sidecar and reflector, and supervise them on background
+/// threads. Returns once processes are spawned; readiness and
+/// peer state arrive through `snapshot()`.
+pub fn start_room(config: RoomConfig, progress: &mut dyn FnMut(&str)) -> Result<Arc<RoomSession>> {
+    let binaries = ensure_easytier(&config.base, progress)?;
+    let helper = find_room_helper();
+    let prerequisites = room_prerequisites(&config.base);
+    let (transport, degraded_reason) = if !config.prefer_tun {
+        (RoomTransport::NoTun, Some("no-TUN requested".to_string()))
+    } else if prerequisites.tun_capability {
+        (RoomTransport::Tun, None)
+    } else {
+        (
+            RoomTransport::NoTun,
+            Some(
+                "TUN permission not granted yet (one-time polkit grant); \
+                 direct-IP via SOCKS5/port-forward only"
+                    .to_string(),
+            ),
+        )
+    };
+    let own_ipv4 = match config.role {
+        RoomRole::Host => config.invite.host_ipv4,
+        RoomRole::Guest => room_ip(random_guest_slot()),
+    };
+    let rpc_port = free_loopback_port();
+    let rpc_portal = format!("127.0.0.1:{rpc_port}");
+    let port_forwards = if transport == RoomTransport::NoTun && config.role == RoomRole::Guest {
+        config
+            .invite
+            .discovery_ports
+            .iter()
+            .map(|port| format!("udp://127.0.0.1:{port}/{}:{port}", config.invite.host_ipv4))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let argv = easytier_command(
+        &binaries.core.to_string_lossy(),
+        &config.invite,
+        &EasytierOptions {
+            hostname: config.hostname.clone(),
+            ipv4: own_ipv4,
+            transport,
+            relays: config.relays.clone(),
+            rpc_portal: rpc_portal.clone(),
+            listeners: config.listeners.clone(),
+            port_forwards,
+            socks5_port: free_loopback_port(),
+        },
+    );
+    progress(&format!(
+        "Starting EasyTier room as {} at {own_ipv4} ({})…",
+        config.role.label(),
+        transport.label()
+    ));
+    let mut command = Command::new(&argv[0]);
+    command
+        .args(&argv[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in easytier_env(&config.invite) {
+        command.env(key, value);
+    }
+    // A stale ET_* in the parent environment must not override the
+    // room identity.
+    for key in [
+        "ET_NETWORK_NAME",
+        "ET_IPV4",
+        "ET_DHCP",
+        "ET_PEERS",
+        "ET_NO_TUN",
+    ] {
+        command.env_remove(key);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| ExecError::Message(format!("cannot start easytier-core {}: {e}", argv[0])))?;
+    let inner = Arc::new(Mutex::new(SessionInner {
+        state: RoomState::Starting,
+        peers: Vec::new(),
+        reflector_stats: String::new(),
+        logs: VecDeque::new(),
+    }));
+    let stop = Arc::new(AtomicBool::new(false));
+    let secret = config.invite.network_secret.clone();
+    let mut threads = Vec::new();
+    for stream in [
+        child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let inner = inner.clone();
+        let secret = secret.clone();
+        threads.push(std::thread::spawn(move || {
+            for line in BufReader::new(stream).lines().map_while(|l| l.ok()) {
+                push_log(&inner, &secret, format!("easytier: {line}"));
+            }
+        }));
+    }
+
+    let session = Arc::new(RoomSession {
+        own_ipv4,
+        transport,
+        inner: inner.clone(),
+        stop: stop.clone(),
+        easytier_child: Mutex::new(Some(child)),
+        helper_child: Mutex::new(None),
+        helper_stdin: Mutex::new(None),
+        threads: Mutex::new(Vec::new()),
+        config,
+    });
+    push_log(
+        &inner,
+        &secret,
+        format!(
+            "room {} as {} at {own_ipv4} via {} (easytier {} from {})",
+            session.config.invite.network_name,
+            session.config.role.label(),
+            transport.label(),
+            binaries.version,
+            binaries.source
+        ),
+    );
+    if let Some(reason) = &degraded_reason {
+        push_log(&inner, &secret, format!("room degraded: {reason}"));
+    }
+
+    // Reflector helper (TUN mode, or explicit bind-capture tests).
+    if transport == RoomTransport::Tun || session.config.capture_bind_fallback {
+        match helper {
+            Some(helper_path) => {
+                if let Err(e) = session.spawn_helper(&helper_path, &mut threads) {
+                    push_log(
+                        &inner,
+                        &secret,
+                        format!("reflector unavailable: {e}; direct-IP join still works"),
+                    );
+                }
+            }
+            None => push_log(
+                &inner,
+                &secret,
+                "reflector unavailable: vaultplay-room-helper not found; \
+                 direct-IP join still works"
+                    .to_string(),
+            ),
+        }
+    }
+
+    // Supervisor: peer polling, TUN verification, guest slot
+    // collision re-roll is handled by reporting; see snapshot.
+    {
+        let session = session.clone();
+        let cli = binaries.cli.clone();
+        threads.push(std::thread::spawn(move || {
+            session.supervise(&cli, &rpc_portal, degraded_reason)
+        }));
+    }
+    if let Ok(mut slot) = session.threads.lock() {
+        slot.extend(threads);
+    }
+    Ok(session)
+}
+
+impl RoomSession {
+    fn spawn_helper(
+        &self,
+        helper_path: &Path,
+        threads: &mut Vec<std::thread::JoinHandle<()>>,
+    ) -> Result<()> {
+        let control_bind = self.config.control_bind.unwrap_or(self.own_ipv4);
+        let capture = if self.config.capture_bind_fallback {
+            "bind"
+        } else {
+            "packet"
+        };
+        let initial_peers: Vec<serde_json::Value> =
+            match (self.config.role, self.config.peer_control) {
+                (_, Some(peer)) => vec![serde_json::json!({
+                    "room": self.config.invite.host_ipv4.to_string(),
+                    "control": peer.to_string(),
+                })],
+                (RoomRole::Guest, None) => vec![serde_json::json!({
+                    "room": self.config.invite.host_ipv4.to_string(),
+                    "control": format!(
+                        "{}:{}",
+                        self.config.invite.host_ipv4, self.config.control_port
+                    ),
+                })],
+                (RoomRole::Host, None) => Vec::new(),
+            };
+        let config_json = serde_json::json!({
+            "secret": self.config.invite.network_secret,
+            "own_ipv4": self.own_ipv4.to_string(),
+            "control_bind": control_bind.to_string(),
+            "control_port": self.config.control_port,
+            "discovery_ports": self.config.invite.discovery_ports,
+            "peers": initial_peers,
+            "capture": capture,
+            "reinject_bind": control_bind.to_string(),
+        });
+        let mut child = Command::new(helper_path)
+            .arg("reflect")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                ExecError::Message(format!(
+                    "cannot start vaultplay-room-helper {}: {e}",
+                    helper_path.display()
+                ))
+            })?;
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        writeln!(stdin, "{config_json}")
+            .map_err(|e| ExecError::Message(format!("cannot configure reflector: {e}")))?;
+        let secret = self.config.invite.network_secret.clone();
+        for stream in [
+            child
+                .stdout
+                .take()
+                .map(|s| Box::new(s) as Box<dyn Read + Send>),
+            child
+                .stderr
+                .take()
+                .map(|s| Box::new(s) as Box<dyn Read + Send>),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let inner = self.inner.clone();
+            let secret = secret.clone();
+            threads.push(std::thread::spawn(move || {
+                for line in BufReader::new(stream).lines().map_while(|l| l.ok()) {
+                    if let Some(stats) = line.strip_prefix("STATS ") {
+                        if let Ok(mut inner) = inner.lock() {
+                            inner.reflector_stats = stats.to_string();
+                        }
+                    } else {
+                        push_log(&inner, &secret, line);
+                    }
+                }
+            }));
+        }
+        if let Ok(mut slot) = self.helper_stdin.lock() {
+            *slot = Some(stdin);
+        }
+        if let Ok(mut slot) = self.helper_child.lock() {
+            *slot = Some(child);
+        }
+        Ok(())
+    }
+
+    fn supervise(&self, cli: &Path, rpc_portal: &str, degraded_reason: Option<String>) {
+        let started = Instant::now();
+        let mut tun_checked = false;
+        while !self.stop.load(Ordering::Relaxed) {
+            // Sidecar death is a session failure, not a silent hang.
+            if let Ok(mut slot) = self.easytier_child.lock() {
+                if let Some(child) = slot.as_mut() {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            if let Ok(mut inner) = self.inner.lock() {
+                                inner.state = RoomState::Failed(format!(
+                                    "easytier-core exited with {status}; see room log"
+                                ));
+                            }
+                            return;
+                        }
+                        Ok(None) => {}
+                        Err(_) => {}
+                    }
+                }
+            }
+            if self.transport == RoomTransport::Tun
+                && !tun_checked
+                && started.elapsed() > Duration::from_secs(5)
+            {
+                tun_checked = true;
+                if !tun_interface_up() {
+                    push_log(
+                        &self.inner,
+                        &self.config.invite.network_secret,
+                        format!(
+                            "warning: TUN interface {ROOM_DEV_NAME} not present \
+                             after 5s; room traffic may not route"
+                        ),
+                    );
+                }
+            }
+            match query_peers(cli, rpc_portal) {
+                Ok(peers) => {
+                    // Shared/relay nodes also appear in the peer
+                    // list (no room address); only room-subnet
+                    // peers count as players.
+                    let remote: Vec<&RoomPeer> = peers
+                        .iter()
+                        .filter(|peer| {
+                            !peer.is_local()
+                                && peer.ipv4.map(vaultplay_core::is_room_ip).unwrap_or(false)
+                        })
+                        .collect();
+                    // Guest slot collision: another peer already
+                    // holds our address. Report it; the UI/CLI
+                    // restarts the session to re-roll.
+                    let collision = remote.iter().any(|peer| peer.ipv4 == Some(self.own_ipv4));
+                    if let Ok(mut inner) = self.inner.lock() {
+                        inner.peers = peers.clone();
+                        inner.state = if collision {
+                            RoomState::Failed(format!(
+                                "room address {} is already used by another \
+                                 peer; close and rejoin to take a new slot",
+                                self.own_ipv4
+                            ))
+                        } else if let Some(reason) = &degraded_reason {
+                            RoomState::DegradedNoTun(reason.clone())
+                        } else if remote.is_empty() {
+                            RoomState::WaitingForPeers
+                        } else {
+                            RoomState::Connected
+                        };
+                    }
+                    self.feed_reflector_peers(&peers);
+                }
+                Err(e) => {
+                    if started.elapsed() > Duration::from_secs(10) {
+                        if let Ok(mut inner) = self.inner.lock() {
+                            if inner.state == RoomState::Starting {
+                                inner.state = RoomState::Failed(format!(
+                                    "easytier-core not answering status queries: {e}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            for _ in 0..20 {
+                if self.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    fn feed_reflector_peers(&self, peers: &[RoomPeer]) {
+        let addrs: Vec<serde_json::Value> = peers
+            .iter()
+            .filter(|peer| !peer.is_local())
+            .filter_map(|peer| peer.ipv4)
+            .filter(|ip| vaultplay_core::is_room_ip(*ip))
+            .map(|ip| {
+                serde_json::json!({
+                    "room": ip.to_string(),
+                    "control": format!("{ip}:{}", self.config.control_port),
+                })
+            })
+            .collect();
+        if addrs.is_empty() {
+            return;
+        }
+        if let Ok(mut slot) = self.helper_stdin.lock() {
+            if let Some(stdin) = slot.as_mut() {
+                let update = serde_json::json!({ "peers": addrs });
+                let _ = writeln!(stdin, "{update}");
+                let _ = stdin.flush();
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> RoomSnapshot {
+        let inner = self.inner.lock().expect("room inner");
+        RoomSnapshot {
+            state: inner.state.clone(),
+            role: self.config.role,
+            invite_code: self.config.invite.code(),
+            own_ipv4: self.own_ipv4,
+            host_ipv4: self.config.invite.host_ipv4,
+            transport: self.transport,
+            peers: inner.peers.clone(),
+            reflector_stats: inner.reflector_stats.clone(),
+            log_tail: inner.logs.iter().cloned().collect(),
+        }
+    }
+
+    /// Close the room: stop the reflector and the sidecar. The
+    /// invite secret dies with the session.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut slot) = self.helper_stdin.lock() {
+            if let Some(mut stdin) = slot.take() {
+                let _ = writeln!(stdin, "{{\"quit\":true}}");
+                let _ = stdin.flush();
+            }
+        }
+        for slot in [&self.helper_child, &self.easytier_child] {
+            if let Ok(mut slot) = slot.lock() {
+                if let Some(mut child) = slot.take() {
+                    terminate(&mut child);
+                }
+            }
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.state = RoomState::Stopped;
+        }
+    }
+}
+
+impl Drop for RoomSession {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_stop_signal(_signal: libc::c_int) {
+    SIGNAL_STOP.store(true, Ordering::Relaxed);
+}
+
+/// Install SIGINT/SIGTERM handlers that flip a flag the caller
+/// polls, so a foreground room (CLI) stops its sidecars instead
+/// of orphaning them. Returns the flag.
+pub fn install_stop_signal_handler() -> &'static AtomicBool {
+    unsafe {
+        let handler = on_stop_signal as extern "C" fn(libc::c_int);
+        libc::signal(libc::SIGINT, handler as usize);
+        libc::signal(libc::SIGTERM, handler as usize);
+    }
+    &SIGNAL_STOP
+}
+
+fn terminate(child: &mut Child) {
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+        }
+    }
+}
+
+fn query_peers(cli: &Path, rpc_portal: &str) -> Result<Vec<RoomPeer>> {
+    let output = Command::new(cli)
+        .args(["-p", rpc_portal, "-o", "json", "peer", "list"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| ExecError::Message(format!("cannot run easytier-cli: {e}")))?;
+    if !output.status.success() {
+        return err(format!(
+            "easytier-cli peer list failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(parse_peer_list(&String::from_utf8_lossy(&output.stdout))?)
+}
+
+/// Doctor detail for rooms, without side effects.
+pub fn room_doctor_detail(base: &Path) -> (bool, String, &'static str) {
+    let prerequisites = room_prerequisites(base);
+    match (&prerequisites.easytier, &prerequisites.helper) {
+        (Some(binaries), Some(_)) => {
+            let caps = match (
+                prerequisites.tun_capability,
+                prerequisites.capture_capability,
+            ) {
+                (true, true) => "TUN + broadcast capture granted",
+                (true, false) => "TUN granted, broadcast capture not granted",
+                (false, true) => "broadcast capture granted, TUN not granted",
+                (false, false) => "one-time permission not granted yet",
+            };
+            (
+                true,
+                format!(
+                    "EasyTier {} ({}) at {}; {caps}",
+                    binaries.version,
+                    binaries.source,
+                    binaries.core.display()
+                ),
+                "",
+            )
+        }
+        (Some(binaries), None) => (
+            false,
+            format!(
+                "EasyTier {} present but vaultplay-room-helper is missing; \
+                 broadcast discovery relay unavailable",
+                binaries.version
+            ),
+            "reinstall VaultPlay so vaultplay-room-helper sits next to the binary",
+        ),
+        (None, _) => (
+            true,
+            format!(
+                "EasyTier {EASYTIER_VERSION} will be downloaded (pinned, \
+                 SHA-256 verified) on first Open to world"
+            ),
+            "",
+        ),
+    }
+}
+
+pub fn room_control_addr(ip: Ipv4Addr) -> SocketAddrV4 {
+    SocketAddrV4::new(ip, REFLECTOR_PORT)
+}
+
+pub const ROOM_HOST: Ipv4Addr = ROOM_HOST_IP;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_release_table_is_well_formed() {
+        for (arch, url, sha) in EASYTIER_RELEASES {
+            assert!(url.starts_with("https://github.com/EasyTier/EasyTier/releases/download/"));
+            assert!(url.contains(EASYTIER_VERSION), "{arch}");
+            assert_eq!(sha.len(), 64);
+            assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+    }
+
+    #[test]
+    fn guest_slot_in_range() {
+        for _ in 0..100 {
+            let slot = random_guest_slot();
+            assert!((ROOM_GUEST_MIN..=ROOM_GUEST_MAX).contains(&slot));
+        }
+    }
+}

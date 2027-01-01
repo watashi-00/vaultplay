@@ -63,6 +63,46 @@ export struct CandidateItem {
     selected: bool,
 }
 
+export struct InputDeviceItem {
+    id: string,
+    name: string,
+    kind: string,
+    detail: string,
+    assigned-instance: int,
+    selected: bool,
+    connected: bool,
+}
+
+export struct InstanceSlotItem {
+    index: int,
+    label: string,
+    profile: string,
+    devices: string,
+    selected: bool,
+    empty: bool,
+    remote: bool,
+}
+
+export struct InstanceSlotRow {
+    slots: [InstanceSlotItem],
+}
+
+export struct LayoutPresetItem {
+    label: string,
+    cols: int,
+    rows: int,
+    selected: bool,
+}
+
+// Changelog Markdown, pre-split in Rust: kind 0 = StyledText body
+// (paragraphs/lists/inline code), 1..6 = heading level, 7 = fenced
+// code, 8 = thematic break.
+export struct ChangelogBlockItem {
+    kind: int,
+    text: string,
+    body: styled-text,
+}
+
 // Flat button with visible keyboard focus. Used for every action so Tab
 // reaches primaries and Enter/Space always work.
 component Btn inherits FocusScope {
@@ -936,7 +976,7 @@ export component AppWindow inherits Window {
 
     // --- state pushed from Rust ---
     in property <string> version: "";
-    in property <int> page: 0; // 0 library, 1 detail, 2 settings
+    in property <int> page: 0; // 0 library, 1 detail, 2 settings, 3 multiplayer
     in property <string> banner: "";
     in property <bool> banner-error: true;
     in property <int> banner-more: 0;
@@ -982,6 +1022,7 @@ export component AppWindow inherits Window {
     in property <string> d-hint: "";
     in property <bool> d-can-clear: false;
     in property <bool> d-running: false;
+    in property <bool> d-is-setup: false;
     in property <bool> d-removing: false;
     in property <bool> busy: false;
     in property <bool> stopping: false;
@@ -998,6 +1039,8 @@ export component AppWindow inherits Window {
     in-out property <int> sb-profile-index: 0;
     in-out property <int> sb-category-index: 0;
     in property <bool> sb-net: false;
+    in property <string> sb-network-mode: "lan";
+    in property <string> sb-room-invite: "";
     in property <bool> sb-write: false;
     in-out property <string> sb-cpu: "";
     in-out property <string> sb-mem: "";
@@ -1005,7 +1048,45 @@ export component AppWindow inherits Window {
     in property <string> sb-cpu-error: "";
     in property <string> sb-mem-error: "";
     in property <bool> sb-saved: false;
+    in-out property <string> sb-launch-args: "";
+    in-out property <string> sb-install-args: "";
+    in property <string> sb-args-error: "";
+    // per-game graphics compatibility
+    in-out property <int> sb-renderer-index: 0;
+    in-out property <int> sb-window-index: 0;
+    in-out property <string> sb-window-resolution: "1280x720";
+    in-out property <int> sb-gpu-index: 0;
+    in property <[string]> sb-gpu-names;
+    in-out property <int> sb-proton-index: 0;
+    in property <[string]> sb-proton-names;
+    in-out property <string> sb-frame-rate: "0";
+    in property <string> sb-compat-error: "";
     // Max CPU/RAM this computer can offer, shown on the Use max buttons.
+    // multiplayer page
+    in property <[string]> mp-game-names;
+    in-out property <int> mp-game-index: 0;
+    in property <bool> mp-has-game: false;
+    in property <string> mp-game-name: "";
+    in property <string> mp-game-status: "";
+    in property <int> mp-instances: 1;
+    in property <int> mp-layout-cols: 1;
+    in property <int> mp-layout-rows: 1;
+    in property <string> mp-layout-label: "1 x 1";
+    in property <bool> mp-net: false;
+    in property <string> mp-network-mode: "lan";
+    in property <string> mp-room-invite: "";
+    in property <string> mp-room-status: "";
+    in property <bool> mp-room-active: false;
+    in property <bool> mp-invite-copied: false;
+    in property <string> mp-selected-device: "";
+    in property <int> mp-device-count: 0;
+    in property <[InputDeviceItem]> mp-devices;
+    in property <[InstanceSlotRow]> mp-slot-rows;
+    in property <[LayoutPresetItem]> mp-layouts;
+    in property <bool> mp-popup-open: false;
+    in-out property <string> gs-invite: "";
+    in-out property <int> gs-join-mode: 0;
+    in property <string> gs-join-status: "";
     in property <string> host-cpu-max: "";
     in property <string> host-mem-max: "";
 
@@ -1020,6 +1101,16 @@ export component AppWindow inherits Window {
     in property <bool> steam-covers: false;
     in property <[DoctorItem]> doctor;
     in property <bool> doctor-loading: false;
+    in property <bool> update-checks: false;
+    in property <bool> update-loading: false;
+    in property <bool> update-available: false;
+    in property <string> update-status: "";
+    in property <string> proton-path: "";
+    in property <bool> proton-loading: false;
+    in property <bool> proton-found: false;
+    in property <string> proton-status: "";
+    in property <bool> import-loading: false;
+    in property <[ChangelogBlockItem]> changelog-blocks;
 
     // dialog overlay; kind 0 = none. 1 add, 2 new profile, 3 rename,
     // 4 delete profile, 5 manage profile, 6 remove game, 7 network on,
@@ -1042,6 +1133,7 @@ export component AppWindow inherits Window {
     in property <string> dlg-info: "";
     in property <bool> dlg-info-warn: false;
     in property <[CandidateItem]> candidates;
+    in property <[CandidateItem]> import-items;
     in property <string> menu-profile-name: "";
 
     // --- callbacks into Rust ---
@@ -1075,11 +1167,39 @@ export component AppWindow inherits Window {
     callback sb-profile-changed(int);
     callback sb-category-changed(int);
     callback sb-net-toggled(bool);
+    callback sb-open-to-world();
+    callback sb-close-room();
+    callback sb-copy-invite();
+    callback sb-room-grant();
+    callback mp-game-changed(int);
+    callback mp-refresh-devices();
+    callback mp-instances-delta(int);
+    callback mp-layout-selected(int, int);
+    callback mp-device-clicked(string);
+    callback mp-device-unassign(string);
+    callback mp-slot-clicked(int);
+    callback mp-slot-clear(int);
+    callback mp-input-dropped(int, string);
+    callback mp-instance-dropped(int, string);
+    callback mp-open-game();
+    callback mp-configure();
+    callback mp-popup-close();
+    callback mp-slot-remote(int);
+    callback gs-join(string, int);
+    pure callback mp-string-to-transfer(string) -> data-transfer;
+    pure callback mp-can-drop(data-transfer) -> bool;
+    pure callback mp-transfer-to-string(data-transfer) -> string;
     callback sb-write-toggled(bool);
     callback sb-limits-edited(string, string);
     callback sb-limits-commit(string, string);
     callback sb-cpu-max();
     callback sb-mem-max();
+    callback sb-args-edited(string, string);
+    callback sb-args-commit(string, string);
+    callback sb-compat-changed(int, int, int);
+    callback sb-compat-text-commit(string, string);
+    callback sb-proton-changed(int);
+    callback sb-legacy-preset();
     callback set-net-toggled(bool);
     callback steam-toggled(bool);
     callback set-limits-edited(string, string);
@@ -1088,6 +1208,17 @@ export component AppWindow inherits Window {
     callback set-mem-max();
     callback doctor-refresh();
     callback doctor-clicked();
+    callback changelog-clicked();
+    callback update-toggled(bool);
+    callback update-check();
+    callback open-release();
+    callback proton-setup-clicked();
+    callback proton-install();
+    callback proton-choose();
+    callback proton-clear();
+    callback import-folder();
+    callback import-steam();
+    callback import-item-toggled(int);
     callback open-url(string);
     callback dialog-confirm();
     callback dialog-cancel();
@@ -1197,6 +1328,12 @@ export component AppWindow inherits Window {
                         icon: @image-url("../assets/library.svg");
                         selected: root.page == 0 || root.page == 1;
                         clicked => { root.nav(0); }
+                    }
+                    NavItem {
+                        text: "Game Servers";
+                        icon: @image-url("../assets/gamepad.svg");
+                        selected: root.page == 3;
+                        clicked => { root.nav(3); }
                     }
                     NavItem {
                         text: "Settings";
@@ -1448,6 +1585,7 @@ export component AppWindow inherits Window {
                                 }
                                 HorizontalLayout {
                                     alignment: center;
+                                    spacing: 10px;
                                     Btn {
                                         text: "Add a game";
                                         has-icon: true;
@@ -1455,6 +1593,23 @@ export component AppWindow inherits Window {
                                         primary: true;
                                         width: 160px;
                                         clicked => { root.add-clicked(); }
+                                    }
+                                    Btn {
+                                        text: root.import-loading ? "Scanning…" : "Import folder";
+                                        width: 150px;
+                                        btn-enabled: !root.import-loading;
+                                        clicked => { root.import-folder(); }
+                                    }
+                                    Btn {
+                                        text: "Import Steam";
+                                        width: 150px;
+                                        btn-enabled: !root.import-loading;
+                                        clicked => { root.import-steam(); }
+                                    }
+                                    if !root.proton-found: Btn {
+                                        text: "Set up Proton";
+                                        width: 150px;
+                                        clicked => { root.proton-setup-clicked(); }
                                     }
                                 }
                                 Text {
@@ -1529,6 +1684,7 @@ export component AppWindow inherits Window {
                                 }
                                 HorizontalLayout {
                                     alignment: center;
+                                    spacing: 10px;
                                     Btn {
                                         text: "Add a game";
                                         has-icon: true;
@@ -1898,14 +2054,28 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                     }
-                                    ToggleRow {
-                                        label: "Network access";
-                                        hint: root.busy
-                                            ? "Changes apply from the next run. On: shares the host network, including localhost and your LAN."
-                                            : "Off: no network namespace. On: shares the host network, including localhost and your LAN.";
-                                        checked: root.sb-net;
-                                        row-enabled: !root.d-removing;
-                                        toggled(v) => { root.sb-net-toggled(v); }
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        VerticalLayout {
+                                            spacing: 4px;
+                                            horizontal-stretch: 1;
+                                            FieldLabel { text: "Multiplayer"; }
+                                            Text {
+                                                text: "Instances, screen layout and input devices are configured in this game's Multiplayer popup. Sessions are found and hosted under Game Servers.";
+                                                color: Theme.muted;
+                                                font-size: 12px;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                        Btn {
+                                            text: "Configure";
+                                            width: 130px;
+                                            height: 38px;
+                                            btn-enabled: !root.d-removing;
+                                            tooltip: "Configure multiplayer for this game";
+                                            a11y-label: "Configure multiplayer";
+                                            clicked => { root.mp-configure(); }
+                                        }
                                     }
                                     ToggleRow {
                                         label: "Write to game folder";
@@ -2030,6 +2200,209 @@ export component AppWindow inherits Window {
                                 }
                             }
 
+
+                            // launch options
+                            Rectangle {
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                border-radius: 10px;
+                                VerticalLayout {
+                                    padding: 18px;
+                                    spacing: 12px;
+                                    SectionTitle { text: "Launch options"; }
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        FieldLabel { text: "Launch arguments"; }
+                                        LineEdit {
+                                            height: 38px;
+                                            enabled: !root.d-removing;
+                                            text <=> root.sb-launch-args;
+                                            placeholder-text: "-windowed \"My Mod\"";
+                                            accessible-label: "Launch arguments";
+                                            edited(t) => { root.sb-args-edited(t, root.sb-install-args); }
+                                            accepted(t) => { root.sb-args-commit(t, root.sb-install-args); }
+                                            changed has-focus => {
+                                                if (!self.has-focus) {
+                                                    root.sb-args-commit(root.sb-launch-args, root.sb-install-args);
+                                                }
+                                            }
+                                        }
+                                        Text {
+                                            text: "Passed as separate arguments to the game. Quote arguments containing spaces.";
+                                            color: Theme.muted;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    if root.d-is-setup: VerticalLayout {
+                                        spacing: 6px;
+                                        FieldLabel { text: "Install arguments"; }
+                                        LineEdit {
+                                            height: 38px;
+                                            enabled: !root.d-removing;
+                                            text <=> root.sb-install-args;
+                                            placeholder-text: "/quiet";
+                                            accessible-label: "Install arguments";
+                                            edited(t) => { root.sb-args-edited(root.sb-launch-args, t); }
+                                            accepted(t) => { root.sb-args-commit(root.sb-launch-args, t); }
+                                            changed has-focus => {
+                                                if (!self.has-focus) {
+                                                    root.sb-args-commit(root.sb-launch-args, root.sb-install-args);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if root.sb-args-error != "": Text {
+                                        text: root.sb-args-error;
+                                        color: Theme.danger;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            // graphics compatibility
+                            Rectangle {
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                border-radius: 10px;
+                                VerticalLayout {
+                                    padding: 18px;
+                                    spacing: 12px;
+                                    SectionTitle { text: "Compatibility"; }
+                                    Text {
+                                        text: "Old game loads, then black-screens or page-faults? Apply the legacy preset, then try another Proton build or WineD3D. Integrated GPU can dodge a broken discrete Vulkan driver.";
+                                        color: Theme.muted;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 16px;
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            horizontal-stretch: 1;
+                                            FieldLabel { text: "Renderer"; }
+                                            ComboBox {
+                                                height: 38px;
+                                                enabled: !root.d-removing;
+                                                model: ["Auto (Proton default)", "DXVK (Vulkan)", "WineD3D (OpenGL fallback)"];
+                                                current-index <=> root.sb-renderer-index;
+                                                accessible-label: "Graphics renderer";
+                                                selected(value) => {
+                                                    root.sb-compat-changed(self.current-index, root.sb-window-index, root.sb-gpu-index);
+                                                }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            horizontal-stretch: 1;
+                                            FieldLabel { text: "Window"; }
+                                            ComboBox {
+                                                height: 38px;
+                                                enabled: !root.d-removing;
+                                                model: ["Game default", "Virtual desktop window"];
+                                                current-index <=> root.sb-window-index;
+                                                accessible-label: "Window mode";
+                                                selected(value) => {
+                                                    root.sb-compat-changed(root.sb-renderer-index, self.current-index, root.sb-gpu-index);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 16px;
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            horizontal-stretch: 1;
+                                            FieldLabel { text: "Virtual desktop resolution"; }
+                                            LineEdit {
+                                                height: 38px;
+                                                enabled: !root.d-removing && root.sb-window-index == 1;
+                                                text <=> root.sb-window-resolution;
+                                                placeholder-text: "1280x720";
+                                                accessible-label: "Virtual desktop resolution";
+                                                accepted(t) => { root.sb-compat-text-commit(t, root.sb-frame-rate); }
+                                                changed has-focus => {
+                                                    if (!self.has-focus) {
+                                                        root.sb-compat-text-commit(root.sb-window-resolution, root.sb-frame-rate);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            horizontal-stretch: 1;
+                                            FieldLabel { text: "GPU (Vulkan/OpenGL)"; }
+                                            ComboBox {
+                                                height: 38px;
+                                                enabled: !root.d-removing;
+                                                model: root.sb-gpu-names;
+                                                current-index <=> root.sb-gpu-index;
+                                                accessible-label: "GPU preference";
+                                                selected(value) => {
+                                                    root.sb-compat-changed(root.sb-renderer-index, root.sb-window-index, self.current-index);
+                                                }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            horizontal-stretch: 1;
+                                            FieldLabel { text: "DXVK frame cap (0 = off)"; }
+                                            LineEdit {
+                                                height: 38px;
+                                                enabled: !root.d-removing && root.sb-renderer-index != 2;
+                                                text <=> root.sb-frame-rate;
+                                                placeholder-text: "60";
+                                                accessible-label: "DXVK frame rate limit";
+                                                accepted(t) => { root.sb-compat-text-commit(root.sb-window-resolution, t); }
+                                                changed has-focus => {
+                                                    if (!self.has-focus) {
+                                                        root.sb-compat-text-commit(root.sb-window-resolution, root.sb-frame-rate);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 16px;
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            horizontal-stretch: 1;
+                                            FieldLabel { text: "Proton build (this game)"; }
+                                            ComboBox {
+                                                height: 38px;
+                                                enabled: !root.d-removing;
+                                                model: root.sb-proton-names;
+                                                current-index <=> root.sb-proton-index;
+                                                accessible-label: "Proton build for this game";
+                                                selected(value) => {
+                                                    root.sb-proton-changed(self.current-index);
+                                                }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            horizontal-stretch: 1;
+                                            FieldLabel { text: "Legacy Direct3D preset"; }
+                                            Btn {
+                                                text: "DXVK + 1024x768 desktop + integrated GPU + 30 FPS";
+                                                height: 38px;
+                                                enabled: !root.d-removing;
+                                                clicked => { root.sb-legacy-preset(); }
+                                            }
+                                        }
+                                    }
+                                    if root.sb-compat-error != "": Text {
+                                        text: root.sb-compat-error;
+                                        color: Theme.danger;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
                             // execution log
                             Rectangle {
                                 background: Theme.surface;
@@ -2097,6 +2470,264 @@ export component AppWindow inherits Window {
                         }
                     }
 
+                    }
+
+                    // ================= Game Servers =================
+                    if root.page == 3: ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            width: parent.visible-width;
+                            padding: 24px;
+                            spacing: 16px;
+
+                            HorizontalLayout {
+                                spacing: 12px;
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    horizontal-stretch: 1;
+                                    SectionTitle { text: "Game Servers"; }
+                                    Text {
+                                        text: "Find a session by invite, choose how you enter, or host one. Instance and input configuration lives in each game's Multiplayer popup.";
+                                        color: Theme.muted;
+                                        font-size: 13px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                Btn {
+                                    text: "Configure input";
+                                    width: 160px;
+                                    height: 38px;
+                                    tooltip: "Open the Multiplayer popup for this game";
+                                    clicked => { root.mp-configure(); }
+                                }
+                                Btn {
+                                    text: "Refresh devices";
+                                    width: 150px;
+                                    height: 38px;
+                                    tooltip: "Detect connected keyboards, mice and controllers again";
+                                    clicked => { root.mp-refresh-devices(); }
+                                }
+                            }
+
+                            if !root.mp-has-game: Rectangle {
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                border-radius: 10px;
+                                VerticalLayout {
+                                    padding: 28px;
+                                    spacing: 8px;
+                                    alignment: center;
+                                    Text {
+                                        text: "Add a game first";
+                                        color: Theme.text;
+                                        font-size: 18px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                    }
+                                    Text {
+                                        text: "Add a game to host or join a session with it.";
+                                        color: Theme.muted;
+                                        font-size: 13px;
+                                        horizontal-alignment: center;
+                                    }
+                                }
+                            }
+
+                            if root.mp-has-game: VerticalLayout {
+                                spacing: 16px;
+
+                                Rectangle {
+                                    background: Theme.surface;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    border-radius: 10px;
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 12px;
+                                        HorizontalLayout {
+                                            spacing: 12px;
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                horizontal-stretch: 1;
+                                                FieldLabel { text: "Game"; }
+                                                ComboBox {
+                                                    height: 38px;
+                                                    model: root.mp-game-names;
+                                                    current-index <=> root.mp-game-index;
+                                                    accessible-label: "Game server game";
+                                                    selected(value) => {
+                                                        root.mp-game-changed(self.current-index);
+                                                    }
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                width: 190px;
+                                                FieldLabel { text: "Status"; }
+                                                Text {
+                                                    text: root.mp-game-status;
+                                                    color: Theme.muted;
+                                                    font-size: 13px;
+                                                    height: 38px;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                FieldLabel { text: "Game page"; }
+                                                Btn {
+                                                    text: "Open";
+                                                    width: 96px;
+                                                    height: 38px;
+                                                    clicked => { root.mp-open-game(); }
+                                                }
+                                            }
+                                        }
+                                        ToggleRow {
+                                            label: "LAN multiplayer";
+                                            hint: "On: localhost and LAN broadcast discovery work, and the host network is shared. Off: fully isolated. Open to world adds an invite-only VPN room on top of LAN.";
+                                            checked: root.mp-net;
+                                            toggled(v) => { root.sb-net-toggled(v); }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 12px;
+                                            VerticalLayout {
+                                                spacing: 4px;
+                                                horizontal-stretch: 1;
+                                                FieldLabel { text: "Open to world (VPN room)"; }
+                                                Text {
+                                                    text: root.mp-room-invite == "" ? "Create an invite-only EasyTier room. Guests join with the code from their own VaultPlay; LAN broadcast discovery is relayed inside the room. First use downloads the pinned EasyTier release; Grant permission is a one-time system prompt for the TUN device and broadcast capture." : root.mp-room-invite;
+                                                    color: Theme.muted;
+                                                    font-size: 12px;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                            if !root.mp-room-active: Btn {
+                                                text: "Open to world";
+                                                width: 150px;
+                                                height: 38px;
+                                                tooltip: "Create an invite-only VPN room for this game";
+                                                a11y-label: "Open to world";
+                                                clicked => { root.sb-open-to-world(); }
+                                            }
+                                            if root.mp-room-active: Btn {
+                                                text: root.mp-invite-copied ? "Copied!" : "Copy invite";
+                                                width: 150px;
+                                                height: 38px;
+                                                primary: true;
+                                                tooltip: "Copy the room invite code to the clipboard";
+                                                a11y-label: "Copy invite";
+                                                clicked => { root.sb-copy-invite(); }
+                                            }
+                                            if root.mp-room-active: Btn {
+                                                text: "Close room";
+                                                width: 130px;
+                                                height: 38px;
+                                                tooltip: "Stop the room sidecars; the invite code stops working";
+                                                a11y-label: "Close room";
+                                                clicked => { root.sb-close-room(); }
+                                            }
+                                            if !root.mp-room-active: Btn {
+                                                text: "Grant permission";
+                                                width: 170px;
+                                                height: 38px;
+                                                tooltip: "One-time system prompt: TUN device and broadcast capture for rooms";
+                                                a11y-label: "Grant room permission";
+                                                clicked => { root.sb-room-grant(); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if root.mp-room-status != "": Text {
+                                    text: root.mp-room-status;
+                                    color: Theme.warn;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+
+                                // Join a session by invite.
+                                Rectangle {
+                                    background: Theme.surface;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    border-radius: 10px;
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 12px;
+                                        alignment: start;
+                                        SectionTitle { text: "Join a game server"; }
+                                        Text {
+                                            text: "Paste the host's invite code and choose how you enter the session.";
+                                            color: Theme.muted;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 12px;
+                                            LineEdit {
+                                                height: 38px;
+                                                horizontal-stretch: 1;
+                                                text <=> root.gs-invite;
+                                                placeholder-text: "vaultplay://room/...";
+                                                accessible-label: "Room invite code";
+                                            }
+                                            ComboBox {
+                                                height: 38px;
+                                                width: 280px;
+                                                model: ["My own local instance", "Instance ceded by the host"];
+                                                current-index <=> root.gs-join-mode;
+                                                accessible-label: "How you enter the session";
+                                            }
+                                            Btn {
+                                                text: "Join";
+                                                width: 110px;
+                                                height: 38px;
+                                                clicked => { root.gs-join(root.gs-invite, root.gs-join-mode); }
+                                            }
+                                        }
+                                        Text {
+                                            text: root.gs-join-mode == 1 ? "The host runs your instance and streams it to you; your input goes to that instance. No local input mapping." : "The game runs on this computer and joins the room LAN. Configure instances and input in the game's Multiplayer popup.";
+                                            color: Theme.faint;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                        if root.gs-join-status != "": Text {
+                                            text: root.gs-join-status;
+                                            color: Theme.warn;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                                Rectangle {
+                                    background: Theme.surface;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    border-radius: 10px;
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 8px;
+                                        alignment: start;
+                                        SectionTitle { text: "Host a game server"; }
+                                        Text {
+                                            text: "LAN is on by default: localhost and LAN discovery work with no setup. Open to world creates an invite-only room above. To let a guest play on an instance running here, open the game's Multiplayer popup and cede an instance to the person you select; that instance then takes input only from their session.";
+                                            color: Theme.muted;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                        Btn {
+                                            text: "Configure instances and input";
+                                            width: 280px;
+                                            height: 38px;
+                                            clicked => { root.mp-configure(); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     // ================= Settings =================
@@ -2349,6 +2980,136 @@ export component AppWindow inherits Window {
                                 }
                             }
 
+
+                            Rectangle {
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                border-radius: 10px;
+                                VerticalLayout {
+                                    padding: 18px;
+                                    spacing: 12px;
+                                    SectionTitle { text: "Proton"; }
+                                    Text {
+                                        text: root.proton-path != ""
+                                            ? "Using chosen Proton: " + root.proton-path
+                                            : root.proton-found
+                                                ? "Proton was found automatically."
+                                                : "No Proton build was found yet.";
+                                        color: Theme.muted;
+                                        font-size: 13px;
+                                        wrap: word-wrap;
+                                    }
+                                    if root.proton-status != "": Text {
+                                        text: root.proton-status;
+                                        color: Theme.muted;
+                                        font-size: 13px;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Btn {
+                                            text: root.proton-loading ? "Installing Proton…" : "Download UMU-Proton";
+                                            primary: !root.proton-found;
+                                            width: 210px;
+                                            btn-enabled: !root.proton-loading;
+                                            clicked => { root.proton-install(); }
+                                        }
+                                        Btn {
+                                            text: "Choose folder…";
+                                            width: 160px;
+                                            btn-enabled: !root.proton-loading;
+                                            clicked => { root.proton-choose(); }
+                                        }
+                                        if root.proton-path != "": Btn {
+                                            text: "Use auto-discovery";
+                                            width: 190px;
+                                            clicked => { root.proton-clear(); }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                border-radius: 10px;
+                                VerticalLayout {
+                                    padding: 18px;
+                                    spacing: 12px;
+                                    SectionTitle { text: "Import games"; }
+                                    Text {
+                                        text: "Scan a folder such as ~/mygames, or installed Steam games. You choose what to add; nothing runs during import.";
+                                        color: Theme.muted;
+                                        font-size: 13px;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Btn {
+                                            text: root.import-loading ? "Scanning…" : "Import from folder…";
+                                            width: 200px;
+                                            btn-enabled: !root.import-loading;
+                                            clicked => { root.import-folder(); }
+                                        }
+                                        Btn {
+                                            text: "Import Steam games";
+                                            width: 200px;
+                                            btn-enabled: !root.import-loading;
+                                            clicked => { root.import-steam(); }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                border-radius: 10px;
+                                VerticalLayout {
+                                    padding: 18px;
+                                    spacing: 12px;
+                                    SectionTitle { text: "Updates"; }
+                                    ToggleRow {
+                                        label: "Check for VaultPlay updates at startup";
+                                        hint: "Off by default. When on, VaultPlay only asks GitHub for the latest release version; nothing is downloaded or installed automatically.";
+                                        checked: root.update-checks;
+                                        toggled(v) => { root.update-toggled(v); }
+                                    }
+                                    Text {
+                                        text: root.update-status;
+                                        color: Theme.muted;
+                                        font-size: 13px;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Btn {
+                                            text: root.update-loading ? "Checking…" : "Check now";
+                                            width: 150px;
+                                            btn-enabled: !root.update-loading;
+                                            clicked => { root.update-check(); }
+                                        }
+                                        if root.update-available: Btn {
+                                            text: "Open release page";
+                                            primary: true;
+                                            width: 190px;
+                                            clicked => { root.open-release(); }
+                                        }
+                                        Btn {
+                                            text: "What's new";
+                                            width: 150px;
+                                            clicked => { root.changelog-clicked(); }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                }
+                            }
+
                             Rectangle {
                                 background: Theme.surface;
                                 border-width: 1px;
@@ -2386,6 +3147,12 @@ export component AppWindow inherits Window {
                                                 clicked => {
                                                     root.open-url("https://slint.dev");
                                                 }
+                                            }
+                                            Btn {
+                                                text: "What's new";
+                                                flat: true;
+                                                width: 130px;
+                                                clicked => { root.changelog-clicked(); }
                                             }
                                         }
                                         Rectangle { horizontal-stretch: 1; }
@@ -2442,6 +3209,419 @@ export component AppWindow inherits Window {
         }
     }
 
+    // ================= Multiplayer popup (per game) =================
+    if root.mp-popup-open: Rectangle {
+        width: root.width;
+        height: root.height;
+        background: #000000b8;
+        TouchArea { }
+        FocusScope {
+            width: parent.width;
+            height: parent.height;
+            key-pressed(event) => {
+                if (event.text == Key.Escape) {
+                    root.mp-popup-close();
+                    return accept;
+                }
+                return reject;
+            }
+            VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: min(1180px, root.width - 32px);
+                        height: min(860px, root.height - 32px);
+                        background: Theme.bg;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        border-radius: 12px;
+                        accessible-role: groupbox;
+                        accessible-label: "Multiplayer configuration";
+                        VerticalLayout {
+                            padding: 18px;
+                            spacing: 12px;
+                            HorizontalLayout {
+                                spacing: 12px;
+                                VerticalLayout {
+                                    spacing: 3px;
+                                    horizontal-stretch: 1;
+                                    SectionTitle { text: "Multiplayer — " + root.mp-game-name; }
+                                    Text {
+                                        text: "Drag a detected device onto an instance. One instance accepts every input (split-screen); mapping is exclusive only with 2+ instances. Cede an instance to a remote player to disable its local input.";
+                                        color: Theme.muted;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                Btn {
+                                    text: "Refresh devices";
+                                    width: 150px;
+                                    height: 38px;
+                                    clicked => { root.mp-refresh-devices(); }
+                                }
+                                Btn {
+                                    text: "Close";
+                                    width: 96px;
+                                    height: 38px;
+                                    clicked => { root.mp-popup-close(); }
+                                }
+                            }
+                            ScrollView {
+                                vertical-stretch: 1;
+                                VerticalLayout {
+                                    width: parent.visible-width;
+                                    spacing: 16px;
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    alignment: start;
+
+                                    // Instance layout canvas.
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        background: Theme.surface;
+                                        border-width: 1px;
+                                        border-color: Theme.border;
+                                        border-radius: 10px;
+                                        VerticalLayout {
+                                            padding: 16px;
+                                            spacing: 12px;
+                                            HorizontalLayout {
+                                                spacing: 10px;
+                                                VerticalLayout {
+                                                    spacing: 3px;
+                                                    horizontal-stretch: 1;
+                                                    SectionTitle { text: "Instances and screen layout"; }
+                                                    Text {
+                                                        text: root.mp-instances + (root.mp-instances == 1 ? " instance" : " instances") + " · layout " + root.mp-layout-label;
+                                                        color: Theme.muted;
+                                                        font-size: 12px;
+                                                    }
+                                                }
+                                                Btn {
+                                                    text: "-";
+                                                    width: 42px;
+                                                    height: 36px;
+                                                    btn-enabled: root.mp-instances > 1;
+                                                    tooltip: "Remove one instance";
+                                                    a11y-label: "Remove one instance";
+                                                    clicked => { root.mp-instances-delta(-1); }
+                                                }
+                                                Text {
+                                                    text: root.mp-instances;
+                                                    color: Theme.text;
+                                                    font-size: 16px;
+                                                    font-weight: 700;
+                                                    width: 34px;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                                Btn {
+                                                    text: "+";
+                                                    width: 42px;
+                                                    height: 36px;
+                                                    btn-enabled: root.mp-instances < 16;
+                                                    tooltip: "Add one instance";
+                                                    a11y-label: "Add one instance";
+                                                    clicked => { root.mp-instances-delta(1); }
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                alignment: start;
+                                                for preset in root.mp-layouts: Chip {
+                                                    text: preset.label;
+                                                    width: 76px;
+                                                    selected: preset.selected;
+                                                    clicked => {
+                                                        root.mp-layout-selected(preset.cols, preset.rows);
+                                                    }
+                                                }
+                                            }
+                                            if root.mp-selected-device != "": Text {
+                                                text: "Selected input: " + root.mp-selected-device + ". Click an instance to assign it, or drag it there.";
+                                                color: Theme.warn;
+                                                font-size: 12px;
+                                                wrap: word-wrap;
+                                            }
+                                            VerticalLayout {
+                                                spacing: 10px;
+                                                for row in root.mp-slot-rows: HorizontalLayout {
+                                                    spacing: 10px;
+                                                    for slot in row.slots: Rectangle {
+                                                        horizontal-stretch: 1;
+                                                        height: root.mp-layout-rows <= 1 ? 196px
+                                                            : (root.mp-layout-rows == 2 ? 158px : 126px);
+                                                        background: slot.empty ? Theme.bg
+                                                            : (slot.selected ? Theme.surface-3 : Theme.surface-2);
+                                                        border-width: slot.selected ? 2px : 1px;
+                                                        border-color: slot.selected ? #ffffff : Theme.border;
+                                                        border-radius: 10px;
+                                                        opacity: slot.empty ? 0.45 : 1.0;
+                                                        if !slot.empty: slot-drop := DropArea {
+                                                            width: parent.width;
+                                                            height: parent.height;
+                                                            can-drop(event) => {
+                                                                root.mp-can-drop(event.data)
+                                                                    ? DragAction.move : DragAction.none
+                                                            }
+                                                            dropped(event) => {
+                                                                root.mp-input-dropped(slot.index, root.mp-transfer-to-string(event.data));
+                                                                return DragAction.move;
+                                                            }
+                                                            Rectangle {
+                                                                width: parent.width;
+                                                                height: parent.height;
+                                                                background: slot-drop.has-drag ? #ffffff22 : transparent;
+                                                                border-width: slot-drop.has-drag ? 2px : 0px;
+                                                                border-color: #ffffff;
+                                                                border-radius: 10px;
+                                                            }
+                                                        }
+                                                        VerticalLayout {
+                                                            padding: 12px;
+                                                            spacing: 7px;
+                                                            if slot.empty: VerticalLayout {
+                                                                alignment: center;
+                                                                Text {
+                                                                    text: "Empty cell";
+                                                                    color: Theme.faint;
+                                                                    font-size: 13px;
+                                                                    horizontal-alignment: center;
+                                                                }
+                                                            }
+                                                            if !slot.empty: VerticalLayout {
+                                                                spacing: 7px;
+                                                                DragArea {
+                                                                    data: root.mp-string-to-transfer("vaultplay-instance:" + slot.index);
+                                                                    allow-move: true;
+                                                                    opacity: self.dragging ? 0.45 : 1.0;
+                                                                    Rectangle {
+                                                                        background: Theme.surface-3;
+                                                                        border-radius: 6px;
+                                                                        HorizontalLayout {
+                                                                            padding-left: 9px;
+                                                                            padding-right: 9px;
+                                                                            padding-top: 6px;
+                                                                            padding-bottom: 6px;
+                                                                            spacing: 8px;
+                                                                            Image {
+                                                                                source: @image-url("../assets/gamepad.svg");
+                                                                                width: 17px;
+                                                                                height: 17px;
+                                                                                colorize: Theme.text;
+                                                                            }
+                                                                            Text {
+                                                                                text: slot.label;
+                                                                                color: Theme.text;
+                                                                                font-size: 14px;
+                                                                                font-weight: 700;
+                                                                                horizontal-stretch: 1;
+                                                                                overflow: elide;
+                                                                            }
+                                                                            Text {
+                                                                                text: "drag";
+                                                                                color: Theme.faint;
+                                                                                font-size: 11px;
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                                Text {
+                                                                    text: slot.profile;
+                                                                    color: Theme.faint;
+                                                                    font-size: 11px;
+                                                                    overflow: elide;
+                                                                }
+                                                                Text {
+                                                                    text: slot.devices;
+                                                                    color: Theme.muted;
+                                                                    font-size: 12px;
+                                                                    wrap: word-wrap;
+                                                                    vertical-stretch: 1;
+                                                                }
+                                                                HorizontalLayout {
+                                                                    spacing: 8px;
+                                                                    Btn {
+                                                                        text: slot.remote ? "Remote" : (root.mp-selected-device == "" ? "Select" : "Assign here");
+                                                                        height: 32px;
+                                                                        horizontal-stretch: 1;
+                                                                        btn-enabled: !slot.remote;
+                                                                        tooltip: slot.remote ? "Local input is disabled for a ceded remote instance" : "Select this instance";
+                                                                        clicked => { root.mp-slot-clicked(slot.index); }
+                                                                    }
+                                                                    Btn {
+                                                                        text: slot.remote ? "Local" : "Cede";
+                                                                        height: 32px;
+                                                                        width: 72px;
+                                                                        tooltip: slot.remote ? "Take this instance back for local play" : "Cede this instance to a remote player selected by the host";
+                                                                        clicked => { root.mp-slot-remote(slot.index); }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Text {
+                                                text: root.mp-instances == 1 ? "Single instance: every controller stays available for in-game split-screen, plus any keyboard/mouse you assign. Input mapping becomes exclusive only when you add a second instance." : "Each instance keeps its own isolated profile, Wine prefix and saves. Assignments and layout are saved for this game; instance 1 uses them on Play. Launching extra instances together is the next runtime slice.";
+                                                color: Theme.faint;
+                                                font-size: 12px;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+
+                                    // Detected input pool.
+                                    Rectangle {
+                                        width: 330px;
+                                        background: Theme.surface;
+                                        border-width: 1px;
+                                        border-color: Theme.border;
+                                        border-radius: 10px;
+                                        VerticalLayout {
+                                            padding: 16px;
+                                            spacing: 10px;
+                                            SectionTitle { text: "Input devices"; }
+                                            Text {
+                                                text: root.mp-instances == 1 ? root.mp-device-count + " detected on this computer. Single-instance split-screen accepts multiple inputs: player 1 is never limited to one device." : root.mp-device-count + " detected on this computer. Drag one onto an instance; with multiple instances, a device belongs to only one instance.";
+                                                color: Theme.muted;
+                                                font-size: 12px;
+                                                wrap: word-wrap;
+                                            }
+                                            ScrollView {
+                                                height: 560px;
+                                                VerticalLayout {
+                                                    width: parent.visible-width;
+                                                    spacing: 8px;
+                                                    for device in root.mp-devices: DragArea {
+                                                        data: root.mp-string-to-transfer("vaultplay-input:" + device.id);
+                                                        allow-move: true;
+                                                        opacity: self.dragging ? 0.45 : 1.0;
+                                                        Rectangle {
+                                                            background: device.selected ? Theme.surface-3 : Theme.surface-2;
+                                                            border-width: device.selected ? 2px : 1px;
+                                                            border-color: device.selected ? #ffffff : Theme.border;
+                                                            border-radius: 9px;
+                                                            VerticalLayout {
+                                                                padding: 11px;
+                                                                spacing: 4px;
+                                                                HorizontalLayout {
+                                                                    spacing: 8px;
+                                                                    Image {
+                                                                        source: @image-url("../assets/gamepad.svg");
+                                                                        width: 18px;
+                                                                        height: 18px;
+                                                                        colorize: device.connected ? Theme.text : Theme.warn;
+                                                                    }
+                                                                    Text {
+                                                                        text: device.name;
+                                                                        color: Theme.text;
+                                                                        font-size: 13px;
+                                                                        font-weight: 700;
+                                                                        horizontal-stretch: 1;
+                                                                        overflow: elide;
+                                                                    }
+                                                                    Text {
+                                                                        text: device.kind;
+                                                                        color: Theme.faint;
+                                                                        font-size: 11px;
+                                                                    }
+                                                                }
+                                                                Text {
+                                                                    text: device.detail;
+                                                                    color: Theme.muted;
+                                                                    font-size: 11px;
+                                                                    overflow: elide;
+                                                                }
+                                                                HorizontalLayout {
+                                                                    spacing: 8px;
+                                                                    Text {
+                                                                        text: device.assigned-instance > 0
+                                                                            ? "Instance " + device.assigned-instance
+                                                                            : "Unassigned";
+                                                                        color: device.assigned-instance > 0 ? Theme.ok : Theme.faint;
+                                                                        font-size: 11px;
+                                                                        font-weight: 600;
+                                                                        horizontal-stretch: 1;
+                                                                        vertical-alignment: center;
+                                                                    }
+                                                                    Btn {
+                                                                        text: device.selected ? "Selected" : "Select";
+                                                                        height: 28px;
+                                                                        width: 82px;
+                                                                        clicked => { root.mp-device-clicked(device.id); }
+                                                                    }
+                                                                    if device.assigned-instance > 0: Btn {
+                                                                        text: "Remove";
+                                                                        height: 28px;
+                                                                        width: 82px;
+                                                                        clicked => { root.mp-device-unassign(device.id); }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Text {
+                                                text: "Keyboard + mouse follows the focused window. Assigning a physical keyboard or mouse node exposes that exact evdev node to the instance; a keyboard can then read keys typed outside its window.";
+                                                color: Theme.warn;
+                                                font-size: 11px;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+                                Rectangle {
+                                    background: Theme.surface;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    border-radius: 10px;
+                                    opacity: 0.75;
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 8px;
+                                        HorizontalLayout {
+                                            spacing: 12px;
+                                            VerticalLayout {
+                                                spacing: 4px;
+                                                horizontal-stretch: 1;
+                                                SectionTitle { text: "Remote players (future)"; }
+                                                Text {
+                                                    text: "A strong host PC will open remote instances for people the host selects: each selected guest gets an isolated instance streamed as video/audio and sends keyboard, mouse and controller input back. No public lobby and no automatic joins; the host approves who uses each slot. Guests never receive the game files or the host desktop.";
+                                                    color: Theme.muted;
+                                                    font-size: 12px;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                            Btn {
+                                                text: "Select person";
+                                                width: 190px;
+                                                height: 38px;
+                                                btn-enabled: false;
+                                                tooltip: "Remote hosting is designed but not implemented yet";
+                                                a11y-label: "Select person for a remote instance, coming later";
+                                            }
+                                        }
+                                        Text {
+                                            text: "Planned: host-selected people per slot, per-person invite links with host approval, hardware-encoded streams, encrypted direct or relayed connections, host pause/kick controls, and admission checks so the layout cannot oversubscribe the host. See docs/remote-multiplayer.md.";
+                                            color: Theme.faint;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // ================= modal dialog overlay =================
     // Focus is trapped: Tab/Shift-Tab cycle the slots for the current
     // kind (util::dialog_focus_sequence), initial focus goes to the
@@ -2481,7 +3661,7 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     alignment: center;
                     Rectangle {
-                        width: min(540px, root.width - 32px);
+                        width: root.dialog-kind == 15 || root.dialog-kind == 17 ? min(760px, root.width - 32px) : min(540px, root.width - 32px);
                         background: Theme.surface;
                         border-width: 1px;
                         border-color: Theme.border;
@@ -2522,6 +3702,7 @@ export component AppWindow inherits Window {
                             }
 
                             ScrollView {
+                                width: parent.width - 44px;
                                 height: min(dlg-body.preferred-height, root.height - 260px);
                                 vertical-stretch: 0;
                                 dlg-body := VerticalLayout {
@@ -2838,6 +4019,129 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
+
+                                    if root.dialog-kind == 15: VerticalLayout {
+                                        width: parent.width;
+                                        spacing: 12px;
+                                        accessible-role: groupbox;
+                                        accessible-label: "VaultPlay changelog";
+
+                                        for block[i] in root.changelog-blocks: VerticalLayout {
+                                            width: parent.width;
+                                            spacing: 8px;
+
+                                            if block.kind >= 1 && block.kind <= 6: VerticalLayout {
+                                                spacing: 8px;
+                                                if block.kind == 2 && i > 0: Rectangle {
+                                                    height: 1px;
+                                                    background: Theme.border;
+                                                }
+                                                Text {
+                                                    text: block.text;
+                                                    color: Theme.text;
+                                                    font-size: block.kind == 1 ? 21px
+                                                        : block.kind == 2 ? 17px
+                                                        : block.kind == 3 ? 15px : 14px;
+                                                    font-weight: 700;
+                                                    wrap: word-wrap;
+                                                    accessible-role: text;
+                                                    accessible-label: block.text;
+                                                }
+                                            }
+
+                                            if block.kind == 0: StyledText {
+                                                width: parent.width;
+                                                text: block.body;
+                                                default-color: #d8d8d8;
+                                                default-font-size: 14px;
+                                                link-color: #ffffff;
+                                                selectable: true;
+                                                link-clicked(link) => {
+                                                    root.open-url(link);
+                                                }
+                                            }
+
+                                            if block.kind == 7: Rectangle {
+                                                background: Theme.surface-2;
+                                                border-width: 1px;
+                                                border-color: Theme.border;
+                                                border-radius: 8px;
+                                                VerticalLayout {
+                                                    padding: 12px;
+                                                    Text {
+                                                        text: block.text;
+                                                        color: Theme.text;
+                                                        font-family: "monospace";
+                                                        font-size: 12.5px;
+                                                        wrap: word-wrap;
+                                                        accessible-role: text;
+                                                        accessible-label: block.text;
+                                                    }
+                                                }
+                                            }
+
+                                            if block.kind == 8: Rectangle {
+                                                height: 1px;
+                                                background: Theme.border;
+                                            }
+                                        }
+                                    }
+
+                                    if root.dialog-kind == 16: VerticalLayout {
+                                        spacing: 10px;
+                                        Btn {
+                                            text: root.proton-loading ? "Downloading and verifying…" : "Download UMU-Proton";
+                                            primary: true;
+                                            height: 44px;
+                                            btn-enabled: !root.proton-loading;
+                                            focus-active: root.dlg-focus-index == 8;
+                                            focus-slot: 8;
+                                            focused(slot) => { root.dialog-focus-slot(slot); }
+                                            focus-token: root.dlg-focus-token;
+                                            clicked => { root.proton-install(); }
+                                        }
+                                        Btn {
+                                            text: "Choose existing Proton folder…";
+                                            height: 44px;
+                                            btn-enabled: !root.proton-loading;
+                                            focus-active: root.dlg-focus-index == 9;
+                                            focus-slot: 9;
+                                            focused(slot) => { root.dialog-focus-slot(slot); }
+                                            focus-token: root.dlg-focus-token;
+                                            clicked => { root.proton-choose(); }
+                                        }
+                                        Btn {
+                                            text: "Re-check";
+                                            height: 44px;
+                                            focus-active: root.dlg-focus-index == 10;
+                                            focus-slot: 10;
+                                            focused(slot) => { root.dialog-focus-slot(slot); }
+                                            focus-token: root.dlg-focus-token;
+                                            clicked => { root.doctor-refresh(); }
+                                        }
+                                        if root.proton-status != "": Text {
+                                            text: root.proton-status;
+                                            color: Theme.muted;
+                                            font-size: 13px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+
+                                    if root.dialog-kind == 17: VerticalLayout {
+                                        spacing: 8px;
+                                        for item[i] in root.import-items: Btn {
+                                            height: 58px;
+                                            primary: item.selected;
+                                            text: (item.selected ? "✓ " : "") + item.label + "  ·  " + item.detail;
+                                            a11y-label: (item.selected ? "Selected: " : "Not selected: ") + item.label + ", " + item.detail;
+                                            focus-active: root.dlg-focus-index == 8 + i;
+                                            focus-slot: 8 + i;
+                                            focused(slot) => { root.dialog-focus-slot(slot); }
+                                            focus-token: root.dlg-focus-token;
+                                            clicked => { root.import-item-toggled(i); }
+                                        }
+                                    }
+
                                     if root.dlg-info != "": Text {
                                         text: root.dlg-info;
                                         color: root.dlg-info-warn
@@ -2875,6 +4179,8 @@ export component AppWindow inherits Window {
                                 Btn {
                                     text: root.dialog-kind == 9
                                         || root.dialog-kind == 12
+                                        || root.dialog-kind == 15
+                                        || root.dialog-kind == 16
                                         ? "Close" : "Cancel";
                                     primary: root.dialog-kind == 6
                                         || root.dialog-kind == 4
@@ -2890,6 +4196,7 @@ export component AppWindow inherits Window {
                                     clicked => { root.dialog-cancel(); }
                                 }
                                 if root.dialog-kind != 9 && root.dialog-kind != 12
+                                    && root.dialog-kind != 15 && root.dialog-kind != 16
                                     && !(root.dialog-kind == 8
                                         && root.candidates.length == 0): Btn {
                                     text: root.dlg-confirm;

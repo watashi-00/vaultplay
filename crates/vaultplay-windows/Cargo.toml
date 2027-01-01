@@ -1,0 +1,10 @@
+[package]
+name = "vaultplay-windows"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "VaultPlay Windows room companion: join an EasyTier room by invite and launch an already-installed game"
+
+[[bin]]
+name = "vaultplay-windows"
+path = "src/main.rs"
