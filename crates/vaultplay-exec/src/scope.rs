@@ -1,6 +1,9 @@
 //! Split from the former single-file executor; see `lib.rs`.
 
-use super::*;
+use super::{
+    create_dir_0700, err, fs, reject_symlink, require_absolute_base, validate_profile_name,
+    Command, ExecError, Path, Result, Stdio,
+};
 
 pub(crate) fn run_capture(program: &str, args: &[&str]) -> Result<std::process::Output> {
     Command::new(program)

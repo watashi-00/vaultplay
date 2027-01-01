@@ -1,6 +1,9 @@
 //! Split from the former single-file app module; see `app.rs`.
 
-use super::*;
+use super::{
+    refresh_all, util, AppState, AppWindow, DialogKind, Entry, Image, Instant, PathBuf, Rc,
+    RefCell, SystemTime, PENDING, STATE, UI, UNIX_EPOCH,
+};
 
 pub fn install(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
     use slint::ComponentHandle as _;
@@ -61,7 +64,7 @@ pub fn sync_banner(ui: &AppWindow, state: &mut AppState) {
 /// never overwritten by a later success (see util::BannerQueue).
 pub fn show_error(ui: &AppWindow, state: &mut AppState, message: &str) {
     let prefix = util::error_prefix(message);
-    let blocked = state.dialog.kind != DialogKind::None;
+    let blocked = state.dialogs.current.kind != DialogKind::None;
     state
         .banner
         .push(&format!("{prefix}: {message}"), true, blocked);
@@ -76,13 +79,13 @@ pub fn append_game_log(ui: &AppWindow, state: &mut AppState, entry_id: &str, lin
     if lines.is_empty() {
         return;
     }
-    state.log_owner = Some(entry_id.to_string());
-    let log = state.logs.entry(entry_id.to_string()).or_default();
+    state.log.owner = Some(entry_id.to_string());
+    let log = state.log.logs.entry(entry_id.to_string()).or_default();
     log.push_batch(lines);
-    if state.detail_id.as_deref() == Some(entry_id) {
+    if state.view.detail_id.as_deref() == Some(entry_id) {
         ui.set_log_text(log.text().into());
         ui.set_log_count(log.line_count() as i32);
-        if !state.log_user_toggled {
+        if !state.log.user_toggled {
             ui.set_log_expanded(true);
         }
     }
@@ -96,21 +99,21 @@ pub fn show_execution_error(ui: &AppWindow, state: &mut AppState, entry_id: &str
 }
 
 pub fn show_info(ui: &AppWindow, state: &mut AppState, message: &str) {
-    let blocked = state.dialog.kind != DialogKind::None;
+    let blocked = state.dialogs.current.kind != DialogKind::None;
     state.banner.push(message, false, blocked);
     state.banner_since = Some(Instant::now());
     sync_banner(ui, state);
 }
 
 pub fn dismiss_banner(ui: &AppWindow, state: &mut AppState) {
-    let blocked = state.dialog.kind != DialogKind::None;
+    let blocked = state.dialogs.current.kind != DialogKind::None;
     state.banner.dismiss(blocked);
     state.banner_since = Some(Instant::now());
     sync_banner(ui, state);
 }
 
 pub fn set_dialog_error(ui: &AppWindow, state: &mut AppState, message: &str) {
-    state.dialog.error = message.to_string();
+    state.dialogs.current.error = message.to_string();
     ui.set_dlg_error(message.into());
 }
 
@@ -159,7 +162,7 @@ pub fn category_names() -> Vec<String> {
 pub(crate) fn profile_display_name(state: &AppState, entry: &Entry) -> String {
     state
         .lib
-        .profiles
+        .profiles()
         .iter()
         .find(|p| p.id == entry.sandbox_profile || p.name == entry.sandbox_profile)
         .map(|p| p.name.clone())
@@ -182,14 +185,15 @@ pub fn cached_local_cover(state: &mut AppState, entry: &Entry) -> Option<PathBuf
         entry.cover.as_deref().unwrap_or_default(),
         entry.source_exe
     );
-    if let Some((cached_sig, at, path)) = state.cover_path_cache.get(&entry.id) {
+    if let Some((cached_sig, at, path)) = state.covers.path_cache.get(&entry.id) {
         if *cached_sig == sig && at.elapsed() < std::time::Duration::from_secs(5) {
             return path.clone();
         }
     }
     let path = state.lib.local_cover(entry);
     state
-        .cover_path_cache
+        .covers
+        .path_cache
         .insert(entry.id.clone(), (sig, Instant::now(), path.clone()));
     path
 }
@@ -203,21 +207,21 @@ pub fn cover_image(state: &mut AppState, entry: &Entry) -> (Image, bool) {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let key = format!("{}|{}|{}", entry.id, path.display(), mtime);
-        if let Some(img) = state.cover_cache.get(&key) {
+        if let Some(img) = state.covers.cache.get(&key) {
             return (img.clone(), true);
         }
         match load_cover_image(&path) {
             Ok(img) => {
-                state.cover_broken.remove(&entry.id);
-                state.cover_cache.insert(key, img.clone());
+                state.covers.broken.remove(&entry.id);
+                state.covers.cache.insert(key, img.clone());
                 return (img, true);
             }
             Err(_) => {
-                state.cover_broken.insert(entry.id.clone());
+                state.covers.broken.insert(entry.id.clone());
             }
         }
     }
-    (state.placeholder.clone(), false)
+    (state.covers.placeholder.clone(), false)
 }
 
 /// Decode a cover file (PNG/JPEG/WebP/ICO) into a Slint image.
@@ -247,9 +251,9 @@ pub(crate) fn load_cover_image(path: &std::path::Path) -> Result<Image, String> 
 }
 
 pub fn invalidate_cover(state: &mut AppState, entry_id: &str) {
-    state.cover_path_cache.remove(entry_id);
+    state.covers.path_cache.remove(entry_id);
     let prefix = format!("{entry_id}|");
-    state.cover_cache.retain(|k, _| !k.starts_with(&prefix));
-    state.cover_broken.remove(entry_id);
-    state.icon_attempted.remove(entry_id);
+    state.covers.cache.retain(|k, _| !k.starts_with(&prefix));
+    state.covers.broken.remove(entry_id);
+    state.covers.icon_attempted.remove(entry_id);
 }

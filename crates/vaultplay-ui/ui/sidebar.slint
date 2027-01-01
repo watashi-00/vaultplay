@@ -1,0 +1,126 @@
+// Sidebar (split from main.slint; properties/callbacks are
+// bound to AppWindow at the instantiation site).
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme, SidebarGameItem } from "types.slint";
+import { Btn } from "widgets.slint";
+import { NavItem, SidebarGameRow } from "cards.slint";
+
+export component Sidebar inherits Rectangle {
+    in property <bool> busy: false;
+    in property <string> busy-label: "";
+    in property <int> doctor-state: 0; // 0 unknown/checking, 1 ok, 2 issues
+    in property <string> doctor-summary: "Doctor: not checked";
+    in property <[SidebarGameItem]> my-games;
+    in property <int> page: 0; // 0 library, 1 detail, 2 settings, 3 multiplayer
+    in property <int> restore-focus-target: 1;
+    in property <int> restore-focus-token: 0;
+    in property <bool> stopping: false;
+    in property <string> version: "";
+    callback doctor-clicked();
+    callback my-game-clicked(string);
+    callback nav(int);
+    callback stop-run();
+
+    width: 240px;
+    background: Theme.surface;
+    VerticalLayout {
+        padding: 14px;
+        spacing: 6px;
+        NavItem {
+            text: "Library";
+            icon: @image-url("../assets/library.svg");
+            selected: root.page == 0 || root.page == 1;
+            clicked => { root.nav(0); }
+        }
+        NavItem {
+            text: "Game Servers";
+            icon: @image-url("../assets/gamepad.svg");
+            selected: root.page == 3;
+            clicked => { root.nav(3); }
+        }
+        NavItem {
+            text: "Settings";
+            icon: @image-url("../assets/settings.svg");
+            selected: root.page == 2;
+            focus-active: root.restore-focus-target == 4;
+            focus-token: root.restore-focus-token;
+            clicked => { root.nav(2); }
+        }
+        Rectangle {
+            height: 1px;
+            background: Theme.border;
+        }
+        Text {
+            text: "My games";
+            color: Theme.faint;
+            font-size: 12px;
+            font-weight: 700;
+            accessible-role: text;
+            accessible-label: "My games";
+        }
+        if root.my-games.length == 0: Text {
+            text: "No games yet";
+            color: Theme.faint;
+            font-size: 13px;
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                spacing: 2px;
+                alignment: start;
+                for game in root.my-games: SidebarGameRow {
+                    item: game;
+                    clicked(id) => { root.my-game-clicked(id); }
+                }
+            }
+        }
+        if root.busy: VerticalLayout {
+            spacing: 8px;
+            Text {
+                text: root.busy-label;
+                color: Theme.text;
+                font-size: 13px;
+                font-weight: 600;
+                wrap: word-wrap;
+                accessible-role: text;
+                accessible-label: root.busy-label;
+            }
+            Btn {
+                text: root.stopping ? "Stopping…" : "Stop";
+                has-icon: true;
+                icon: @image-url("../assets/stop.svg");
+                danger: true;
+                btn-enabled: !root.stopping;
+                clicked => { root.stop-run(); }
+            }
+        }
+        Rectangle {
+            height: 1px;
+            background: Theme.border;
+        }
+        Btn {
+            flat: true;
+            height: 40px;
+            has-icon: true;
+            icon: root.doctor-state == 1
+                ? @image-url("../assets/check.svg")
+                : (root.doctor-state == 2
+                    ? @image-url("../assets/alert.svg")
+                    : @image-url("../assets/info.svg"));
+            text: root.doctor-summary;
+            tooltip: "Open Doctor in Settings";
+            clicked => { root.doctor-clicked(); }
+        }
+        Text {
+            text: "VaultPlay " + root.version;
+            color: Theme.faint;
+            font-size: 12px;
+        }
+    }
+    Rectangle {
+        x: parent.width - 1px;
+        width: 1px;
+        background: Theme.border;
+    }
+}

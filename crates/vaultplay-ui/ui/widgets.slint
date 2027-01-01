@@ -1,0 +1,446 @@
+// Small controls (split from main.slint).
+
+import { Theme } from "types.slint";
+
+export component Btn inherits FocusScope {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> flat: false;
+    in property <bool> btn-enabled: true;
+    in property <string> tooltip: "";
+    in property <string> a11y-label: "";
+    in property <int> focus-slot: -1;
+    callback clicked();
+    callback focused(int);
+    changed has-focus => {
+        if (root.has-focus && root.focus-slot >= 0) {
+            root.focused(root.focus-slot);
+        }
+    }
+    // Focus trap / restore plumbing: when focus-active is true and
+    // focus-token changes (or at creation), this element takes focus.
+    in property <bool> focus-active: false;
+    in property <int> focus-token: 0;
+    changed focus-token => {
+        if (root.focus-active) {
+            root.focus();
+        }
+    }
+    init => {
+        if (root.focus-active) {
+            root.focus();
+        }
+    }
+
+    height: 36px;
+    accessible-role: button;
+    accessible-label: root.a11y-label != "" ? root.a11y-label
+        : (root.text != "" ? root.text : root.tooltip);
+    enabled: root.btn-enabled;
+
+    key-pressed(event) => {
+        if (event.text == Key.Return) {
+            if (root.btn-enabled) {
+                root.clicked();
+            }
+            return accept;
+        }
+        if (event.text == " ") {
+            // Activate on release so a held Space cannot repeat.
+            return accept;
+        }
+        return reject;
+    }
+    key-released(event) => {
+        if (event.text == " " && root.btn-enabled) {
+            root.clicked();
+            return accept;
+        }
+        return reject;
+    }
+
+    rect := Rectangle {
+        border-radius: 8px;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus ? #ffffff
+            : (root.danger ? Theme.danger
+            : (root.flat ? transparent : Theme.border));
+        background: root.primary ? (touch.has-hover && root.btn-enabled ? #e6e6e6 : Theme.primary)
+            : (root.danger ? (touch.has-hover && root.btn-enabled ? #3a1a1d : Theme.danger-bg)
+            : (touch.has-hover && root.btn-enabled ? Theme.surface-3
+            : (root.flat ? transparent : Theme.surface-2)));
+        opacity: root.btn-enabled ? 1.0 : 0.45;
+
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            spacing: 8px;
+            alignment: center;
+            if root.has-icon: VerticalLayout {
+                alignment: center;
+                Image {
+                    source: root.icon;
+                    width: 16px;
+                    height: 16px;
+                    colorize: root.primary ? Theme.on-primary
+                        : (root.danger ? Theme.danger : Theme.text);
+                }
+            }
+            if root.text != "": VerticalLayout {
+                alignment: center;
+                Text {
+                    text: root.text;
+                    color: root.primary ? Theme.on-primary
+                        : (root.danger ? Theme.danger : Theme.text);
+                    font-size: 14px;
+                    font-weight: root.primary ? 700 : 500;
+                    overflow: elide;
+                }
+            }
+        }
+
+        touch := TouchArea {
+            enabled: root.btn-enabled;
+            mouse-cursor: root.btn-enabled ? pointer : default;
+            clicked => { root.clicked(); }
+        }
+    }
+
+    if root.tooltip != "" && touch.has-hover: Rectangle {
+        x: (root.width - self.width) / 2;
+        y: -34px;
+        width: tip-text.preferred-width + 16px;
+        height: 26px;
+        background: Theme.surface-3;
+        border-color: Theme.border;
+        border-width: 1px;
+        border-radius: 6px;
+        tip-text := Text {
+            text: root.tooltip;
+            color: Theme.text;
+            font-size: 12px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Selectable chip (categories, sort is a combo, view toggle uses Btn).
+export component Chip inherits FocusScope {
+    in property <string> text;
+    in property <bool> selected: false;
+    in property <bool> chip-enabled: true;
+    callback clicked();
+    callback arrow(int);
+    // Focus trap / restore plumbing: when focus-active is true and
+    // focus-token changes (or at creation), this element takes focus.
+    in property <bool> focus-active: false;
+    in property <int> focus-token: 0;
+    changed focus-token => {
+        if (root.focus-active) {
+            root.focus();
+        }
+    }
+    init => {
+        if (root.focus-active) {
+            root.focus();
+        }
+    }
+
+    height: 32px;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+    enabled: root.chip-enabled;
+    opacity: root.chip-enabled ? 1.0 : 0.45;
+
+    key-pressed(event) => {
+        if (event.text == Key.Return) {
+            if (root.chip-enabled) {
+                root.clicked();
+            }
+            return accept;
+        }
+        if (event.text == " ") {
+            return accept;
+        }
+        if (event.text == Key.LeftArrow) {
+            root.arrow(-1);
+            return accept;
+        }
+        if (event.text == Key.RightArrow) {
+            root.arrow(1);
+            return accept;
+        }
+        return reject;
+    }
+    key-released(event) => {
+        if (event.text == " " && root.chip-enabled) {
+            root.clicked();
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        border-radius: 16px;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus ? #ffffff
+            : (root.selected ? #ffffff : Theme.border);
+        background: root.selected ? Theme.primary
+            : (touch.has-hover ? Theme.surface-3 : Theme.surface-2);
+        Text {
+            text: root.text;
+            color: root.selected ? Theme.on-primary : Theme.text;
+            font-size: 13px;
+            font-weight: root.selected ? 700 : 500;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        touch := TouchArea {
+            enabled: root.chip-enabled;
+            mouse-cursor: root.chip-enabled ? pointer : default;
+            clicked => { root.clicked(); }
+        }
+    }
+}
+
+// Label + switch row. The whole row is the checkbox for assistive tech.
+export component ToggleRow inherits FocusScope {
+    in property <string> label;
+    in property <string> hint: "";
+    in property <bool> checked: false;
+    in property <bool> row-enabled: true;
+    callback toggled(bool);
+    // Focus trap / restore plumbing: when focus-active is true and
+    // focus-token changes (or at creation), this element takes focus.
+    in property <bool> focus-active: false;
+    in property <int> focus-token: 0;
+    changed focus-token => {
+        if (root.focus-active) {
+            root.focus();
+        }
+    }
+    init => {
+        if (root.focus-active) {
+            root.focus();
+        }
+    }
+
+    height: root.hint == "" ? 36px : 52px;
+    accessible-role: checkbox;
+    accessible-label: root.hint == "" ? root.label : root.label + ". " + root.hint;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    enabled: root.row-enabled;
+
+    key-pressed(event) => {
+        if (event.text == Key.Return) {
+            if (root.row-enabled) {
+                root.toggled(!root.checked);
+            }
+            return accept;
+        }
+        if (event.text == " ") {
+            return accept;
+        }
+        return reject;
+    }
+    key-released(event) => {
+        if (event.text == " " && root.row-enabled) {
+            root.toggled(!root.checked);
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        border-radius: 8px;
+        border-width: root.has-focus ? 2px : 0px;
+        border-color: #ffffff;
+        background: touch.has-hover && root.row-enabled ? Theme.surface-2 : transparent;
+        opacity: root.row-enabled ? 1.0 : 0.45;
+
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            spacing: 12px;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Text {
+                    text: root.label;
+                    color: Theme.text;
+                    font-size: 14px;
+                    overflow: elide;
+                }
+                if root.hint != "": Text {
+                    text: root.hint;
+                    color: Theme.muted;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 44px;
+                    height: 24px;
+                    border-radius: 12px;
+                    background: root.checked ? Theme.primary : Theme.surface-3;
+                    border-width: 1px;
+                    border-color: root.checked ? #ffffff : Theme.border;
+                    Rectangle {
+                        x: root.checked ? 22px : 2px;
+                        y: 2px;
+                        width: 18px;
+                        height: 18px;
+                        border-radius: 9px;
+                        background: root.checked ? #000000 : Theme.muted;
+                    }
+                }
+            }
+        }
+        touch := TouchArea {
+            enabled: root.row-enabled;
+            mouse-cursor: root.row-enabled ? pointer : default;
+            clicked => { root.toggled(!root.checked); }
+        }
+    }
+}
+
+// Checkbox row used for explicit acknowledgements in dialogs.
+export component CheckRow inherits FocusScope {
+    in property <string> label;
+    in-out property <bool> checked: false;
+    in property <int> focus-slot: -1;
+    callback focused(int);
+    changed has-focus => {
+        if (root.has-focus && root.focus-slot >= 0) {
+            root.focused(root.focus-slot);
+        }
+    }
+    // Focus trap / restore plumbing: when focus-active is true and
+    // focus-token changes (or at creation), this element takes focus.
+    in property <bool> focus-active: false;
+    in property <int> focus-token: 0;
+    changed focus-token => {
+        if (root.focus-active) {
+            root.focus();
+        }
+    }
+    init => {
+        if (root.focus-active) {
+            root.focus();
+        }
+    }
+
+    height: 36px;
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+
+    key-pressed(event) => {
+        if (event.text == Key.Return) {
+            root.checked = !root.checked;
+            return accept;
+        }
+        if (event.text == " ") {
+            return accept;
+        }
+        return reject;
+    }
+    key-released(event) => {
+        if (event.text == " ") {
+            root.checked = !root.checked;
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        border-radius: 8px;
+        border-width: root.has-focus ? 2px : 0px;
+        border-color: #ffffff;
+        background: touch.has-hover ? Theme.surface-2 : transparent;
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 20px;
+                    height: 20px;
+                    border-radius: 5px;
+                    background: root.checked ? Theme.primary : Theme.surface-2;
+                    border-width: 1px;
+                    border-color: root.checked ? #ffffff : Theme.border;
+                    if root.checked: Image {
+                        source: @image-url("../assets/check.svg");
+                        width: 14px;
+                        height: 14px;
+                        x: 3px;
+                        y: 3px;
+                        colorize: #000000;
+                    }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Text {
+                    text: root.label;
+                    color: Theme.text;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.checked = !root.checked; }
+        }
+    }
+}
+
+export component SectionTitle inherits Text {
+    color: Theme.text;
+    font-size: 16px;
+    font-weight: 700;
+}
+
+export component FieldLabel inherits Text {
+    color: Theme.muted;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+// Small status pill. Text comes from core (Installed / Setup pending /
+// Ready); color only distinguishes pending from playable.
+export component StatusChip inherits Rectangle {
+    in property <string> text;
+    in property <bool> running: false;
+    width: label.preferred-width + 18px;
+    height: 22px;
+    border-radius: 11px;
+    background: root.running ? Theme.primary : Theme.surface-3;
+    border-width: 1px;
+    border-color: root.running ? #ffffff : Theme.border;
+    label := Text {
+        text: root.running ? "Running" : root.text;
+        color: root.running ? Theme.on-primary : Theme.muted;
+        font-size: 11px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// One library entry. Grid mode is a cover card; list mode is a wide row.
+// The cover is always contained, never stretched.

@@ -1,6 +1,8 @@
 //! Split from the former single-file executor; see `lib.rs`.
 
-use super::*;
+use super::{
+    err, fs, path_within, profile_dir, reject_symlink, HostEnv, Path, PathBuf, Result, RunRequest,
+};
 
 /// Home subdirectories that are credential/config stores. Binding any of
 /// these (or anything under them) hands the game the very data the

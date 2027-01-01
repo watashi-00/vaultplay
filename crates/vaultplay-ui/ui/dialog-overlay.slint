@@ -1,0 +1,622 @@
+// DialogOverlay (split from main.slint; properties/callbacks are
+// bound to AppWindow at the instantiation site).
+
+import { LineEdit, ComboBox, ScrollView, AboutSlint } from "std-widgets.slint";
+import { Theme, CandidateItem, ChangelogBlockItem } from "types.slint";
+import { Btn, CheckRow, FieldLabel } from "widgets.slint";
+
+export component DialogOverlay inherits Rectangle {
+    in property <length> window-width;
+    in property <length> window-height;
+    in property <[CandidateItem]> candidates;
+    in property <[string]> category-names;
+    in property <[ChangelogBlockItem]> changelog-blocks;
+    in property <int> dialog-kind: 0;
+    in-out property <bool> dlg-ack: false;
+    in property <string> dlg-body: "";
+    in-out property <int> dlg-category-index: 0;
+    in property <string> dlg-confirm: "OK";
+    in property <bool> dlg-confirm-enabled: true;
+    in property <bool> dlg-danger: false;
+    in-out property <string> dlg-desc: "";
+    in property <string> dlg-error: "";
+    in property <int> dlg-focus-index: 6;
+    in property <int> dlg-focus-token: 0;
+    in property <string> dlg-info: "";
+    in property <bool> dlg-info-warn: false;
+    in-out property <string> dlg-name: "";
+    in property <string> dlg-path: "";
+    in-out property <int> dlg-profile-index: 0;
+    in property <string> dlg-title: "";
+    in property <string> dlg-warning: "";
+    in property <[CandidateItem]> import-items;
+    in property <string> menu-profile-name: "";
+    in property <[string]> profile-names;
+    in property <bool> proton-loading: false;
+    in property <string> proton-status: "";
+    callback candidate-clicked(int);
+    callback dialog-browse();
+    callback dialog-cancel();
+    callback dialog-confirm();
+    callback dialog-delete-profile();
+    callback dialog-enter();
+    callback dialog-focus-slot(int);
+    callback dialog-menu-action(int);
+    callback dialog-tab(bool);
+    callback doctor-refresh();
+    callback import-item-toggled(int);
+    callback open-url(string);
+    callback proton-choose();
+    callback proton-install();
+
+    width: root.window-width;
+    height: root.window-height;
+    background: #000000b8;
+    // swallow clicks behind the dialog
+    TouchArea { }
+    FocusScope {
+        width: parent.width;
+        height: parent.height;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.dialog-cancel();
+                return accept;
+            }
+            if (event.text == Key.Tab || event.text == Key.Backtab) {
+                root.dialog-tab(event.modifiers.shift
+                    || event.text == Key.Backtab);
+                return accept;
+            }
+            if (event.text == Key.Return) {
+                root.dialog-enter();
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: root.dialog-kind == 15 || root.dialog-kind == 17 ? min(760px, root.window-width - 32px) : min(540px, root.window-width - 32px);
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    border-radius: 12px;
+                    accessible-role: groupbox;
+                    accessible-label: "Dialog: " + (root.dialog-kind == 11
+                        ? root.menu-profile-name : root.dlg-title);
+                    VerticalLayout {
+                        padding: 22px;
+                        spacing: 14px;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text {
+                                text: root.dialog-kind == 11
+                                    ? root.menu-profile-name
+                                    : root.dlg-title;
+                                color: Theme.text;
+                                font-size: 19px;
+                                font-weight: 700;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                            }
+                            Btn {
+                                flat: true;
+                                width: 36px;
+                                height: 36px;
+                                has-icon: true;
+                                icon: @image-url("../assets/x.svg");
+                                tooltip: "Close dialog";
+                                focus-active: root.dlg-focus-index == 0;
+                                focus-slot: 0;
+                                focused(slot) => { root.dialog-focus-slot(slot); }
+                                focus-token: root.dlg-focus-token;
+                                clicked => { root.dialog-cancel(); }
+                            }
+                        }
+                        ScrollView {
+                            width: parent.width - 44px;
+                            height: min(dlg-body.preferred-height, root.window-height - 260px);
+                            vertical-stretch: 0;
+                            dlg-body := VerticalLayout {
+                                width: parent.visible-width;
+                                spacing: 14px;
+                                // profile menu: acts on the clicked profile
+                                if root.dialog-kind == 11: VerticalLayout {
+                                    spacing: 8px;
+                                    Btn {
+                                        text: "Rename profile";
+                                        height: 42px;
+                                        focus-active: root.dlg-focus-index == 8;
+                                focus-slot: 8;
+                                focused(slot) => { root.dialog-focus-slot(slot); }
+                                        focus-token: root.dlg-focus-token;
+                                        clicked => { root.dialog-menu-action(0); }
+                                    }
+                                    Btn {
+                                        text: "Manage profile";
+                                        height: 42px;
+                                        focus-active: root.dlg-focus-index == 9;
+                                focus-slot: 9;
+                                focused(slot) => { root.dialog-focus-slot(slot); }
+                                        focus-token: root.dlg-focus-token;
+                                        clicked => { root.dialog-menu-action(1); }
+                                    }
+                                    Btn {
+                                        text: "Delete profile";
+                                        danger: true;
+                                        height: 42px;
+                                        focus-active: root.dlg-focus-index == 10;
+                                focus-slot: 10;
+                                focused(slot) => { root.dialog-focus-slot(slot); }
+                                        focus-token: root.dlg-focus-token;
+                                        clicked => { root.dialog-menu-action(2); }
+                                    }
+                                }
+                                if root.dialog-kind != 11 && root.dlg-body != "": Text {
+                                    text: root.dlg-body;
+                                    color: Theme.muted;
+                                    font-size: 14px;
+                                    wrap: word-wrap;
+                                }
+                                if root.dialog-kind == 1: VerticalLayout {
+                                    spacing: 12px;
+                                    VerticalLayout {
+                                        spacing: 5px;
+                                        FieldLabel { text: "Executable"; }
+                                        Text {
+                                            text: root.dlg-path;
+                                            color: Theme.text;
+                                            font-size: 13px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 5px;
+                                        FieldLabel { text: "Name"; }
+                                        FocusScope {
+                                            height: 38px;
+                                            property <int> focus-token: root.dlg-focus-token;
+                                            changed focus-token => {
+                                                if (root.dlg-focus-index == 1) {
+                                                    dlg-name-edit.focus();
+                                                }
+                                            }
+                                            changed has-focus => {
+                                                if (self.has-focus) {
+                                                    root.dialog-focus-slot(1);
+                                                }
+                                            }
+                                            init => {
+                                                if (root.dlg-focus-index == 1) {
+                                                    dlg-name-edit.focus();
+                                                }
+                                            }
+                                            dlg-name-edit := LineEdit {
+                                                width: parent.width;
+                                                height: parent.height;
+                                                text <=> root.dlg-name;
+                                                accessible-label: "Game name";
+                                                accepted(_) => { root.dialog-enter(); }
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 14px;
+                                        VerticalLayout {
+                                            spacing: 5px;
+                                            horizontal-stretch: 1;
+                                            FieldLabel { text: "Grouping profile"; }
+                                            FocusScope {
+                                                height: 38px;
+                                                property <int> focus-token: root.dlg-focus-token;
+                                                changed focus-token => {
+                                                    if (root.dlg-focus-index == 3) {
+                                                        dlg-profile-combo.focus();
+                                                    }
+                                                }
+                                                changed has-focus => {
+                                                    if (self.has-focus) {
+                                                        root.dialog-focus-slot(3);
+                                                    }
+                                                }
+                                                dlg-profile-combo := ComboBox {
+                                                    width: parent.width;
+                                                    height: parent.height;
+                                                    model: root.profile-names;
+                                                    current-index <=> root.dlg-profile-index;
+                                                    accessible-label: "Grouping profile";
+                                                }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            spacing: 5px;
+                                            horizontal-stretch: 1;
+                                            FieldLabel { text: "Category"; }
+                                            FocusScope {
+                                                height: 38px;
+                                                property <int> focus-token: root.dlg-focus-token;
+                                                changed focus-token => {
+                                                    if (root.dlg-focus-index == 4) {
+                                                        dlg-category-combo.focus();
+                                                    }
+                                                }
+                                                changed has-focus => {
+                                                    if (self.has-focus) {
+                                                        root.dialog-focus-slot(4);
+                                                    }
+                                                }
+                                                dlg-category-combo := ComboBox {
+                                                    width: parent.width;
+                                                    height: parent.height;
+                                                    model: root.category-names;
+                                                    current-index <=> root.dlg-category-index;
+                                                    accessible-label: "Category";
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if root.dlg-warning != "": Rectangle {
+                                        background: Theme.danger-bg;
+                                        border-width: 1px;
+                                        border-color: Theme.danger;
+                                        border-radius: 8px;
+                                        VerticalLayout {
+                                            padding: 12px;
+                                            spacing: 8px;
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Image {
+                                                    source: @image-url("../assets/alert.svg");
+                                                    width: 18px;
+                                                    height: 18px;
+                                                    colorize: Theme.danger;
+                                                }
+                                                Text {
+                                                    text: "Folder exposure";
+                                                    color: Theme.danger;
+                                                    font-size: 14px;
+                                                    font-weight: 700;
+                                                }
+                                            }
+                                            Text {
+                                                text: root.dlg-warning;
+                                                color: Theme.text;
+                                                font-size: 13px;
+                                                wrap: word-wrap;
+                                            }
+                                            CheckRow {
+                                                label: "I understand this folder will be visible inside the sandbox";
+                                                checked <=> root.dlg-ack;
+                                                focus-active: root.dlg-focus-index == 5;
+                                focus-slot: 5;
+                                focused(slot) => { root.dialog-focus-slot(slot); }
+                                                focus-token: root.dlg-focus-token;
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.dialog-kind == 2 || root.dialog-kind == 3
+                                    || root.dialog-kind == 5: VerticalLayout {
+                                    spacing: 12px;
+                                    VerticalLayout {
+                                        spacing: 5px;
+                                        FieldLabel { text: "Name"; }
+                                        FocusScope {
+                                            height: 38px;
+                                            property <int> focus-token: root.dlg-focus-token;
+                                            changed focus-token => {
+                                                if (root.dlg-focus-index == 1) {
+                                                    dlg-profile-name-edit.focus();
+                                                }
+                                            }
+                                            changed has-focus => {
+                                                if (self.has-focus) {
+                                                    root.dialog-focus-slot(1);
+                                                }
+                                            }
+                                            init => {
+                                                if (root.dlg-focus-index == 1) {
+                                                    dlg-profile-name-edit.focus();
+                                                }
+                                            }
+                                            dlg-profile-name-edit := LineEdit {
+                                                width: parent.width;
+                                                height: parent.height;
+                                                text <=> root.dlg-name;
+                                                accessible-label: "Profile name";
+                                                accepted(_) => { root.dialog-enter(); }
+                                            }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 5px;
+                                        FieldLabel { text: "Description (optional)"; }
+                                        FocusScope {
+                                            height: 38px;
+                                            property <int> focus-token: root.dlg-focus-token;
+                                            changed focus-token => {
+                                                if (root.dlg-focus-index == 2) {
+                                                    dlg-desc-edit.focus();
+                                                }
+                                            }
+                                            changed has-focus => {
+                                                if (self.has-focus) {
+                                                    root.dialog-focus-slot(2);
+                                                }
+                                            }
+                                            dlg-desc-edit := LineEdit {
+                                                width: parent.width;
+                                                height: parent.height;
+                                                text <=> root.dlg-desc;
+                                                accessible-label: "Profile description";
+                                                accepted(_) => { root.dialog-enter(); }
+                                            }
+                                        }
+                                    }
+                                    if root.dialog-kind == 5: Btn {
+                                        text: "Delete this profile";
+                                        danger: true;
+                                        has-icon: true;
+                                        icon: @image-url("../assets/trash.svg");
+                                        focus-active: root.dlg-focus-index == 8;
+                                focus-slot: 8;
+                                focused(slot) => { root.dialog-focus-slot(slot); }
+                                        focus-token: root.dlg-focus-token;
+                                        clicked => { root.dialog-delete-profile(); }
+                                    }
+                                }
+                                if root.dialog-kind == 8: VerticalLayout {
+                                    spacing: 8px;
+                                    for cand[i] in root.candidates: Btn {
+                                        height: 52px;
+                                        primary: cand.selected;
+                                        text: cand.label + "  ·  " + cand.detail;
+                                        a11y-label: (cand.selected
+                                            ? "Selected: " : "")
+                                            + cand.label + ", " + cand.detail;
+                                        focus-active: root.dlg-focus-index == 8 + i;
+                                        focus-slot: 8 + i;
+                                        focused(slot) => { root.dialog-focus-slot(slot); }
+                                        focus-token: root.dlg-focus-token;
+                                        clicked => { root.candidate-clicked(i); }
+                                    }
+                                    if root.candidates.length == 0: Btn {
+                                        text: "Browse for executable";
+                                        has-icon: true;
+                                        icon: @image-url("../assets/folder.svg");
+                                        primary: true;
+                                        focus-active: root.dlg-focus-index == 8;
+                                focus-slot: 8;
+                                focused(slot) => { root.dialog-focus-slot(slot); }
+                                        focus-token: root.dlg-focus-token;
+                                        clicked => { root.dialog-browse(); }
+                                    }
+                                }
+                                if root.dialog-kind == 12: VerticalLayout {
+                                    spacing: 10px;
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        AboutSlint {
+                                            width: 220px;
+                                            height: 120px;
+                                        }
+                                    }
+                                    Text {
+                                        text: "Built with Slint";
+                                        color: Theme.text;
+                                        font-size: 15px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                    }
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        Btn {
+                                            text: "slint.dev";
+                                            flat: true;
+                                            width: 110px;
+                                            focus-active: root.dlg-focus-index == 8;
+                                focus-slot: 8;
+                                focused(slot) => { root.dialog-focus-slot(slot); }
+                                            focus-token: root.dlg-focus-token;
+                                            clicked => {
+                                                root.open-url("https://slint.dev");
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.dialog-kind == 15: VerticalLayout {
+                                    width: parent.width;
+                                    spacing: 12px;
+                                    accessible-role: groupbox;
+                                    accessible-label: "VaultPlay changelog";
+                                    for block[i] in root.changelog-blocks: VerticalLayout {
+                                        width: parent.width;
+                                        spacing: 8px;
+                                        if block.kind >= 1 && block.kind <= 6: VerticalLayout {
+                                            spacing: 8px;
+                                            if block.kind == 2 && i > 0: Rectangle {
+                                                height: 1px;
+                                                background: Theme.border;
+                                            }
+                                            Text {
+                                                text: block.text;
+                                                color: Theme.text;
+                                                font-size: block.kind == 1 ? 21px
+                                                    : block.kind == 2 ? 17px
+                                                    : block.kind == 3 ? 15px : 14px;
+                                                font-weight: 700;
+                                                wrap: word-wrap;
+                                                accessible-role: text;
+                                                accessible-label: block.text;
+                                            }
+                                        }
+                                        if block.kind == 0: StyledText {
+                                            width: parent.width;
+                                            text: block.body;
+                                            default-color: #d8d8d8;
+                                            default-font-size: 14px;
+                                            link-color: #ffffff;
+                                            selectable: true;
+                                            link-clicked(link) => {
+                                                root.open-url(link);
+                                            }
+                                        }
+                                        if block.kind == 7: Rectangle {
+                                            background: Theme.surface-2;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            border-radius: 8px;
+                                            VerticalLayout {
+                                                padding: 12px;
+                                                Text {
+                                                    text: block.text;
+                                                    color: Theme.text;
+                                                    font-family: "monospace";
+                                                    font-size: 12.5px;
+                                                    wrap: word-wrap;
+                                                    accessible-role: text;
+                                                    accessible-label: block.text;
+                                                }
+                                            }
+                                        }
+                                        if block.kind == 8: Rectangle {
+                                            height: 1px;
+                                            background: Theme.border;
+                                        }
+                                    }
+                                }
+                                if root.dialog-kind == 16: VerticalLayout {
+                                    spacing: 10px;
+                                    Btn {
+                                        text: root.proton-loading ? "Downloading and verifying…" : "Download UMU-Proton";
+                                        primary: true;
+                                        height: 44px;
+                                        btn-enabled: !root.proton-loading;
+                                        focus-active: root.dlg-focus-index == 8;
+                                        focus-slot: 8;
+                                        focused(slot) => { root.dialog-focus-slot(slot); }
+                                        focus-token: root.dlg-focus-token;
+                                        clicked => { root.proton-install(); }
+                                    }
+                                    Btn {
+                                        text: "Choose existing Proton folder…";
+                                        height: 44px;
+                                        btn-enabled: !root.proton-loading;
+                                        focus-active: root.dlg-focus-index == 9;
+                                        focus-slot: 9;
+                                        focused(slot) => { root.dialog-focus-slot(slot); }
+                                        focus-token: root.dlg-focus-token;
+                                        clicked => { root.proton-choose(); }
+                                    }
+                                    Btn {
+                                        text: "Re-check";
+                                        height: 44px;
+                                        focus-active: root.dlg-focus-index == 10;
+                                        focus-slot: 10;
+                                        focused(slot) => { root.dialog-focus-slot(slot); }
+                                        focus-token: root.dlg-focus-token;
+                                        clicked => { root.doctor-refresh(); }
+                                    }
+                                    if root.proton-status != "": Text {
+                                        text: root.proton-status;
+                                        color: Theme.muted;
+                                        font-size: 13px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                if root.dialog-kind == 17: VerticalLayout {
+                                    spacing: 8px;
+                                    for item[i] in root.import-items: Btn {
+                                        height: 58px;
+                                        primary: item.selected;
+                                        text: (item.selected ? "✓ " : "") + item.label + "  ·  " + item.detail;
+                                        a11y-label: (item.selected ? "Selected: " : "Not selected: ") + item.label + ", " + item.detail;
+                                        focus-active: root.dlg-focus-index == 8 + i;
+                                        focus-slot: 8 + i;
+                                        focused(slot) => { root.dialog-focus-slot(slot); }
+                                        focus-token: root.dlg-focus-token;
+                                        clicked => { root.import-item-toggled(i); }
+                                    }
+                                }
+                                if root.dlg-info != "": Text {
+                                    text: root.dlg-info;
+                                    color: root.dlg-info-warn
+                                        ? Theme.warn : Theme.muted;
+                                    font-size: 13px;
+                                    font-weight: root.dlg-info-warn
+                                        ? 600 : 400;
+                                    wrap: word-wrap;
+                                }
+                                if root.dlg-error != "": HorizontalLayout {
+                                    spacing: 8px;
+                                    Image {
+                                        source: @image-url("../assets/alert.svg");
+                                        width: 16px;
+                                        height: 16px;
+                                        colorize: Theme.danger;
+                                    }
+                                    Text {
+                                        text: root.dlg-error;
+                                        color: Theme.danger;
+                                        font-size: 13px;
+                                        wrap: word-wrap;
+                                        horizontal-stretch: 1;
+                                        accessible-role: text;
+                                        accessible-label: "Error: " + root.dlg-error;
+                                    }
+                                }
+                            }
+                        }
+                        if root.dialog-kind != 11: HorizontalLayout {
+                            spacing: 10px;
+                            Rectangle { horizontal-stretch: 1; }
+                            Btn {
+                                text: root.dialog-kind == 9
+                                    || root.dialog-kind == 12
+                                    || root.dialog-kind == 15
+                                    || root.dialog-kind == 16
+                                    ? "Close" : "Cancel";
+                                primary: root.dialog-kind == 6
+                                    || root.dialog-kind == 4
+                                    || root.dialog-kind == 10
+                                    || root.dialog-kind == 13
+                                    || root.dialog-kind == 7;
+                                width: 120px;
+                                height: 40px;
+                                focus-active: root.dlg-focus-index == 6;
+                                focus-slot: 6;
+                                focused(slot) => { root.dialog-focus-slot(slot); }
+                                focus-token: root.dlg-focus-token;
+                                clicked => { root.dialog-cancel(); }
+                            }
+                            if root.dialog-kind != 9 && root.dialog-kind != 12
+                                && root.dialog-kind != 15 && root.dialog-kind != 16
+                                && !(root.dialog-kind == 8
+                                    && root.candidates.length == 0): Btn {
+                                text: root.dlg-confirm;
+                                primary: !root.dlg-danger;
+                                danger: root.dlg-danger;
+                                btn-enabled: root.dlg-confirm-enabled
+                                    && (root.dlg-warning == "" || root.dlg-ack)
+                                    && ((root.dialog-kind != 1
+                                        && root.dialog-kind != 2
+                                        && root.dialog-kind != 3
+                                        && root.dialog-kind != 5)
+                                        || root.dlg-name != "");
+                                width: 170px;
+                                height: 40px;
+                                focus-active: root.dlg-focus-index == 7;
+                                focus-slot: 7;
+                                focused(slot) => { root.dialog-focus-slot(slot); }
+                                focus-token: root.dlg-focus-token;
+                                clicked => { root.dialog-confirm(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

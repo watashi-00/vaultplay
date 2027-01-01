@@ -1,6 +1,6 @@
 //! Split from the former single-file executor; see `lib.rs`.
 
-use super::*;
+use super::Path;
 
 /// Errors from the executor. Messages are user-facing (the CLI prints them
 /// as `sandbox: <msg>`), so each one names the offending value and, where
@@ -32,4 +32,10 @@ pub(crate) fn io_err<T>(what: &str, path: &Path, e: &std::io::Error) -> Result<T
 
 pub(crate) fn io_error(what: &str, path: &Path, e: &std::io::Error) -> ExecError {
     ExecError::Message(format!("{what} {}: {e}", path.display()))
+}
+
+impl From<vaultplay_room_proto::RoomError> for ExecError {
+    fn from(e: vaultplay_room_proto::RoomError) -> Self {
+        ExecError::Core(e.0)
+    }
 }

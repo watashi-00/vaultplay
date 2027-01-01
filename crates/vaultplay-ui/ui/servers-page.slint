@@ -1,0 +1,378 @@
+// ServersPage (split from main.slint; properties/callbacks are
+// bound to AppWindow at the instantiation site).
+
+import { LineEdit, ComboBox, ScrollView } from "std-widgets.slint";
+import { Theme, CardItem, PeerItem } from "types.slint";
+import { Btn, ToggleRow, SectionTitle, FieldLabel } from "widgets.slint";
+import { ServerGameRow } from "cards.slint";
+
+export component ServersPage inherits ScrollView {
+    in property <[CardItem]> gs-games;
+    in-out property <string> gs-invite: "";
+    in-out property <int> gs-join-mode: 0;
+    in property <string> gs-join-status: "";
+    in property <[PeerItem]> gs-peers;
+    in property <bool> mp-has-game: false;
+    in property <int> mp-instances: 1;
+    in property <bool> mp-invite-copied: false;
+    in property <bool> mp-net: false;
+    in property <bool> mp-room-active: false;
+    in property <string> mp-room-invite: "";
+    in property <string> mp-room-status: "";
+    callback gs-join(string, int);
+    callback mp-configure();
+    callback mp-game-changed(int);
+    callback mp-instances-delta(int);
+    callback mp-open-game();
+    callback mp-refresh-devices();
+    callback sb-close-room();
+    callback sb-copy-invite();
+    callback sb-net-toggled(bool);
+    callback sb-open-to-world();
+    callback sb-room-grant();
+
+    vertical-stretch: 1;
+    VerticalLayout {
+        width: parent.visible-width;
+        padding: 24px;
+        spacing: 16px;
+        VerticalLayout {
+            spacing: 4px;
+            SectionTitle { text: "Game Servers"; }
+            Text {
+                text: "Pick a game to host, join a session by invite, and see who is connected. Instance layout and input live in each game's Multiplayer popup.";
+                color: Theme.muted;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+        }
+        if !root.mp-has-game: Rectangle {
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: 10px;
+            VerticalLayout {
+                padding: 28px;
+                spacing: 8px;
+                alignment: center;
+                Text {
+                    text: "Add a game first";
+                    color: Theme.text;
+                    font-size: 18px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: "Add a game to host or join a session with it.";
+                    color: Theme.muted;
+                    font-size: 13px;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+        if root.mp-has-game: HorizontalLayout {
+            spacing: 16px;
+            alignment: start;
+            // Left column: host selector + peers.
+            VerticalLayout {
+                horizontal-stretch: 3;
+                spacing: 16px;
+                alignment: start;
+                Rectangle {
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    border-radius: 10px;
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 12px;
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 1;
+                                SectionTitle { text: "Available Games"; }
+                            }
+                            Btn {
+                                text: "Configure input";
+                                width: 160px;
+                                height: 38px;
+                                tooltip: "Open the Multiplayer popup for this game";
+                                clicked => { root.mp-configure(); }
+                            }
+                            Btn {
+                                text: "Refresh devices";
+                                width: 150px;
+                                height: 38px;
+                                tooltip: "Detect connected keyboards, mice and controllers again";
+                                clicked => { root.mp-refresh-devices(); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            FieldLabel {
+                                text: "Game";
+                                horizontal-stretch: 1;
+                            }
+                            FieldLabel {
+                                text: "Status";
+                                width: 130px;
+                            }
+                            FieldLabel {
+                                text: "Game page";
+                                width: 96px;
+                            }
+                        }
+                        // Capped, scrollable host list so LAN /
+                        // room / instances stay visible with
+                        // a full library.
+                        ScrollView {
+                            height: root.gs-games.length > 5 ? 328px : root.gs-games.length * 64px;
+                            VerticalLayout {
+                                width: parent.visible-width;
+                                spacing: 8px;
+                                for game[idx] in root.gs-games: ServerGameRow {
+                                    item: game;
+                                    selected => { root.mp-game-changed(idx); }
+                                    open => {
+                                        root.mp-game-changed(idx);
+                                        root.mp-open-game();
+                                    }
+                                }
+                            }
+                        }
+                        ToggleRow {
+                            label: "LAN multiplayer";
+                            hint: "On: localhost and LAN broadcast discovery work, and the host network is shared. Off: fully isolated. Open to world adds an invite-only VPN room on top of LAN.";
+                            checked: root.mp-net;
+                            toggled(v) => { root.sb-net-toggled(v); }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                spacing: 4px;
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "Open to world (VPN room)"; }
+                                Text {
+                                    text: root.mp-room-invite == "" ? "Create an invite-only EasyTier room. Guests join with the code from their own VaultPlay; LAN broadcast discovery is relayed inside the room. First use downloads the pinned EasyTier release; Grant permission is a one-time system prompt for the TUN device and broadcast capture." : root.mp-room-invite;
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            if !root.mp-room-active: Btn {
+                                text: "Open to world";
+                                width: 150px;
+                                height: 38px;
+                                tooltip: "Create an invite-only VPN room for this game";
+                                a11y-label: "Open to world";
+                                clicked => { root.sb-open-to-world(); }
+                            }
+                            if root.mp-room-active: Btn {
+                                text: root.mp-invite-copied ? "Copied!" : "Copy invite";
+                                width: 150px;
+                                height: 38px;
+                                primary: true;
+                                tooltip: "Copy the room invite code to the clipboard";
+                                a11y-label: "Copy invite";
+                                clicked => { root.sb-copy-invite(); }
+                            }
+                            if root.mp-room-active: Btn {
+                                text: "Close room";
+                                width: 130px;
+                                height: 38px;
+                                tooltip: "Stop the room sidecars; the invite code stops working";
+                                a11y-label: "Close room";
+                                clicked => { root.sb-close-room(); }
+                            }
+                            if !root.mp-room-active: Btn {
+                                text: "Grant permission";
+                                width: 170px;
+                                height: 38px;
+                                tooltip: "One-time system prompt: TUN device and broadcast capture for rooms";
+                                a11y-label: "Grant room permission";
+                                clicked => { root.sb-room-grant(); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                spacing: 4px;
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "Instances allowed"; }
+                                Text {
+                                    text: "How many instances of this game may open at once on this computer. Layout, input and ceded instances are configured in the Multiplayer popup.";
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            Btn {
+                                text: "-";
+                                width: 42px;
+                                height: 38px;
+                                btn-enabled: root.mp-instances > 1;
+                                tooltip: "Allow one fewer instance";
+                                a11y-label: "Allow one fewer instance";
+                                clicked => { root.mp-instances-delta(-1); }
+                            }
+                            Text {
+                                text: root.mp-instances;
+                                color: Theme.text;
+                                font-size: 16px;
+                                font-weight: 700;
+                                width: 36px;
+                                height: 38px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            Btn {
+                                text: "+";
+                                width: 42px;
+                                height: 38px;
+                                btn-enabled: root.mp-instances < 16;
+                                tooltip: "Allow one more instance";
+                                a11y-label: "Allow one more instance";
+                                clicked => { root.mp-instances-delta(1); }
+                            }
+                        }
+                    }
+                }
+                Rectangle {
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    border-radius: 10px;
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 12px;
+                        alignment: start;
+                        SectionTitle { text: "Peers Connection Viewer"; }
+                        Text {
+                            text: "Active peers, connections and session information for the current game server.";
+                            color: Theme.muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        if root.mp-room-status != "": Text {
+                            text: root.mp-room-status;
+                            color: Theme.warn;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        if root.gs-peers.length == 0: Rectangle {
+                            height: 72px;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            background: Theme.surface-2;
+                            Text {
+                                text: "No active peers";
+                                color: Theme.muted;
+                                font-size: 13px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        for peer in root.gs-peers: Rectangle {
+                            height: 48px;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            background: Theme.surface-2;
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                spacing: 10px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 10px;
+                                        height: 10px;
+                                        border-radius: 5px;
+                                        background: Theme.ok;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    Text {
+                                        text: peer.name;
+                                        color: Theme.text;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        overflow: elide;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Text {
+                                        text: peer.detail;
+                                        color: Theme.muted;
+                                        font-size: 12px;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Right column: join by invite.
+            Rectangle {
+                horizontal-stretch: 2;
+                background: Theme.surface;
+                border-width: 1px;
+                border-color: Theme.border;
+                border-radius: 10px;
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+                    alignment: start;
+                    SectionTitle { text: "Join a game server"; }
+                    Text {
+                        text: "Paste the host's invite code and choose how you enter the session.";
+                        color: Theme.muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    LineEdit {
+                        height: 38px;
+                        text <=> root.gs-invite;
+                        placeholder-text: "vaultplay://room/...";
+                        accessible-label: "Room invite code";
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        ComboBox {
+                            height: 38px;
+                            horizontal-stretch: 1;
+                            model: ["My own local instance", "Instance ceded by the host"];
+                            current-index <=> root.gs-join-mode;
+                            accessible-label: "How you enter the session";
+                        }
+                        Btn {
+                            text: "Join";
+                            width: 110px;
+                            height: 38px;
+                            clicked => { root.gs-join(root.gs-invite, root.gs-join-mode); }
+                        }
+                    }
+                    Text {
+                        text: root.gs-join-mode == 1 ? "The host runs your instance and streams it to you; your input goes to that instance. No local input mapping." : "The game runs on this computer and joins the room LAN. Configure instances and input in the game's Multiplayer popup.";
+                        color: Theme.faint;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    if root.gs-join-status != "": Text {
+                        text: root.gs-join-status;
+                        color: Theme.warn;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+}

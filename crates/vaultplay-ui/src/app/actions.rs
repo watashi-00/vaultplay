@@ -1,6 +1,12 @@
 //! Split from the former single-file app module; see `app.rs`.
 
-use super::*;
+use super::{
+    category_names, close_dialog, entry_in_profile, invalidate_cover, open_dialog,
+    open_dialog_queued, persist, refresh_all, refresh_detail, refresh_library, sb_args_commit,
+    sb_compat_text_commit, sb_limits_commit, set_dialog_error, show_error, show_execution_error,
+    show_info, util, with_app, AppState, AppWindow, DialogKind, DialogState, Library, PathBuf,
+    RunKind, SystemTime, UNIX_EPOCH,
+};
 
 pub fn profile_clicked(ui: &AppWindow, state: &mut AppState, id: &str) {
     if id == "__new__" {
@@ -17,17 +23,17 @@ pub fn profile_clicked(ui: &AppWindow, state: &mut AppState, id: &str) {
         );
         return;
     }
-    if !state.search.is_empty() {
-        state.search.clear();
+    if !state.view.search.is_empty() {
+        state.view.search.clear();
         ui.set_search_text(String::new().into());
     }
     match state.lib.set_active_profile(id) {
         Ok(()) => {
             persist(ui, state);
             refresh_library(ui, state);
-            state.chip_focus_token = state.chip_focus_token.wrapping_add(1);
+            state.dialogs.chip_focus_token = state.dialogs.chip_focus_token.wrapping_add(1);
             ui.set_chip_focus_id(id.to_string().into());
-            ui.set_chip_focus_token(state.chip_focus_token);
+            ui.set_chip_focus_token(state.dialogs.chip_focus_token);
         }
         Err(e) => show_error(ui, state, &format!("{e}")),
     }
@@ -36,25 +42,25 @@ pub fn profile_clicked(ui: &AppWindow, state: &mut AppState, id: &str) {
 pub fn profile_arrow(ui: &AppWindow, state: &mut AppState, id: &str, dir: i32) {
     // Arrows move focus between chips (including New Profile); they do
     // not activate the neighbouring profile. Enter/Space activates.
-    let mut ids: Vec<String> = state.lib.profiles.iter().map(|p| p.id.clone()).collect();
+    let mut ids: Vec<String> = state.lib.profiles().iter().map(|p| p.id.clone()).collect();
     ids.push("__new__".to_string());
     let Some(pos) = ids.iter().position(|p| p == id) else {
         return;
     };
     let next = (pos as i32 + dir).clamp(0, ids.len().saturating_sub(1) as i32);
     if let Some(target) = ids.get(next as usize).cloned() {
-        state.chip_focus_token = state.chip_focus_token.wrapping_add(1);
+        state.dialogs.chip_focus_token = state.dialogs.chip_focus_token.wrapping_add(1);
         ui.set_chip_focus_id(target.into());
-        ui.set_chip_focus_token(state.chip_focus_token);
+        ui.set_chip_focus_token(state.dialogs.chip_focus_token);
     }
 }
 
 pub fn category_arrow(ui: &AppWindow, state: &mut AppState, index: i32, dir: i32) {
     let count = category_names().len() as i32 + 1;
     let next = (index + dir).clamp(0, count - 1);
-    state.cat_focus_token = state.cat_focus_token.wrapping_add(1);
+    state.dialogs.cat_focus_token = state.dialogs.cat_focus_token.wrapping_add(1);
     ui.set_cat_focus_index(next);
-    ui.set_cat_focus_token(state.cat_focus_token);
+    ui.set_cat_focus_token(state.dialogs.cat_focus_token);
 }
 
 pub fn profile_menu(ui: &AppWindow, state: &mut AppState, id: &str) {
@@ -63,8 +69,8 @@ pub fn profile_menu(ui: &AppWindow, state: &mut AppState, id: &str) {
         refresh_library(ui, state);
         return;
     };
-    state.menu_profile_id = Some(id.to_string());
-    state.restore_chip_id = Some(id.to_string());
+    state.models.menu_profile_id = Some(id.to_string());
+    state.dialogs.restore_chip_id = Some(id.to_string());
     ui.set_menu_profile_name(profile.name.clone().into());
     open_dialog(
         ui,
@@ -80,7 +86,7 @@ pub fn profile_menu(ui: &AppWindow, state: &mut AppState, id: &str) {
 }
 
 pub fn dialog_menu_action(ui: &AppWindow, state: &mut AppState, action: i32) {
-    let Some(id) = state.menu_profile_id.clone() else {
+    let Some(id) = state.models.menu_profile_id.clone() else {
         close_dialog(ui, state);
         return;
     };
@@ -92,7 +98,7 @@ pub fn dialog_menu_action(ui: &AppWindow, state: &mut AppState, action: i32) {
     };
     let count = state
         .lib
-        .entries
+        .entries()
         .iter()
         .filter(|e| entry_in_profile(e, &profile.id, &profile.name))
         .count();
@@ -135,7 +141,7 @@ pub(crate) fn open_delete_profile(
     name: &str,
     count: usize,
 ) {
-    if state.lib.profiles.len() <= 1 {
+    if state.lib.profiles().len() <= 1 {
         // Pre-check: never promise a move with nowhere to move to.
         open_dialog(
             ui,
@@ -153,10 +159,10 @@ pub(crate) fn open_delete_profile(
     }
     let destination = state
         .lib
-        .profiles
+        .profiles()
         .iter()
         .find(|p| p.id == "default" && p.id != id)
-        .or_else(|| state.lib.profiles.iter().find(|p| p.id != id))
+        .or_else(|| state.lib.profiles().iter().find(|p| p.id != id))
         .map(|p| p.name.clone())
         .unwrap_or_default();
     let body = if count == 0 {
@@ -185,7 +191,7 @@ pub(crate) fn open_delete_profile(
 pub fn dialog_delete_profile(ui: &AppWindow, state: &mut AppState) {
     // From the Manage dialog: switch to the delete confirmation for the
     // same profile that was being managed.
-    let Some(id) = state.dialog.target_id.clone() else {
+    let Some(id) = state.dialogs.current.target_id.clone() else {
         return;
     };
     let Some(profile) = state.lib.profile(&id).cloned() else {
@@ -194,7 +200,7 @@ pub fn dialog_delete_profile(ui: &AppWindow, state: &mut AppState) {
     };
     let count = state
         .lib
-        .entries
+        .entries()
         .iter()
         .filter(|e| entry_in_profile(e, &profile.id, &profile.name))
         .count();
@@ -202,7 +208,7 @@ pub fn dialog_delete_profile(ui: &AppWindow, state: &mut AppState) {
 }
 
 pub(crate) fn confirm_profile_dialog(ui: &AppWindow, state: &mut AppState) {
-    let kind = state.dialog.kind;
+    let kind = state.dialogs.current.kind;
     let name = ui.get_dlg_name().trim().to_string();
     let desc = ui.get_dlg_desc().trim().to_string();
     match kind {
@@ -226,7 +232,7 @@ pub(crate) fn confirm_profile_dialog(ui: &AppWindow, state: &mut AppState) {
                 set_dialog_error(ui, state, "Give the profile a name first.");
                 return;
             }
-            let Some(id) = state.dialog.target_id.clone() else {
+            let Some(id) = state.dialogs.current.target_id.clone() else {
                 close_dialog(ui, state);
                 return;
             };
@@ -240,7 +246,7 @@ pub(crate) fn confirm_profile_dialog(ui: &AppWindow, state: &mut AppState) {
             }
         }
         DialogKind::DeleteProfile => {
-            let Some(id) = state.dialog.target_id.clone() else {
+            let Some(id) = state.dialogs.current.target_id.clone() else {
                 close_dialog(ui, state);
                 return;
             };
@@ -267,7 +273,7 @@ pub(crate) fn confirm_profile_dialog(ui: &AppWindow, state: &mut AppState) {
 // ---------------------------------------------------------------------
 
 pub fn primary_action(ui: &AppWindow, state: &mut AppState) {
-    let Some(entry_id) = state.detail_id.clone() else {
+    let Some(entry_id) = state.view.detail_id.clone() else {
         return;
     };
     if state.removing_id.as_deref() == Some(entry_id.as_str()) {
@@ -317,7 +323,7 @@ pub fn primary_action(ui: &AppWindow, state: &mut AppState) {
 }
 
 pub fn detect_clicked(ui: &AppWindow, state: &mut AppState) {
-    if let Some(entry_id) = state.detail_id.clone() {
+    if let Some(entry_id) = state.view.detail_id.clone() {
         if state.removing_id.as_deref() == Some(entry_id.as_str()) {
             return;
         }
@@ -434,7 +440,7 @@ pub fn apply_installed(ui: &AppWindow, state: &mut AppState, entry_id: &str, ins
 }
 
 pub fn browse_exe(_ui: &AppWindow, state: &mut AppState) {
-    let Some(entry_id) = state.detail_id.clone() else {
+    let Some(entry_id) = state.view.detail_id.clone() else {
         return;
     };
     if state.removing_id.as_deref() == Some(entry_id.as_str()) {
@@ -462,7 +468,7 @@ pub fn browse_exe(_ui: &AppWindow, state: &mut AppState) {
                     // Close only the chooser this picker belonged
                     // to, never a dialog opened in the meantime.
                     if util::async_may_close_dialog(
-                        state.dialog.kind.as_i32(),
+                        state.dialogs.current.kind.as_i32(),
                         DialogKind::Chooser.as_i32(),
                     ) {
                         close_dialog(ui, state);
@@ -474,7 +480,7 @@ pub fn browse_exe(_ui: &AppWindow, state: &mut AppState) {
 }
 
 pub fn clear_installed(ui: &AppWindow, state: &mut AppState) {
-    let Some(entry_id) = state.detail_id.clone() else {
+    let Some(entry_id) = state.view.detail_id.clone() else {
         return;
     };
     if state.removing_id.as_deref() == Some(entry_id.as_str()) || state.running.is_some() {
@@ -495,7 +501,7 @@ pub fn clear_installed(ui: &AppWindow, state: &mut AppState) {
 }
 
 pub fn change_cover(_ui: &AppWindow, state: &mut AppState) {
-    let Some(entry_id) = state.detail_id.clone() else {
+    let Some(entry_id) = state.view.detail_id.clone() else {
         return;
     };
     if state.removing_id.as_deref() == Some(entry_id.as_str()) {
@@ -547,7 +553,7 @@ pub fn change_cover(_ui: &AppWindow, state: &mut AppState) {
 }
 
 pub fn remove_game_clicked(ui: &AppWindow, state: &mut AppState) {
-    let Some(entry_id) = state.detail_id.clone() else {
+    let Some(entry_id) = state.view.detail_id.clone() else {
         return;
     };
     let Some(entry) = state.lib.get(&entry_id).cloned() else {
@@ -582,7 +588,7 @@ pub fn remove_game_clicked(ui: &AppWindow, state: &mut AppState) {
 }
 
 pub(crate) fn confirm_remove(ui: &AppWindow, state: &mut AppState) {
-    let Some(entry_id) = state.dialog.target_id.clone() else {
+    let Some(entry_id) = state.dialogs.current.target_id.clone() else {
         close_dialog(ui, state);
         return;
     };
@@ -619,9 +625,9 @@ pub(crate) fn confirm_remove(ui: &AppWindow, state: &mut AppState) {
                 match result {
                     Ok(()) => match state.lib.remove(&entry_id) {
                         Ok(_removed) => {
-                            state.logs.remove(&entry_id);
-                            state.detail_id = None;
-                            state.page = 0;
+                            state.log.logs.remove(&entry_id);
+                            state.view.detail_id = None;
+                            state.view.page = 0;
                             ui.set_page(0);
                             persist(ui, state);
                             show_info(ui, state, "Game removed.");
@@ -656,13 +662,13 @@ pub(crate) fn confirm_remove(ui: &AppWindow, state: &mut AppState) {
 // ---------------------------------------------------------------------
 
 pub fn sb_profile_changed(ui: &AppWindow, state: &mut AppState, index: i32) {
-    if state.removing_id.is_some() && state.removing_id == state.detail_id {
+    if state.removing_id.is_some() && state.removing_id == state.view.detail_id {
         refresh_detail(ui, state, false);
         return;
     }
     let (Some(entry_id), Some(profile)) = (
-        state.detail_id.clone(),
-        state.lib.profiles.get(index.max(0) as usize).cloned(),
+        state.view.detail_id.clone(),
+        state.lib.profiles().get(index.max(0) as usize).cloned(),
     ) else {
         return;
     };
@@ -675,12 +681,12 @@ pub fn sb_profile_changed(ui: &AppWindow, state: &mut AppState, index: i32) {
 }
 
 pub fn sb_category_changed(ui: &AppWindow, state: &mut AppState, index: i32) {
-    if state.removing_id.is_some() && state.removing_id == state.detail_id {
+    if state.removing_id.is_some() && state.removing_id == state.view.detail_id {
         refresh_detail(ui, state, false);
         return;
     }
     let (Some(entry_id), Some(category)) = (
-        state.detail_id.clone(),
+        state.view.detail_id.clone(),
         category_names().get(index.max(0) as usize).cloned(),
     ) else {
         return;
@@ -709,7 +715,7 @@ pub fn export_backup_clicked(ui: &AppWindow, state: &mut AppState) {
 }
 
 pub fn export_game_backup_clicked(ui: &AppWindow, state: &mut AppState) {
-    let Some(entry_id) = state.detail_id.clone() else {
+    let Some(entry_id) = state.view.detail_id.clone() else {
         return;
     };
     export_backup_flow(ui, state, Some(entry_id));
@@ -847,7 +853,7 @@ pub fn import_backup_clicked(ui: &AppWindow, state: &mut AppState) {
 /// profile: saves, settings and the Wine prefix stay; only the
 /// installed-executable pointer is cleared before Install runs.
 pub fn reinstall_game_clicked(ui: &AppWindow, state: &mut AppState) {
-    let Some(entry_id) = state.detail_id.clone() else {
+    let Some(entry_id) = state.view.detail_id.clone() else {
         return;
     };
     if state.running.is_some() || state.removing_id.as_deref() == Some(entry_id.as_str()) {

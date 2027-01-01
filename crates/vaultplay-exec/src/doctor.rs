@@ -1,6 +1,10 @@
 //! Split from the former single-file executor; see `lib.rs`.
 
-use super::*;
+use super::{
+    collect_host_dlls, find_gamescope, find_proton_with_base, fs, host_libs_state, parse_display,
+    room, run_capture, stderr_of, wayland_socket_path, Command, HashSet, HostEnv, HostLibs,
+    MetadataExt, Path, PathBuf, PermissionsExt, SessionKind, Stdio,
+};
 
 /// One doctor finding. `fix` names the package or action that resolves a
 /// failure; it is empty when `ok`. `required` separates prerequisites for

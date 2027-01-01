@@ -1,0 +1,119 @@
+// Shared theme and model structs (split from main.slint).
+
+export global Theme {
+    out property <color> bg: #121212;
+    out property <color> surface: #1a1a1a;
+    out property <color> surface-2: #222222;
+    out property <color> surface-3: #2c2c2c;
+    out property <color> border: #333333;
+    out property <color> text: #f2f2f2;
+    out property <color> muted: #a8a8a8;
+    out property <color> faint: #9a9a9a; // >=4.5:1 on #121212 at 12px
+    out property <color> primary: #ffffff;
+    out property <color> on-primary: #000000;
+    out property <color> danger: #e5484d;
+    out property <color> danger-bg: #2a1517;
+    out property <color> ok: #46a758;
+    out property <color> warn: #f5b544;
+}
+
+export struct ProfileItem {
+    id: string,
+    name: string,
+    description: string,
+    count: int,
+    active: bool,
+    is-new: bool,
+}
+
+export struct ProfileRow {
+    items: [ProfileItem],
+}
+
+export struct CardItem {
+    id: string,
+    name: string,
+    status: string,
+    meta: string,
+    playtime: string,
+    cover: image,
+    has-cover: bool,
+    running: bool,
+    selected: bool,
+}
+
+export struct CardRow {
+    cards: [CardItem],
+}
+
+// Sidebar "My games" entry: icon (cover) + name, click opens the game.
+export struct SidebarGameItem {
+    id: string,
+    name: string,
+    cover: image,
+    has-cover: bool,
+    running: bool,
+    selected: bool,
+}
+
+export struct DoctorItem {
+    name: string,
+    ok: bool,
+    detail: string,
+    fix: string,
+}
+
+export struct CandidateItem {
+    label: string,
+    detail: string,
+    selected: bool,
+}
+
+export struct InputDeviceItem {
+    id: string,
+    name: string,
+    kind: string,
+    detail: string,
+    assigned-instance: int,
+    selected: bool,
+    connected: bool,
+}
+
+export struct InstanceSlotItem {
+    index: int,
+    label: string,
+    profile: string,
+    devices: string,
+    selected: bool,
+    empty: bool,
+    remote: bool,
+}
+
+export struct InstanceSlotRow {
+    slots: [InstanceSlotItem],
+}
+
+export struct LayoutPresetItem {
+    label: string,
+    cols: int,
+    rows: int,
+    selected: bool,
+}
+
+// One connected room peer in the Peers Connection Viewer.
+export struct PeerItem {
+    name: string,
+    detail: string,
+}
+
+// Changelog Markdown, pre-split in Rust: kind 0 = StyledText body
+// (paragraphs/lists/inline code), 1..6 = heading level, 7 = fenced
+// code, 8 = thematic break.
+export struct ChangelogBlockItem {
+    kind: int,
+    text: string,
+    body: styled-text,
+}
+
+// Flat button with visible keyboard focus. Used for every action so Tab
+// reaches primaries and Enter/Space always work.

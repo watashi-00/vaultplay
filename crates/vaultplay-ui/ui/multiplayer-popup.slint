@@ -1,0 +1,439 @@
+// MultiplayerPopup (split from main.slint; properties/callbacks are
+// bound to AppWindow at the instantiation site).
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme, InputDeviceItem, InstanceSlotRow, LayoutPresetItem } from "types.slint";
+import { Btn, Chip, SectionTitle } from "widgets.slint";
+
+export component MultiplayerPopup inherits Rectangle {
+    in property <length> window-width;
+    in property <length> window-height;
+    in property <int> mp-device-count: 0;
+    in property <[InputDeviceItem]> mp-devices;
+    in property <string> mp-game-name: "";
+    in property <int> mp-instances: 1;
+    in property <string> mp-layout-label: "1 x 1";
+    in property <int> mp-layout-rows: 1;
+    in property <[LayoutPresetItem]> mp-layouts;
+    in property <string> mp-selected-device: "";
+    in property <[InstanceSlotRow]> mp-slot-rows;
+    pure callback mp-can-drop(data-transfer) -> bool;
+    callback mp-device-clicked(string);
+    callback mp-device-unassign(string);
+    callback mp-input-dropped(int, string);
+    callback mp-instances-delta(int);
+    callback mp-layout-selected(int, int);
+    callback mp-popup-close();
+    callback mp-refresh-devices();
+    callback mp-slot-clicked(int);
+    callback mp-slot-remote(int);
+    pure callback mp-string-to-transfer(string) -> data-transfer;
+    pure callback mp-transfer-to-string(data-transfer) -> string;
+
+    width: root.window-width;
+    height: root.window-height;
+    background: #000000b8;
+    TouchArea { }
+    FocusScope {
+        width: parent.width;
+        height: parent.height;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.mp-popup-close();
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: min(1180px, root.window-width - 32px);
+                    height: min(860px, root.window-height - 32px);
+                    background: Theme.bg;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    border-radius: 12px;
+                    accessible-role: groupbox;
+                    accessible-label: "Multiplayer configuration";
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 12px;
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                spacing: 3px;
+                                horizontal-stretch: 1;
+                                SectionTitle { text: "Multiplayer — " + root.mp-game-name; }
+                                Text {
+                                    text: "Drag a detected device onto an instance. One instance accepts every input (split-screen); mapping is exclusive only with 2+ instances. Cede an instance to a remote player to disable its local input.";
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            Btn {
+                                text: "Refresh devices";
+                                width: 150px;
+                                height: 38px;
+                                clicked => { root.mp-refresh-devices(); }
+                            }
+                            Btn {
+                                text: "Close";
+                                width: 96px;
+                                height: 38px;
+                                clicked => { root.mp-popup-close(); }
+                            }
+                        }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalLayout {
+                                width: parent.visible-width;
+                                spacing: 16px;
+                            HorizontalLayout {
+                                spacing: 16px;
+                                alignment: start;
+                                // Instance layout canvas.
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    background: Theme.surface;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    border-radius: 10px;
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 12px;
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            VerticalLayout {
+                                                spacing: 3px;
+                                                horizontal-stretch: 1;
+                                                SectionTitle { text: "Instances and screen layout"; }
+                                                Text {
+                                                    text: root.mp-instances + (root.mp-instances == 1 ? " instance" : " instances") + " · layout " + root.mp-layout-label;
+                                                    color: Theme.muted;
+                                                    font-size: 12px;
+                                                }
+                                            }
+                                            Btn {
+                                                text: "-";
+                                                width: 42px;
+                                                height: 36px;
+                                                btn-enabled: root.mp-instances > 1;
+                                                tooltip: "Remove one instance";
+                                                a11y-label: "Remove one instance";
+                                                clicked => { root.mp-instances-delta(-1); }
+                                            }
+                                            Text {
+                                                text: root.mp-instances;
+                                                color: Theme.text;
+                                                font-size: 16px;
+                                                font-weight: 700;
+                                                width: 34px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            Btn {
+                                                text: "+";
+                                                width: 42px;
+                                                height: 36px;
+                                                btn-enabled: root.mp-instances < 16;
+                                                tooltip: "Add one instance";
+                                                a11y-label: "Add one instance";
+                                                clicked => { root.mp-instances-delta(1); }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            for preset in root.mp-layouts: Chip {
+                                                text: preset.label;
+                                                width: 76px;
+                                                selected: preset.selected;
+                                                clicked => {
+                                                    root.mp-layout-selected(preset.cols, preset.rows);
+                                                }
+                                            }
+                                        }
+                                        if root.mp-selected-device != "": Text {
+                                            text: "Selected input: " + root.mp-selected-device + ". Click an instance to assign it, or drag it there.";
+                                            color: Theme.warn;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                        VerticalLayout {
+                                            spacing: 10px;
+                                            for row in root.mp-slot-rows: HorizontalLayout {
+                                                spacing: 10px;
+                                                for slot in row.slots: Rectangle {
+                                                    horizontal-stretch: 1;
+                                                    height: root.mp-layout-rows <= 1 ? 196px
+                                                        : (root.mp-layout-rows == 2 ? 158px : 126px);
+                                                    background: slot.empty ? Theme.bg
+                                                        : (slot.selected ? Theme.surface-3 : Theme.surface-2);
+                                                    border-width: slot.selected ? 2px : 1px;
+                                                    border-color: slot.selected ? #ffffff : Theme.border;
+                                                    border-radius: 10px;
+                                                    opacity: slot.empty ? 0.45 : 1.0;
+                                                    if !slot.empty: slot-drop := DropArea {
+                                                        width: parent.width;
+                                                        height: parent.height;
+                                                        can-drop(event) => {
+                                                            root.mp-can-drop(event.data)
+                                                                ? DragAction.move : DragAction.none
+                                                        }
+                                                        dropped(event) => {
+                                                            root.mp-input-dropped(slot.index, root.mp-transfer-to-string(event.data));
+                                                            return DragAction.move;
+                                                        }
+                                                        Rectangle {
+                                                            width: parent.width;
+                                                            height: parent.height;
+                                                            background: slot-drop.has-drag ? #ffffff22 : transparent;
+                                                            border-width: slot-drop.has-drag ? 2px : 0px;
+                                                            border-color: #ffffff;
+                                                            border-radius: 10px;
+                                                        }
+                                                    }
+                                                    VerticalLayout {
+                                                        padding: 12px;
+                                                        spacing: 7px;
+                                                        if slot.empty: VerticalLayout {
+                                                            alignment: center;
+                                                            Text {
+                                                                text: "Empty cell";
+                                                                color: Theme.faint;
+                                                                font-size: 13px;
+                                                                horizontal-alignment: center;
+                                                            }
+                                                        }
+                                                        if !slot.empty: VerticalLayout {
+                                                            spacing: 7px;
+                                                            DragArea {
+                                                                data: root.mp-string-to-transfer("vaultplay-instance:" + slot.index);
+                                                                allow-move: true;
+                                                                opacity: self.dragging ? 0.45 : 1.0;
+                                                                Rectangle {
+                                                                    background: Theme.surface-3;
+                                                                    border-radius: 6px;
+                                                                    HorizontalLayout {
+                                                                        padding-left: 9px;
+                                                                        padding-right: 9px;
+                                                                        padding-top: 6px;
+                                                                        padding-bottom: 6px;
+                                                                        spacing: 8px;
+                                                                        Image {
+                                                                            source: @image-url("../assets/gamepad.svg");
+                                                                            width: 17px;
+                                                                            height: 17px;
+                                                                            colorize: Theme.text;
+                                                                        }
+                                                                        Text {
+                                                                            text: slot.label;
+                                                                            color: Theme.text;
+                                                                            font-size: 14px;
+                                                                            font-weight: 700;
+                                                                            horizontal-stretch: 1;
+                                                                            overflow: elide;
+                                                                        }
+                                                                        Text {
+                                                                            text: "drag";
+                                                                            color: Theme.faint;
+                                                                            font-size: 11px;
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            Text {
+                                                                text: slot.profile;
+                                                                color: Theme.faint;
+                                                                font-size: 11px;
+                                                                overflow: elide;
+                                                            }
+                                                            Text {
+                                                                text: slot.devices;
+                                                                color: Theme.muted;
+                                                                font-size: 12px;
+                                                                wrap: word-wrap;
+                                                                vertical-stretch: 1;
+                                                            }
+                                                            HorizontalLayout {
+                                                                spacing: 8px;
+                                                                Btn {
+                                                                    text: slot.remote ? "Remote" : (root.mp-selected-device == "" ? "Select" : "Assign here");
+                                                                    height: 32px;
+                                                                    horizontal-stretch: 1;
+                                                                    btn-enabled: !slot.remote;
+                                                                    tooltip: slot.remote ? "Local input is disabled for a ceded remote instance" : "Select this instance";
+                                                                    clicked => { root.mp-slot-clicked(slot.index); }
+                                                                }
+                                                                Btn {
+                                                                    text: slot.remote ? "Local" : "Cede";
+                                                                    height: 32px;
+                                                                    width: 72px;
+                                                                    tooltip: slot.remote ? "Take this instance back for local play" : "Cede this instance to a remote player selected by the host";
+                                                                    clicked => { root.mp-slot-remote(slot.index); }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Text {
+                                            text: root.mp-instances == 1 ? "Single instance: every controller stays available for in-game split-screen, plus any keyboard/mouse you assign. Input mapping becomes exclusive only when you add a second instance." : "Each instance keeps its own isolated profile, Wine prefix and saves. Assignments and layout are saved for this game; instance 1 uses them on Play. Launching extra instances together is the next runtime slice.";
+                                            color: Theme.faint;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                                // Detected input pool.
+                                Rectangle {
+                                    width: 330px;
+                                    background: Theme.surface;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    border-radius: 10px;
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 10px;
+                                        SectionTitle { text: "Input devices"; }
+                                        Text {
+                                            text: root.mp-instances == 1 ? root.mp-device-count + " detected on this computer. Single-instance split-screen accepts multiple inputs: player 1 is never limited to one device." : root.mp-device-count + " detected on this computer. Drag one onto an instance; with multiple instances, a device belongs to only one instance.";
+                                            color: Theme.muted;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                        ScrollView {
+                                            height: 560px;
+                                            VerticalLayout {
+                                                width: parent.visible-width;
+                                                spacing: 8px;
+                                                for device in root.mp-devices: DragArea {
+                                                    data: root.mp-string-to-transfer("vaultplay-input:" + device.id);
+                                                    allow-move: true;
+                                                    opacity: self.dragging ? 0.45 : 1.0;
+                                                    Rectangle {
+                                                        background: device.selected ? Theme.surface-3 : Theme.surface-2;
+                                                        border-width: device.selected ? 2px : 1px;
+                                                        border-color: device.selected ? #ffffff : Theme.border;
+                                                        border-radius: 9px;
+                                                        VerticalLayout {
+                                                            padding: 11px;
+                                                            spacing: 4px;
+                                                            HorizontalLayout {
+                                                                spacing: 8px;
+                                                                Image {
+                                                                    source: @image-url("../assets/gamepad.svg");
+                                                                    width: 18px;
+                                                                    height: 18px;
+                                                                    colorize: device.connected ? Theme.text : Theme.warn;
+                                                                }
+                                                                Text {
+                                                                    text: device.name;
+                                                                    color: Theme.text;
+                                                                    font-size: 13px;
+                                                                    font-weight: 700;
+                                                                    horizontal-stretch: 1;
+                                                                    overflow: elide;
+                                                                }
+                                                                Text {
+                                                                    text: device.kind;
+                                                                    color: Theme.faint;
+                                                                    font-size: 11px;
+                                                                }
+                                                            }
+                                                            Text {
+                                                                text: device.detail;
+                                                                color: Theme.muted;
+                                                                font-size: 11px;
+                                                                overflow: elide;
+                                                            }
+                                                            HorizontalLayout {
+                                                                spacing: 8px;
+                                                                Text {
+                                                                    text: device.assigned-instance > 0
+                                                                        ? "Instance " + device.assigned-instance
+                                                                        : "Unassigned";
+                                                                    color: device.assigned-instance > 0 ? Theme.ok : Theme.faint;
+                                                                    font-size: 11px;
+                                                                    font-weight: 600;
+                                                                    horizontal-stretch: 1;
+                                                                    vertical-alignment: center;
+                                                                }
+                                                                Btn {
+                                                                    text: device.selected ? "Selected" : "Select";
+                                                                    height: 28px;
+                                                                    width: 82px;
+                                                                    clicked => { root.mp-device-clicked(device.id); }
+                                                                }
+                                                                if device.assigned-instance > 0: Btn {
+                                                                    text: "Remove";
+                                                                    height: 28px;
+                                                                    width: 82px;
+                                                                    clicked => { root.mp-device-unassign(device.id); }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Text {
+                                            text: "Keyboard + mouse follows the focused window. Assigning a physical keyboard or mouse node exposes that exact evdev node to the instance; a keyboard can then read keys typed outside its window.";
+                                            color: Theme.warn;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                border-radius: 10px;
+                                opacity: 0.75;
+                                VerticalLayout {
+                                    padding: 16px;
+                                    spacing: 8px;
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        VerticalLayout {
+                                            spacing: 4px;
+                                            horizontal-stretch: 1;
+                                            SectionTitle { text: "Remote players (future)"; }
+                                            Text {
+                                                text: "A strong host PC will open remote instances for people the host selects: each selected guest gets an isolated instance streamed as video/audio and sends keyboard, mouse and controller input back. No public lobby and no automatic joins; the host approves who uses each slot. Guests never receive the game files or the host desktop.";
+                                                color: Theme.muted;
+                                                font-size: 12px;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                        Btn {
+                                            text: "Select person";
+                                            width: 190px;
+                                            height: 38px;
+                                            btn-enabled: false;
+                                            tooltip: "Remote hosting is designed but not implemented yet";
+                                            a11y-label: "Select person for a remote instance, coming later";
+                                        }
+                                    }
+                                    Text {
+                                        text: "Planned: host-selected people per slot, per-person invite links with host approval, hardware-encoded streams, encrypted direct or relayed connections, host pause/kick controls, and admission checks so the layout cannot oversubscribe the host. See docs/remote-multiplayer.md.";
+                                        color: Theme.faint;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

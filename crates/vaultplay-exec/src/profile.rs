@@ -1,6 +1,9 @@
 //! Split from the former single-file executor; see `lib.rs`.
 
-use super::*;
+use super::{
+    env_nonempty, err, fs, io_err, io_error, lock_profile, running_scopes, OpenOptionsExt, Path,
+    PathBuf, PermissionsExt, Read, Result, Write,
+};
 
 /// Data directory: `$SANDBOX_MANAGER_HOME` or `~/.local/share/sandbox-manager`.
 /// May be empty/relative when the environment is broken; every entry point

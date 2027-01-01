@@ -53,13 +53,13 @@ What happens on Open to world / Join:
 
 1. The host mints a room invite
    (`vaultplay://room/<name>/<secret>?host=10.144.144.1&ports=...`,
-   generated per room, see `crates/vaultplay-core/src/room.rs`).
+   generated per room, see `crates/vaultplay-room-proto`).
    The code carries the host room address and the UDP discovery
    ports to relay, so a guest needs nothing else. Legacy codes
    without the query part still parse with defaults.
 2. EasyTier is provisioned if needed: the official release is
    pinned (2.6.4, x86_64/aarch64) with a SHA-256 recorded in
-   `crates/vaultplay-exec/src/room.rs`, downloaded from GitHub
+   `crates/vaultplay-exec/src/room/provision.rs`, downloaded from GitHub
    releases into `~/.local/share/sandbox-manager/easytier/2.6.4/`,
    checksum-verified before extraction, and only
    `easytier-core`/`easytier-cli` are extracted (their own

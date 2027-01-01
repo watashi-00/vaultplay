@@ -4,8 +4,9 @@
 //! through the bundled sidecar, launch an already-installed game.
 //! This is room mode only: the game runs with the normal Windows
 //! account. VaultPlay isolation (bubblewrap/cgroups) is Linux-only;
-//! see docs/windows.md. The invite parser mirrors
-//! crates/vaultplay-core/src/room.rs (core links Linux-only deps).
+//! see docs/windows.md. Invite parsing, the relay list and the
+//! `easytier-core` argv come from vaultplay-room-proto, shared with
+//! the Linux build.
 //!
 //! Privilege boundary: the elevated helper re-validates every
 //! argument, verifies the bundled EasyTier/Wintun/WinDivert
@@ -23,18 +24,12 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use vaultplay_room_proto::{
+    easytier_command, redact_room_secret, room_ip, sha256::Sha256, EasytierOptions, RoomInvite,
+    DEFAULT_RELAYS, ROOM_GUEST_MAX, ROOM_GUEST_MIN, ROOM_HOST_IP,
+};
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const RELAYS: [&str; 6] = [
-    // Project relay fallback (Oracle, sa-saopaulo-1), vaultplay-*
-    // rooms only. Keep in sync with vaultplay-core DEFAULT_RELAYS.
-    "tcp://147.15.1.242:11010",
-    "udp://147.15.1.242:11010",
-    "tcp://easytier.weiai.org.cn:11010",
-    "udp://easytier.weiai.org.cn:11010",
-    "tcp://225284.xyz:11010",
-    "udp://us01.225284.xyz:11010",
-];
-const DEFAULT_PORTS: [u16; 5] = [9999, 27015, 27016, 7777, 28960];
 const RPC_PORTAL: &str = "127.0.0.1:15888";
 /// The one EasyTier listener port the sidecar is pinned to, so
 /// the firewall rule can scope by local port.
@@ -97,86 +92,6 @@ const PINNED_EASYTIER_FILES: [(&str, &str); 5] = [
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 const PINNED_EASYTIER_FILES: [(&str, &str); 0] = [];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Invite {
-    name: String,
-    secret: String,
-    host: Ipv4Addr,
-    ports: Vec<u16>,
-}
-
-fn parse_invite(code: &str) -> Result<Invite, String> {
-    let rest = code
-        .trim()
-        .strip_prefix("vaultplay://room/")
-        .ok_or("invite code must start with vaultplay://room/")?;
-    let (path, query) = match rest.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (rest, None),
-    };
-    let (name, secret) = path
-        .split_once('/')
-        .ok_or("invite code is missing its secret")?;
-    let valid = |s: &str| {
-        !s.is_empty()
-            && s.len() <= 64
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    };
-    if !valid(name) || !valid(secret) {
-        return Err("invite code contains invalid characters".into());
-    }
-    if !name.starts_with("vaultplay-") {
-        return Err("invite code is not a VaultPlay room".into());
-    }
-    let mut invite = Invite {
-        name: name.into(),
-        secret: secret.into(),
-        host: Ipv4Addr::new(10, 144, 144, 1),
-        ports: DEFAULT_PORTS.to_vec(),
-    };
-    if let Some(query) = query {
-        for pair in query.split('&') {
-            let (key, value) = pair
-                .split_once('=')
-                .ok_or("invite code has a malformed parameter")?;
-            match key {
-                "host" => {
-                    let ip: Ipv4Addr = value.parse().map_err(|_| "invite host is invalid")?;
-                    let o = ip.octets();
-                    if o[..3] != [10, 144, 144] || o[3] == 0 || o[3] == 255 {
-                        return Err("invite host is outside the room subnet".into());
-                    }
-                    invite.host = ip;
-                }
-                "ports" => {
-                    let mut ports = Vec::new();
-                    for part in value.split(',') {
-                        let part = part.trim();
-                        if part.is_empty() {
-                            continue;
-                        }
-                        let port: u16 =
-                            part.parse().map_err(|_| format!("invalid port {part:?}"))?;
-                        if port == 0 || port == 41414 {
-                            return Err(format!("port {port} is not allowed"));
-                        }
-                        if !ports.contains(&port) {
-                            ports.push(port);
-                        }
-                    }
-                    if ports.is_empty() || ports.len() > 16 {
-                        return Err("invite must carry 1 to 16 discovery ports".into());
-                    }
-                    invite.ports = ports;
-                }
-                _ => return Err("invite code has an unknown parameter".into()),
-            }
-        }
-    }
-    Ok(invite)
-}
-
 fn guest_ip() -> Ipv4Addr {
     // Random slot .2-.250, same scheme as the Linux guest; rejoining
     // re-rolls on the rare collision.
@@ -184,50 +99,46 @@ fn guest_ip() -> Ipv4Addr {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    let slot = 2 + ((nanos ^ (std::process::id() as u64).wrapping_mul(2654435761)) % 249) as u8;
-    Ipv4Addr::new(10, 144, 144, slot)
+    let span = u64::from(ROOM_GUEST_MAX - ROOM_GUEST_MIN + 1);
+    let slot = ROOM_GUEST_MIN
+        + ((nanos ^ (std::process::id() as u64).wrapping_mul(2654435761)) % span) as u8;
+    room_ip(slot)
 }
 
-fn easytier_args(invite: &Invite, hostname: &str, ip: Ipv4Addr) -> Vec<String> {
-    let mut args = vec![
-        "--network-name".into(),
-        invite.name.clone(),
-        "--hostname".into(),
-        hostname.into(),
-        "--ipv4".into(),
-        format!("{ip}/24"),
-        "--dev-name".into(),
-        "vaultplay0".into(),
-        "--rpc-portal".into(),
-        RPC_PORTAL.into(),
-        "--rpc-portal-whitelist".into(),
-        "127.0.0.1/32".into(),
-        "--relay-network-whitelist".into(),
-        String::new(),
-        "--latency-first".into(),
-        "true".into(),
-        "--console-log-level".into(),
-        "warn".into(),
-        // Pin the listeners to one known TCP/UDP port so the
-        // firewall rule scopes by local port; no ws/wg listeners,
-        // no SOCKS5, no port forwards, no subnet proxy.
-        "--listeners".into(),
-        format!("tcp://0.0.0.0:{EASYTIER_LISTEN_PORT}"),
-        format!("udp://0.0.0.0:{EASYTIER_LISTEN_PORT}"),
-        "--enable-udp-broadcast-relay".into(),
-        "true".into(),
-        "--peers".into(),
-    ];
-    args.extend(RELAYS.iter().map(|s| s.to_string()));
-    args
-}
-
-fn redact(line: &str, secret: &str) -> String {
-    if secret.is_empty() {
-        line.to_string()
-    } else {
-        line.replace(secret, "<room-secret>")
+/// `easytier-core` argv for the companion, built by the shared
+/// proto crate (secret travels in the environment, never argv).
+/// The program name is dropped: the caller spawns the bundled exe.
+fn easytier_args(invite: &RoomInvite, hostname: &str, ip: Ipv4Addr) -> Vec<String> {
+    let mut argv = easytier_command(
+        "easytier-core",
+        invite,
+        &EasytierOptions {
+            hostname: hostname.to_string(),
+            ipv4: ip,
+            relays: DEFAULT_RELAYS.iter().map(|s| s.to_string()).collect(),
+            rpc_portal: RPC_PORTAL.to_string(),
+            // Pin the listeners to one known TCP/UDP port so the
+            // firewall rule scopes by local port; no ws/wg
+            // listeners, no SOCKS5, no port forwards, no subnet
+            // proxy.
+            listeners: vec![
+                format!("tcp://0.0.0.0:{EASYTIER_LISTEN_PORT}"),
+                format!("udp://0.0.0.0:{EASYTIER_LISTEN_PORT}"),
+            ],
+        },
+    );
+    // Windows EasyTier relays UDP broadcast into the room (the
+    // Linux side uses VaultPlay's reflector instead).
+    argv.push("--enable-udp-broadcast-relay".into());
+    argv.push("true".into());
+    // The companion has always passed the room address with its
+    // /24; keep that exact form.
+    if let Some(pos) = argv.iter().position(|a| a == "--ipv4") {
+        if let Some(value) = argv.get_mut(pos + 1) {
+            *value = format!("{ip}/24");
+        }
     }
+    argv[1..].to_vec()
 }
 
 fn exe_dir() -> PathBuf {
@@ -303,140 +214,6 @@ fn sha256_file(path: &Path) -> io::Result<String> {
         .collect())
 }
 
-/// Minimal SHA-256 (FIPS 180-4), mirroring
-/// crates/vaultplay-core/src/sha256.rs: the Windows crate cannot
-/// depend on core (Linux-only deps), and two small verified
-/// implementations beat a crypto dependency for one hash check.
-struct Sha256 {
-    state: [u32; 8],
-    buffer: [u8; 64],
-    buffer_len: usize,
-    total_len: u64,
-}
-
-const SHA256_K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-];
-
-impl Sha256 {
-    fn new() -> Sha256 {
-        Sha256 {
-            state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-                0x5be0cd19,
-            ],
-            buffer: [0u8; 64],
-            buffer_len: 0,
-            total_len: 0,
-        }
-    }
-
-    fn update(&mut self, mut data: &[u8]) {
-        self.total_len = self.total_len.wrapping_add(data.len() as u64);
-        if self.buffer_len > 0 {
-            let take = (64 - self.buffer_len).min(data.len());
-            self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&data[..take]);
-            self.buffer_len += take;
-            data = &data[take..];
-            if self.buffer_len == 64 {
-                let block = self.buffer;
-                self.compress(&block);
-                self.buffer_len = 0;
-            }
-        }
-        while data.len() >= 64 {
-            let (block, rest) = data.split_at(64);
-            let mut owned = [0u8; 64];
-            owned.copy_from_slice(block);
-            self.compress(&owned);
-            data = rest;
-        }
-        if !data.is_empty() {
-            self.buffer[..data.len()].copy_from_slice(data);
-            self.buffer_len = data.len();
-        }
-    }
-
-    fn finalize(mut self) -> [u8; 32] {
-        let bit_len = self.total_len.wrapping_mul(8);
-        self.update(&[0x80]);
-        while self.buffer_len != 56 {
-            self.update(&[0]);
-        }
-        self.buffer[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        let block = self.buffer;
-        self.compress(&block);
-        let mut out = [0u8; 32];
-        for (i, word) in self.state.iter().enumerate() {
-            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-        }
-        out
-    }
-
-    fn compress(&mut self, block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) = (
-            self.state[0],
-            self.state[1],
-            self.state[2],
-            self.state[3],
-            self.state[4],
-            self.state[5],
-            self.state[6],
-            self.state[7],
-        );
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ (!e & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(SHA256_K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        for (slot, value) in self.state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-            *slot = slot.wrapping_add(value);
-        }
-    }
-}
-
-/// Absolute path to a System32 tool. The elevated helper must
-/// never resolve netsh/tasklist/PowerShell through PATH or the
-/// current directory.
 fn system32_exe(relative: &str) -> PathBuf {
     let root = env::var("SystemRoot")
         .ok()
@@ -891,7 +668,7 @@ fn run_helper(cfg: HelperConfig) -> i32 {
     let secret = env::var("ET_NETWORK_SECRET").unwrap_or_default();
     let mut log: Vec<String> = Vec::new();
     let push = |log: &mut Vec<String>, line: String| {
-        log.push(redact(&line, &secret));
+        log.push(redact_room_secret(&line, &secret));
         if log.len() > 200 {
             log.drain(..log.len() - 200);
         }
@@ -941,11 +718,11 @@ fn run_helper(cfg: HelperConfig) -> i32 {
     };
     let core = verified.core;
     let cli = verified.cli;
-    let invite = Invite {
-        name: cfg.name.clone(),
-        secret: secret.clone(),
-        host: Ipv4Addr::new(10, 144, 144, 1),
-        ports: cfg.ports.clone(),
+    let invite = RoomInvite {
+        network_name: cfg.name.clone(),
+        network_secret: secret.clone(),
+        host_ipv4: ROOM_HOST_IP,
+        discovery_ports: cfg.ports.clone(),
     };
     let ip = cfg.ip;
     let session = format!("{}-{}", cfg.parent_pid, std::process::id());
@@ -1006,7 +783,7 @@ fn run_helper(cfg: HelperConfig) -> i32 {
                         let mut lines: Vec<String> = fs::read_to_string(&status)
                             .map(|s| s.lines().map(|l| l.to_string()).collect())
                             .unwrap_or_default();
-                        lines.push(redact(line.trim_end(), &secret));
+                        lines.push(redact_room_secret(line.trim_end(), &secret));
                         if lines.len() > 200 {
                             lines.drain(..lines.len() - 200);
                         }
@@ -1131,7 +908,7 @@ fn run_companion(invite_arg: Option<String>) -> i32 {
             }
         }
     };
-    let invite = match parse_invite(&code) {
+    let invite = match RoomInvite::parse(&code) {
         Ok(i) => i,
         Err(e) => {
             eprintln!("Invalid invite: {e}");
@@ -1220,7 +997,7 @@ fn run_companion(invite_arg: Option<String>) -> i32 {
     let arg_list = [
         "--helper".to_string(),
         "--name".into(),
-        invite.name.clone(),
+        invite.network_name.clone(),
         "--ip".into(),
         ip.to_string(),
         "--hostname".into(),
@@ -1229,7 +1006,7 @@ fn run_companion(invite_arg: Option<String>) -> i32 {
         game.clone(),
         "--ports".into(),
         invite
-            .ports
+            .discovery_ports
             .iter()
             .map(|port| port.to_string())
             .collect::<Vec<_>>()
@@ -1253,12 +1030,15 @@ fn run_companion(invite_arg: Option<String>) -> i32 {
         ps_quote(&exe.to_string_lossy()),
         arg_list
     );
-    match powershell(&script, Some(&format!("{}\n", invite.secret))) {
+    match powershell(&script, Some(&format!("{}\n", invite.network_secret))) {
         Ok(out) if out.status.success() => {}
         Ok(out) => {
             eprintln!(
                 "Could not start the elevated helper (UAC declined?). {}",
-                redact(&String::from_utf8_lossy(&out.stderr), &invite.secret)
+                redact_room_secret(
+                    &String::from_utf8_lossy(&out.stderr),
+                    &invite.network_secret
+                )
             );
             return 1;
         }
@@ -1276,7 +1056,7 @@ fn run_companion(invite_arg: Option<String>) -> i32 {
         if let Ok(text) = fs::read_to_string(&status) {
             let lines: Vec<&str> = text.lines().collect();
             for line in lines.iter().skip(shown) {
-                println!("{}", redact(line, &invite.secret));
+                println!("{}", redact_room_secret(line, &invite.network_secret));
                 if line.contains("host visible") {
                     host_seen = true;
                 }
@@ -1294,15 +1074,15 @@ fn run_companion(invite_arg: Option<String>) -> i32 {
         thread::sleep(Duration::from_millis(500));
     }
     if host_seen {
-        println!("\nRoom is up. Host address in-game: {}", invite.host);
+        println!("\nRoom is up. Host address in-game: {}", invite.host_ipv4);
     } else {
         println!(
             "\nHost not visible yet (NAT/relay can take a while). \
              You can still launch and use the server browser, or direct IP {}.",
-            invite.host
+            invite.host_ipv4
         );
     }
-    println!("Discovery ports relayed: {:?}", invite.ports);
+    println!("Discovery ports relayed: {:?}", invite.discovery_ports);
 
     let mut game_child: Option<Child> = None;
     if !game.is_empty() {
@@ -1326,7 +1106,7 @@ fn run_companion(invite_arg: Option<String>) -> i32 {
     }
     println!(
         "\nPlay now. In the game, join the LAN server or connect to {}.",
-        invite.host
+        invite.host_ipv4
     );
     let _ = prompt("Press Enter here when you finish to leave the room: ");
     if let Some(mut child) = game_child {
@@ -1355,13 +1135,13 @@ fn main() {
             }
         }
     } else if args.first().map(|a| a.as_str()) == Some("--check") {
-        match args.get(1).map(|c| parse_invite(c)) {
+        match args.get(1).map(|c| RoomInvite::parse(c)) {
             Some(Ok(invite)) => {
                 println!(
                     "invite ok: room {} host {} ports {:?} guest {}",
-                    invite.name,
-                    invite.host,
-                    invite.ports,
+                    invite.network_name,
+                    invite.host_ipv4,
+                    invite.discovery_ports,
                     guest_ip()
                 );
                 0
@@ -1387,31 +1167,33 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vaultplay_room_proto::DEFAULT_DISCOVERY_PORTS;
 
     #[test]
     fn invite_parses_like_linux() {
-        let invite = parse_invite(
+        let invite = RoomInvite::parse(
             "vaultplay://room/vaultplay-game-abcd/0123abcd?host=10.144.144.1&ports=9999,27015",
         )
         .unwrap();
-        assert_eq!(invite.name, "vaultplay-game-abcd");
-        assert_eq!(invite.host, Ipv4Addr::new(10, 144, 144, 1));
-        assert_eq!(invite.ports, vec![9999, 27015]);
-        let legacy = parse_invite("vaultplay://room/vaultplay-legacy/s").unwrap();
-        assert_eq!(legacy.ports, DEFAULT_PORTS.to_vec());
-        assert!(parse_invite("https://example.com").is_err());
-        assert!(parse_invite("vaultplay://room/vaultplay-x/s?host=192.168.1.5").is_err());
-        assert!(parse_invite("vaultplay://room/vaultplay-x/s?ports=41414").is_err());
+        assert_eq!(invite.network_name, "vaultplay-game-abcd");
+        assert_eq!(invite.host_ipv4, Ipv4Addr::new(10, 144, 144, 1));
+        assert_eq!(invite.discovery_ports, vec![9999, 27015]);
+        let legacy = RoomInvite::parse("vaultplay://room/vaultplay-legacy/s").unwrap();
+        assert_eq!(legacy.discovery_ports, DEFAULT_DISCOVERY_PORTS.to_vec());
+        assert!(RoomInvite::parse("https://example.com").is_err());
+        assert!(RoomInvite::parse("vaultplay://room/vaultplay-x/s?host=192.168.1.5").is_err());
+        assert!(RoomInvite::parse("vaultplay://room/vaultplay-x/s?ports=41414").is_err());
         // Foreign EasyTier networks are not VaultPlay rooms.
-        assert!(parse_invite("vaultplay://room/other-network/s").is_err());
+        assert!(RoomInvite::parse("vaultplay://room/other-network/s").is_err());
     }
 
     #[test]
     fn easytier_args_never_carry_secret_or_socks() {
-        let invite = parse_invite("vaultplay://room/vaultplay-x/s3cr3tvalue").unwrap();
+        let invite = RoomInvite::parse("vaultplay://room/vaultplay-x/s3cr3tvalue").unwrap();
         let args = easytier_args(&invite, "friend", Ipv4Addr::new(10, 144, 144, 2));
         assert!(!args.iter().any(|a| a.contains("s3cr3tvalue")));
         assert!(args.iter().any(|a| a == "10.144.144.2/24"));
+        assert!(args.iter().any(|a| a == "--latency-first"));
         assert!(args.iter().any(|a| a == "vaultplay0"));
         assert!(args.iter().any(|a| a == "tcp://0.0.0.0:11010"));
         assert!(args.iter().any(|a| a == "udp://0.0.0.0:11010"));
@@ -1422,7 +1204,10 @@ mod tests {
 
     #[test]
     fn redaction_and_guest_slot() {
-        assert_eq!(redact("secret=abc", "abc"), "secret=<room-secret>");
+        assert_eq!(
+            redact_room_secret("secret=abc", "abc"),
+            "secret=<room-secret>"
+        );
         let ip = guest_ip();
         assert_eq!(ip.octets()[..3], [10, 144, 144]);
         assert!((2..=250).contains(&ip.octets()[3]));

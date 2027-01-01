@@ -1,0 +1,366 @@
+// LibraryPage (split from main.slint; properties/callbacks are
+// bound to AppWindow at the instantiation site).
+
+import { ComboBox, ListView, ScrollView } from "std-widgets.slint";
+import { Theme, ProfileRow, CardRow } from "types.slint";
+import { Btn, Chip, SectionTitle } from "widgets.slint";
+import { Card, ProfileChip } from "cards.slint";
+
+export component LibraryPage inherits Rectangle {
+    in property <int> cat-focus-index: -1;
+    in property <int> cat-focus-token: 0;
+    in property <[string]> categories;
+    in-out property <int> category-index: 0;
+    in property <string> chip-focus-id: "";
+    in property <int> chip-focus-token: 0;
+    in property <int> empty-kind: 0; // 0 none, 1 empty library, 2 no matches
+    in-out property <length> grid-viewport-y: 0px;
+    in-out property <float> grid-visible-height: 0;
+    in property <bool> import-loading: false;
+    in property <[ProfileRow]> profile-rows;
+    in property <bool> proton-found: false;
+    in property <int> restore-focus-target: 1;
+    in property <int> restore-focus-token: 0;
+    in property <int> result-count: 0;
+    in property <[CardRow]> rows;
+    in property <bool> searching: false;
+    in-out property <int> sort-index: 0;
+    in-out property <bool> view-list: false;
+    callback add-clicked();
+    callback card-clicked(string);
+    callback category-arrow(int, int);
+    callback category-changed(int);
+    callback clear-search();
+    callback grid-activate();
+    callback grid-move(int, int);
+    callback import-folder();
+    callback import-steam();
+    callback library-resized(float);
+    callback profile-arrow(string, int);
+    callback profile-clicked(string);
+    callback profile-menu(string);
+    callback proton-setup-clicked();
+    callback sort-changed(int);
+    callback view-changed(bool);
+
+    vertical-stretch: 1;
+    changed width => {
+        root.library-resized(self.width / 1px);
+    }
+    VerticalLayout {
+        padding: 24px;
+        spacing: 16px;
+        HorizontalLayout {
+            spacing: 12px;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                SectionTitle { text: "Profiles"; }
+            }
+            if root.searching: VerticalLayout {
+                alignment: center;
+                Text {
+                    text: root.result-count == 1
+                        ? "1 match in all profiles"
+                        : root.result-count + " matches in all profiles";
+                    color: Theme.muted;
+                    font-size: 13px;
+                }
+            }
+        }
+        // grouping profiles, wrapped rows; the area is
+        // capped at two rows and scrolls beyond that
+        // so many profiles cannot squeeze the grid.
+        ScrollView {
+            height: root.profile-rows.length <= 1 ? 64px
+                : (root.profile-rows.length == 2 ? 140px : 140px);
+            VerticalLayout {
+                width: parent.visible-width;
+                spacing: 12px;
+                for row in root.profile-rows: HorizontalLayout {
+                    spacing: 12px;
+                    alignment: start;
+                    for item in row.items: ProfileChip {
+                        item: item;
+                        focus-active: root.chip-focus-id == item.id;
+                        focus-token: root.chip-focus-token;
+                        clicked(id) => { root.profile-clicked(id); }
+                        menu(id) => { root.profile-menu(id); }
+                        arrow(id, dir) => { root.profile-arrow(id, dir); }
+                    }
+                }
+            }
+        }
+        // Compact filter row: fits 1024px wide
+        // (736px content) without overflow.
+        HorizontalLayout {
+            spacing: 8px;
+            for cat[i] in root.categories: Chip {
+                text: cat;
+                width: 76px;
+                selected: root.category-index == i;
+                chip-enabled: root.empty-kind != 1;
+                focus-active: root.cat-focus-index == i;
+                focus-token: root.cat-focus-token;
+                clicked => { root.category-changed(i); }
+                arrow(dir) => { root.category-arrow(i, dir); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            ComboBox {
+                width: 150px;
+                height: 36px;
+                enabled: root.empty-kind != 1;
+                model: ["Recently Played", "Title A-Z", "Status"];
+                current-index <=> root.sort-index;
+                accessible-label: "Sort items";
+                selected(value) => {
+                    root.sort-changed(self.current-index);
+                }
+            }
+            Btn {
+                width: 38px;
+                height: 36px;
+                has-icon: true;
+                icon: @image-url("../assets/grid.svg");
+                primary: !root.view-list;
+                btn-enabled: root.empty-kind != 1;
+                tooltip: "Grid view";
+                clicked => { root.view-changed(false); }
+            }
+            Btn {
+                width: 38px;
+                height: 36px;
+                has-icon: true;
+                icon: @image-url("../assets/list.svg");
+                primary: root.view-list;
+                btn-enabled: root.empty-kind != 1;
+                tooltip: "List view";
+                clicked => { root.view-changed(true); }
+            }
+        }
+        if root.empty-kind == 1: VerticalLayout {
+            vertical-stretch: 1;
+            alignment: center;
+            spacing: 12px;
+            HorizontalLayout {
+                alignment: center;
+                Image {
+                    source: @image-url("../assets/gamepad.svg");
+                    width: 56px;
+                    height: 56px;
+                    colorize: Theme.faint;
+                }
+            }
+            Text {
+                text: "Your library is empty";
+                color: Theme.text;
+                font-size: 20px;
+                font-weight: 700;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: "Add a Windows game or setup executable. It runs in an isolated profile with your real home invisible; network and limits follow your Settings defaults, shown before each add.";
+                color: Theme.muted;
+                font-size: 14px;
+                wrap: word-wrap;
+                horizontal-alignment: center;
+            }
+            HorizontalLayout {
+                alignment: center;
+                spacing: 10px;
+                Btn {
+                    text: "Add a game";
+                    has-icon: true;
+                    icon: @image-url("../assets/plus.svg");
+                    primary: true;
+                    width: 160px;
+                    clicked => { root.add-clicked(); }
+                }
+                Btn {
+                    text: root.import-loading ? "Scanning…" : "Import folder";
+                    width: 150px;
+                    btn-enabled: !root.import-loading;
+                    clicked => { root.import-folder(); }
+                }
+                Btn {
+                    text: "Import Steam";
+                    width: 150px;
+                    btn-enabled: !root.import-loading;
+                    clicked => { root.import-steam(); }
+                }
+                if !root.proton-found: Btn {
+                    text: "Set up Proton";
+                    width: 150px;
+                    clicked => { root.proton-setup-clicked(); }
+                }
+            }
+            Text {
+                text: "You can also drop .exe files anywhere on this screen.";
+                color: Theme.faint;
+                font-size: 12px;
+                horizontal-alignment: center;
+            }
+        }
+        if root.empty-kind == 2: VerticalLayout {
+            vertical-stretch: 1;
+            alignment: center;
+            spacing: 12px;
+            HorizontalLayout {
+                alignment: center;
+                Image {
+                    source: @image-url("../assets/search.svg");
+                    width: 48px;
+                    height: 48px;
+                    colorize: Theme.faint;
+                }
+            }
+            Text {
+                text: "No matches";
+                color: Theme.text;
+                font-size: 20px;
+                font-weight: 700;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: "Nothing in any profile matches this search and category.";
+                color: Theme.muted;
+                font-size: 14px;
+                horizontal-alignment: center;
+            }
+            HorizontalLayout {
+                alignment: center;
+                Btn {
+                    text: "Clear search and category";
+                    width: 210px;
+                    clicked => { root.clear-search(); }
+                }
+            }
+        }
+        if root.empty-kind == 3: VerticalLayout {
+            vertical-stretch: 1;
+            alignment: center;
+            spacing: 12px;
+            HorizontalLayout {
+                alignment: center;
+                Image {
+                    source: @image-url("../assets/folder.svg");
+                    width: 48px;
+                    height: 48px;
+                    colorize: Theme.faint;
+                }
+            }
+            Text {
+                text: "Nothing here yet";
+                color: Theme.text;
+                font-size: 20px;
+                font-weight: 700;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: "No items in this profile and category yet. Add one, or switch profile or category.";
+                color: Theme.muted;
+                font-size: 14px;
+                horizontal-alignment: center;
+            }
+            HorizontalLayout {
+                alignment: center;
+                spacing: 10px;
+                Btn {
+                    text: "Add a game";
+                    has-icon: true;
+                    icon: @image-url("../assets/plus.svg");
+                    primary: true;
+                    width: 160px;
+                    clicked => { root.add-clicked(); }
+                }
+            }
+        }
+        if root.empty-kind == 0: grid-scope := FocusScope {
+            vertical-stretch: 1;
+            accessible-role: groupbox;
+            accessible-label: "Library items. Use arrow keys to move the selection and Enter to open.";
+            property <int> focus-token: root.restore-focus-token;
+            changed focus-token => {
+                if (root.restore-focus-target == 1) {
+                    self.focus();
+                }
+            }
+            key-pressed(event) => {
+                if (event.text == Key.LeftArrow) {
+                    root.grid-move(-1, 0);
+                    return accept;
+                }
+                if (event.text == Key.RightArrow) {
+                    root.grid-move(1, 0);
+                    return accept;
+                }
+                if (event.text == Key.UpArrow) {
+                    root.grid-move(0, -1);
+                    return accept;
+                }
+                if (event.text == Key.DownArrow) {
+                    root.grid-move(0, 1);
+                    return accept;
+                }
+                if (event.text == Key.Return) {
+                    root.grid-activate();
+                    return accept;
+                }
+                if (event.text == " ") {
+                    return accept;
+                }
+                return reject;
+            }
+            key-released(event) => {
+                if (event.text == " ") {
+                    root.grid-activate();
+                    return accept;
+                }
+                return reject;
+            }
+            VerticalLayout {
+                spacing: 6px;
+                Text {
+                    text: grid-scope.has-focus
+                        ? "Arrow keys move the selection · Enter opens"
+                        : "Tab here, then use arrow keys and Enter";
+                    color: Theme.muted;
+                    font-size: 12px;
+                    height: 16px;
+                }
+                Rectangle {
+                vertical-stretch: 1;
+                border-width: grid-scope.has-focus ? 2px : 0px;
+                border-color: #ffffff;
+                border-radius: 10px;
+                ListView {
+                    width: parent.width;
+                    height: parent.height;
+                    content-y <=> root.grid-viewport-y;
+                    changed visible-height => {
+                        root.grid-visible-height = self.visible-height / 1px;
+                    }
+                    for row in root.rows: Rectangle {
+                        height: root.view-list ? 88px : 292px;
+                        HorizontalLayout {
+                            spacing: 16px;
+                            padding-bottom: 16px;
+                            alignment: start;
+                            for card in row.cards: Card {
+                                item: card;
+                                list-mode: root.view-list;
+                                width: root.view-list
+                                    ? parent.width
+                                    : 204px;
+                                clicked(id) => {
+                                    root.card-clicked(id);
+                                }
+                            }
+                        }
+                    }
+                }
+                }
+            }
+        }
+    }
+}

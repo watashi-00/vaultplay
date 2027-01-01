@@ -1,6 +1,14 @@
 //! Split from the former single-file core; see `lib.rs`.
 
-use super::*;
+use super::{
+    effective_network_mode, fold, graphics_compatibility_env, has_mz_magic, is_pe_file,
+    is_physical_input_token, now_secs, stem_tokens, valid_id, validate_command_args,
+    validate_graphics_compatibility, validate_limits, validate_source_path, BTreeMap, Bind,
+    Candidate, Component, DetectionReport, Entry, Error, Library, Ordering, Path, PathBuf, Result,
+    RunRequest, SnapshotReport, Value, DEFAULT_PIDS, DEFAULT_WINDOW_RESOLUTION, GAME_BIND_DST,
+    INPUT_AUTO_CONTROLLERS, MAX_INSTANCES, NETWORK_OFF, SNAPSHOT_CAP, SNAPSHOT_DIR_CAP,
+    TMP_COUNTER, UNIX_EPOCH, WINDOW_DEFAULT, WINDOW_VIRTUAL_DESKTOP,
+};
 
 impl Library {
     /// Map of profile-relative `.exe` path -> `[size, mtime_nanos]`

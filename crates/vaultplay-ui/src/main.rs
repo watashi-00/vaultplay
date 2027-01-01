@@ -45,7 +45,7 @@ fn apply_snapshot_page(ui: &AppWindow, state: &mut app::AppState, page: &str) {
             app::snapshot_room_online(ui, state);
         }
         "multiplayer-popup" => {
-            if let Some(first) = state.lib.entries.first() {
+            if let Some(first) = state.lib.entries().first() {
                 let id = first.id.clone();
                 app::open_detail(ui, state, &id);
                 app::mp_configure(ui, state);
@@ -82,17 +82,17 @@ fn apply_snapshot_page(ui: &AppWindow, state: &mut app::AppState, page: &str) {
         "profile-menu" => app::profile_menu(ui, state, "gaming"),
         "search-none" => app::search_edited(ui, state, "zzzz-no-match"),
         "list" => {
-            state.view_list = true;
+            state.view.view_list = true;
             app::refresh_library(ui, state);
         }
         "detail" => {
-            if let Some(first) = state.lib.entries.first() {
+            if let Some(first) = state.lib.entries().first() {
                 let id = first.id.clone();
                 app::open_detail(ui, state, &id);
             }
         }
         "remove" | "network" | "chooser" => {
-            if let Some(first) = state.lib.entries.first() {
+            if let Some(first) = state.lib.entries().first() {
                 let id = first.id.clone();
                 app::open_detail(ui, state, &id);
                 match page {
@@ -139,7 +139,7 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
-    let notices = lib.notices.clone();
+    let notices = lib.notices().to_vec();
 
     #[cfg(debug_assertions)]
     let offscreen_window = if std::env::var("VAULTPLAY_OFFSCREEN").is_ok()
@@ -175,24 +175,24 @@ fn main() -> std::process::ExitCode {
     // Bind the shared models once; refreshes rebuild them in place.
     {
         let st = state.borrow();
-        ui.set_profile_rows(ModelRc::from(st.profile_rows_model.clone()));
-        ui.set_categories(ModelRc::from(st.categories_model.clone()));
-        ui.set_rows(ModelRc::from(st.rows_model.clone()));
-        ui.set_my_games(ModelRc::from(st.my_games_model.clone()));
-        ui.set_profile_names(ModelRc::from(st.profile_names_model.clone()));
-        ui.set_category_names(ModelRc::from(st.category_names_model.clone()));
-        ui.set_doctor(ModelRc::from(st.doctor_model.clone()));
-        ui.set_candidates(ModelRc::from(st.candidates_model.clone()));
-        ui.set_import_items(ModelRc::from(st.import_model.clone()));
-        ui.set_changelog_blocks(ModelRc::from(st.changelog_model.clone()));
-        ui.set_mp_game_names(ModelRc::from(st.mp_game_names_model.clone()));
-        ui.set_mp_devices(ModelRc::from(st.mp_devices_model.clone()));
-        ui.set_mp_slot_rows(ModelRc::from(st.mp_slot_rows_model.clone()));
-        ui.set_mp_layouts(ModelRc::from(st.mp_layouts_model.clone()));
-        ui.set_gs_games(ModelRc::from(st.gs_games_model.clone()));
-        ui.set_gs_peers(ModelRc::from(st.gs_peers_model.clone()));
-        ui.set_sb_gpu_names(ModelRc::from(st.sb_gpu_names_model.clone()));
-        ui.set_sb_proton_names(ModelRc::from(st.sb_proton_names_model.clone()));
+        ui.set_profile_rows(ModelRc::from(st.models.profile_rows.clone()));
+        ui.set_categories(ModelRc::from(st.models.categories.clone()));
+        ui.set_rows(ModelRc::from(st.models.rows.clone()));
+        ui.set_my_games(ModelRc::from(st.models.my_games.clone()));
+        ui.set_profile_names(ModelRc::from(st.models.profile_names.clone()));
+        ui.set_category_names(ModelRc::from(st.models.category_names.clone()));
+        ui.set_doctor(ModelRc::from(st.models.doctor.clone()));
+        ui.set_candidates(ModelRc::from(st.models.candidates.clone()));
+        ui.set_import_items(ModelRc::from(st.models.import.clone()));
+        ui.set_changelog_blocks(ModelRc::from(st.models.changelog.clone()));
+        ui.set_mp_game_names(ModelRc::from(st.models.game_names.clone()));
+        ui.set_mp_devices(ModelRc::from(st.models.devices.clone()));
+        ui.set_mp_slot_rows(ModelRc::from(st.models.slot_rows.clone()));
+        ui.set_mp_layouts(ModelRc::from(st.models.layouts.clone()));
+        ui.set_gs_games(ModelRc::from(st.models.games.clone()));
+        ui.set_gs_peers(ModelRc::from(st.models.peers.clone()));
+        ui.set_sb_gpu_names(ModelRc::from(st.models.gpu_names.clone()));
+        ui.set_sb_proton_names(ModelRc::from(st.models.proton_names.clone()));
     }
 
     wire_callbacks(&ui);
@@ -232,16 +232,16 @@ fn main() -> std::process::ExitCode {
         }
         if std::env::var("VAULTPLAY_OFFSCREEN").is_err() {
             app::doctor_refresh(ui, state);
-            if state.lib.settings.update_checks {
+            if state.lib.settings().update_checks {
                 app::update_check(ui, state, false);
             }
             let current = env!("CARGO_PKG_VERSION");
-            if !state.lib.entries.is_empty()
-                && state.lib.settings.last_seen_version.as_deref() != Some(current)
+            if !state.lib.entries().is_empty()
+                && state.lib.settings().last_seen_version.as_deref() != Some(current)
             {
                 app::changelog_clicked(ui, state);
-            } else if state.lib.settings.last_seen_version.is_none() {
-                state.lib.settings.last_seen_version = Some(current.to_string());
+            } else if state.lib.settings().last_seen_version.is_none() {
+                state.lib.settings_mut().last_seen_version = Some(current.to_string());
                 let _ = state.lib.save();
             }
         }
@@ -388,13 +388,13 @@ fn wire_callbacks(ui: &AppWindow) {
     });
     ui.on_sort_changed(|index| {
         app::with_app(move |ui, st| {
-            st.sort_index = index.max(0) as usize;
+            st.view.sort_index = index.max(0) as usize;
             app::refresh_library(ui, st);
         });
     });
     ui.on_view_changed(|list| {
         app::with_app(move |ui, st| {
-            st.view_list = list;
+            st.view.view_list = list;
             app::refresh_library(ui, st);
         });
     });

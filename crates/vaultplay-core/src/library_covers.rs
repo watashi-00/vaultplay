@@ -1,6 +1,9 @@
 //! Split from the former single-file core; see `lib.rs`.
 
-use super::*;
+use super::{
+    acquire_lock, capitalize, covers, ensure_dir_0700, now_secs, valid_id, write_atomic, Entry,
+    Error, Library, Path, PathBuf, Result, SteamCoverOutcome, STEAM_RETRY_SECS,
+};
 
 impl Library {
     /// Resolve a local cover, in spec order: manually chosen cover,

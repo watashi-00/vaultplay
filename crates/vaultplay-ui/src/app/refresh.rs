@@ -1,6 +1,11 @@
 //! Split from the former single-file app module; see `app.rs`.
 
-use super::*;
+use super::{
+    cached_local_cover, category_names, cover_image, entry_in_profile, now_unix,
+    profile_display_name, proton_found, refresh_multiplayer, update_status_text, util, AppState,
+    AppWindow, CandidateItem, CardItem, CardRow, DoctorItem, Entry, Instant, Model, ModelRc,
+    PathBuf, ProfileItem, ProfileRow, SidebarGameItem, VecModel,
+};
 
 /// GPU list, cached: sysfs probing on every detail refresh is
 /// wasted work; hardware does not change minute to minute.
@@ -31,30 +36,138 @@ pub fn cached_proton_dirs(state: &mut AppState) -> Vec<PathBuf> {
 }
 
 pub fn refresh_all(ui: &AppWindow, state: &mut AppState) {
-    ui.set_page(state.page);
+    ui.set_page(state.view.page);
     refresh_library(ui, state);
-    if state.page == 1 {
+    if state.view.page == 1 {
         refresh_detail(ui, state, false);
     }
-    if state.page == 2 {
+    if state.view.page == 2 {
         refresh_settings(ui, state, false);
     }
-    if state.page == 3 {
+    if state.view.page == 3 {
         refresh_multiplayer(ui, state, false);
     }
     refresh_dialog(ui, state);
+}
+
+/// One library card, shared by the full refresh and `refresh_entry`.
+fn card_item(state: &mut AppState, entry: &Entry, searching: bool) -> CardItem {
+    let (cover, has_cover) = cover_image(state, entry);
+    let status = if state.removing_id.as_deref() == Some(entry.id.as_str()) {
+        "Removing…".to_string()
+    } else {
+        util::display_status(
+            state.lib.status(entry),
+            std::path::Path::new(&entry.source_exe).is_file(),
+            entry.installed_exe.is_some(),
+        )
+    };
+    let meta = if searching {
+        format!(
+            "{} · {}",
+            profile_display_name(state, entry),
+            entry.category
+        )
+    } else {
+        entry.category.clone()
+    };
+    CardItem {
+        id: entry.id.clone().into(),
+        name: entry.name.clone().into(),
+        status: status.into(),
+        meta: meta.into(),
+        playtime: if entry.play_seconds == 0 {
+            "Not played".into()
+        } else {
+            util::format_playtime(entry.play_seconds).into()
+        },
+        cover,
+        has_cover,
+        running: state.running.as_ref().map(|r| r.entry_id.as_str()) == Some(entry.id.as_str()),
+        selected: state.view.selected_id.as_deref() == Some(entry.id.as_str()),
+    }
+}
+
+/// One sidebar "My games" row, shared by refresh and `refresh_entry`.
+fn sidebar_item(state: &mut AppState, entry: &Entry) -> SidebarGameItem {
+    let (cover, has_cover) = cover_image(state, entry);
+    SidebarGameItem {
+        id: entry.id.clone().into(),
+        name: entry.name.clone().into(),
+        cover,
+        has_cover,
+        running: state.running.as_ref().map(|r| r.entry_id.as_str()) == Some(entry.id.as_str()),
+        selected: state.view.page == 1
+            && state.view.detail_id.as_deref() == Some(entry.id.as_str()),
+    }
+}
+
+/// Targeted refresh for one entry (cover arrived, run finished,
+/// playtime credited): update its card, sidebar row and Game
+/// Servers card in place and the detail page if it shows this
+/// entry, instead of rebuilding every model via `refresh_all`.
+/// Falls back to a full library refresh when the entry is gone
+/// (removal changes counts/order, which is not a targeted update).
+/// Model signatures are left stale on purpose: the next full
+/// refresh rebuilds and re-signs, so nothing can drift.
+pub fn refresh_entry(ui: &AppWindow, state: &mut AppState, entry_id: &str) {
+    let Some(entry) = state.lib.get(entry_id).cloned() else {
+        refresh_library(ui, state);
+        return;
+    };
+    let searching = !state.view.search.trim().is_empty();
+    let card = card_item(state, &entry, searching);
+    for row in &state.models.row_cards {
+        for index in 0..row.row_count() {
+            if row
+                .row_data(index)
+                .map(|c| c.id == card.id)
+                .unwrap_or(false)
+            {
+                row.set_row_data(index, card.clone());
+            }
+        }
+    }
+    let sidebar = sidebar_item(state, &entry);
+    for index in 0..state.models.my_games.row_count() {
+        if state
+            .models
+            .my_games
+            .row_data(index)
+            .map(|item| item.id == sidebar.id)
+            .unwrap_or(false)
+        {
+            state.models.my_games.set_row_data(index, sidebar.clone());
+        }
+    }
+    for index in 0..state.models.games.row_count() {
+        if let Some(mut gs_card) = state.models.games.row_data(index) {
+            if gs_card.id == card.id {
+                gs_card.status = state.lib.status(&entry).into();
+                gs_card.cover = card.cover.clone();
+                gs_card.has_cover = card.has_cover;
+                gs_card.running = card.running;
+                state.models.games.set_row_data(index, gs_card);
+            }
+        }
+    }
+    ui.set_busy(state.running.is_some());
+    ui.set_stopping(state.running.as_ref().map(|r| r.stopping).unwrap_or(false));
+    if state.view.page == 1 && state.view.detail_id.as_deref() == Some(entry_id) {
+        refresh_detail(ui, state, false);
+    }
 }
 
 pub fn refresh_library(ui: &AppWindow, state: &mut AppState) {
     // Profile chips (wrapped rows computed from the content width).
     let mut items: Vec<ProfileItem> = state
         .lib
-        .profiles
+        .profiles()
         .iter()
         .map(|p| {
             let count = state
                 .lib
-                .entries
+                .entries()
                 .iter()
                 .filter(|e| entry_in_profile(e, &p.id, &p.name))
                 .count();
@@ -63,7 +176,7 @@ pub fn refresh_library(ui: &AppWindow, state: &mut AppState) {
                 name: p.name.clone().into(),
                 description: p.description.clone().into(),
                 count: count as i32,
-                active: state.lib.active_profile == p.id || state.lib.active_profile == p.name,
+                active: state.lib.active_profile() == p.id || state.lib.active_profile() == p.name,
                 is_new: false,
             }
         })
@@ -78,7 +191,7 @@ pub fn refresh_library(ui: &AppWindow, state: &mut AppState) {
     });
     let profile_sig = format!(
         "{}|{:?}",
-        state.profile_columns,
+        state.view.profile_columns,
         items
             .iter()
             .map(|i| format!(
@@ -87,47 +200,47 @@ pub fn refresh_library(ui: &AppWindow, state: &mut AppState) {
             ))
             .collect::<Vec<_>>()
     );
-    if profile_sig != state.profile_sig {
-        state.profile_sig = profile_sig;
-        let profile_rows: Vec<ProfileRow> = util::chunk_rows(&items, state.profile_columns)
+    if profile_sig != state.models.profile_sig {
+        state.models.profile_sig = profile_sig;
+        let profile_rows: Vec<ProfileRow> = util::chunk_rows(&items, state.view.profile_columns)
             .into_iter()
             .map(|row| ProfileRow {
                 items: ModelRc::new(VecModel::from(row)),
             })
             .collect();
-        state.profile_rows_model.set_vec(profile_rows);
+        state.models.profile_rows.set_vec(profile_rows);
     }
 
-    if state.categories_model.row_count() == 0 {
+    if state.models.categories.row_count() == 0 {
         let mut cats: Vec<slint::SharedString> = vec!["All".into()];
         cats.extend(category_names().into_iter().map(Into::into));
-        state.categories_model.set_vec(cats);
+        state.models.categories.set_vec(cats);
     }
     ui.set_busy(state.running.is_some());
     ui.set_stopping(state.running.as_ref().map(|r| r.stopping).unwrap_or(false));
-    ui.set_category_index(state.category_index as i32);
-    ui.set_sort_index(state.sort_index as i32);
-    ui.set_view_list(state.view_list);
+    ui.set_category_index(state.view.category_index as i32);
+    ui.set_sort_index(state.view.sort_index as i32);
+    ui.set_view_list(state.view.view_list);
 
     // Filter: search covers every profile; otherwise the active one.
-    let searching = !state.search.trim().is_empty();
-    let active = state.lib.active_profile.clone();
+    let searching = !state.view.search.trim().is_empty();
+    let active = state.lib.active_profile().to_string();
     let active_name = state
         .lib
-        .profiles
+        .profiles()
         .iter()
         .find(|p| p.id == active || p.name == active)
         .map(|p| p.name.clone())
         .unwrap_or_else(|| active.clone());
-    let wanted_category: Option<String> = if state.category_index == 0 {
+    let wanted_category: Option<String> = if state.view.category_index == 0 {
         None
     } else {
-        category_names().get(state.category_index - 1).cloned()
+        category_names().get(state.view.category_index - 1).cloned()
     };
-    let query = state.search.clone();
+    let query = state.view.search.clone();
     let mut refs: Vec<&Entry> = state
         .lib
-        .entries
+        .entries()
         .iter()
         .filter(|e| {
             if let Some(cat) = &wanted_category {
@@ -147,66 +260,37 @@ pub fn refresh_library(ui: &AppWindow, state: &mut AppState) {
             }
         })
         .collect();
-    let mode = match state.sort_index {
+    let mode = match state.view.sort_index {
         1 => "title",
         2 => "status",
         _ => "recent",
     };
     vaultplay_core::sort_entries(&mut refs, mode);
     let entries: Vec<Entry> = refs.into_iter().cloned().collect();
-    state.visible_ids = entries.iter().map(|e| e.id.clone()).collect();
+    state.view.visible_ids = entries.iter().map(|e| e.id.clone()).collect();
     if !state
+        .view
         .selected_id
         .as_ref()
-        .map(|id| state.visible_ids.contains(id))
+        .map(|id| state.view.visible_ids.contains(id))
         .unwrap_or(false)
     {
-        state.selected_id = state.visible_ids.first().cloned();
+        state.view.selected_id = state.view.visible_ids.first().cloned();
     }
 
-    let running_id = state.running.as_ref().map(|r| r.entry_id.clone());
     let mut cards: Vec<CardItem> = Vec::with_capacity(entries.len());
     for entry in &entries {
-        let (cover, has_cover) = cover_image(state, entry);
-        let status = if state.removing_id.as_deref() == Some(entry.id.as_str()) {
-            "Removing…".to_string()
-        } else {
-            util::display_status(
-                state.lib.status(entry),
-                std::path::Path::new(&entry.source_exe).is_file(),
-                entry.installed_exe.is_some(),
-            )
-        };
-        let meta = if searching {
-            format!(
-                "{} · {}",
-                profile_display_name(state, entry),
-                entry.category
-            )
-        } else {
-            entry.category.clone()
-        };
-        cards.push(CardItem {
-            id: entry.id.clone().into(),
-            name: entry.name.clone().into(),
-            status: status.into(),
-            meta: meta.into(),
-            playtime: if entry.play_seconds == 0 {
-                "Not played".into()
-            } else {
-                util::format_playtime(entry.play_seconds).into()
-            },
-            cover,
-            has_cover,
-            running: running_id.as_deref() == Some(entry.id.as_str()),
-            selected: state.selected_id.as_deref() == Some(entry.id.as_str()),
-        });
+        cards.push(card_item(state, entry, searching));
     }
-    let columns = if state.view_list { 1 } else { state.columns };
+    let columns = if state.view.view_list {
+        1
+    } else {
+        state.view.columns
+    };
     let rows_sig = format!(
         "{}|{}|{:?}",
         columns,
-        state.view_list,
+        state.view.view_list,
         cards
             .iter()
             .map(|c| format!(
@@ -226,18 +310,24 @@ pub fn refresh_library(ui: &AppWindow, state: &mut AppState) {
         })
         .collect();
     let rows_sig = format!("{rows_sig}|{cover_paths:?}");
-    if rows_sig != state.rows_sig {
-        state.rows_sig = rows_sig;
-        let rows: Vec<CardRow> = util::chunk_rows(&cards, columns)
+    if rows_sig != state.models.rows_sig {
+        state.models.rows_sig = rows_sig;
+        state.models.row_cards = util::chunk_rows(&cards, columns)
             .into_iter()
+            .map(|row| std::rc::Rc::new(VecModel::from(row)))
+            .collect();
+        let rows: Vec<CardRow> = state
+            .models
+            .row_cards
+            .iter()
             .map(|row| CardRow {
-                cards: ModelRc::new(VecModel::from(row)),
+                cards: ModelRc::from(row.clone()),
             })
             .collect();
-        state.rows_model.set_vec(rows);
+        state.models.rows.set_vec(rows);
     }
 
-    let empty_kind = if state.lib.entries.is_empty() {
+    let empty_kind = if state.lib.entries().is_empty() {
         1
     } else if cards.is_empty() && searching {
         2
@@ -260,21 +350,12 @@ pub fn refresh_library(ui: &AppWindow, state: &mut AppState) {
 /// `on_my_game_clicked` in main). Rebuilt only when the signature
 /// changes so sidebar focus survives unrelated refreshes.
 pub fn refresh_my_games(state: &mut AppState) {
-    let mut refs: Vec<&Entry> = state.lib.entries.iter().collect();
+    let mut refs: Vec<&Entry> = state.lib.entries().iter().collect();
     vaultplay_core::sort_entries(&mut refs, "recent");
     let entries: Vec<Entry> = refs.into_iter().cloned().collect();
-    let running_id = state.running.as_ref().map(|r| r.entry_id.clone());
     let mut items: Vec<SidebarGameItem> = Vec::with_capacity(entries.len());
     for entry in &entries {
-        let (cover, has_cover) = cover_image(state, entry);
-        items.push(SidebarGameItem {
-            id: entry.id.clone().into(),
-            name: entry.name.clone().into(),
-            cover,
-            has_cover,
-            running: running_id.as_deref() == Some(entry.id.as_str()),
-            selected: state.page == 1 && state.detail_id.as_deref() == Some(entry.id.as_str()),
-        });
+        items.push(sidebar_item(state, entry));
     }
     let cover_paths: Vec<String> = entries
         .iter()
@@ -294,19 +375,19 @@ pub fn refresh_my_games(state: &mut AppState) {
             ))
             .collect::<Vec<_>>()
     );
-    if sig != state.my_games_sig {
-        state.my_games_sig = sig;
-        state.my_games_model.set_vec(items);
+    if sig != state.models.my_games_sig {
+        state.models.my_games_sig = sig;
+        state.models.my_games.set_vec(items);
     }
 }
 
 pub fn refresh_detail(ui: &AppWindow, state: &mut AppState, force_fields: bool) {
-    let Some(detail_id) = state.detail_id.clone() else {
+    let Some(detail_id) = state.view.detail_id.clone() else {
         return;
     };
     let Some(entry) = state.lib.get(&detail_id).cloned() else {
-        state.page = 0;
-        state.detail_id = None;
+        state.view.page = 0;
+        state.view.detail_id = None;
         ui.set_page(0);
         refresh_library(ui, state);
         return;
@@ -426,7 +507,7 @@ pub fn refresh_detail(ui: &AppWindow, state: &mut AppState, force_fields: bool) 
     refresh_combo_models(state);
     let sb_profile = state
         .lib
-        .profiles
+        .profiles()
         .iter()
         .position(|p| p.id == entry.sandbox_profile || p.name == entry.sandbox_profile)
         .unwrap_or(0);
@@ -452,7 +533,7 @@ pub fn refresh_detail(ui: &AppWindow, state: &mut AppState, force_fields: bool) 
         _ => 0,
     });
     let gpu_labels = vaultplay_core::gpu_dropdown_labels(&cached_gpus(state));
-    state.sb_gpu_names_model.set_vec(
+    state.models.gpu_names.set_vec(
         gpu_labels
             .into_iter()
             .map(slint::SharedString::from)
@@ -486,7 +567,7 @@ pub fn refresh_detail(ui: &AppWindow, state: &mut AppState, force_fields: bool) 
                 format!("Missing: {name}")
             }
         }));
-        state.sb_proton_names_model.set_vec(
+        state.models.proton_names.set_vec(
             labels
                 .into_iter()
                 .map(slint::SharedString::from)
@@ -500,7 +581,7 @@ pub fn refresh_detail(ui: &AppWindow, state: &mut AppState, force_fields: bool) 
                 .unwrap_or(0),
             None => 0,
         });
-        state.sb_proton_dirs = dirs;
+        state.models.proton_dirs = dirs;
     }
     ui.set_d_is_setup(entry.kind == "setup" && !playable);
     if force_fields {
@@ -523,6 +604,7 @@ pub fn refresh_detail(ui: &AppWindow, state: &mut AppState, force_fields: bool) 
     // Only push the (potentially 20k-line) log text into Slint when
     // it actually changed; refreshes happen far more often.
     let (log_sig, log_count) = state
+        .log
         .logs
         .get(&entry.id)
         .map(|l| {
@@ -532,10 +614,11 @@ pub fn refresh_detail(ui: &AppWindow, state: &mut AppState, force_fields: bool) 
             )
         })
         .unwrap_or_default();
-    if log_sig != state.log_shown_sig {
-        state.log_shown_sig = log_sig;
+    if log_sig != state.log.shown_sig {
+        state.log.shown_sig = log_sig;
         let empty = String::new();
         let log_text = state
+            .log
             .logs
             .get(&entry.id)
             .map(|l| l.text())
@@ -547,9 +630,9 @@ pub fn refresh_detail(ui: &AppWindow, state: &mut AppState, force_fields: bool) 
 }
 
 pub fn refresh_settings(ui: &AppWindow, state: &mut AppState, force_fields: bool) {
-    ui.set_set_net(state.lib.settings.net);
-    ui.set_steam_covers(state.lib.settings.steam_covers);
-    ui.set_update_checks(state.lib.settings.update_checks);
+    ui.set_set_net(state.lib.settings().net);
+    ui.set_steam_covers(state.lib.settings().steam_covers);
+    ui.set_update_checks(state.lib.settings().update_checks);
     ui.set_update_loading(state.update_loading);
     ui.set_update_status(update_status_text(state).into());
     ui.set_update_available(
@@ -562,7 +645,7 @@ pub fn refresh_settings(ui: &AppWindow, state: &mut AppState, force_fields: bool
     ui.set_proton_path(
         state
             .lib
-            .settings
+            .settings()
             .proton_dir
             .clone()
             .unwrap_or_default()
@@ -573,8 +656,8 @@ pub fn refresh_settings(ui: &AppWindow, state: &mut AppState, force_fields: bool
     ui.set_proton_found(proton_found(state));
     ui.set_import_loading(state.import_loading);
     if force_fields {
-        ui.set_set_cpu(state.lib.settings.cpu.clone().into());
-        ui.set_set_mem(state.lib.settings.mem.clone().into());
+        ui.set_set_cpu(state.lib.settings().cpu.clone().into());
+        ui.set_set_mem(state.lib.settings().mem.clone().into());
         ui.set_set_error(String::new().into());
         ui.set_set_cpu_error(String::new().into());
         ui.set_set_mem_error(String::new().into());
@@ -596,7 +679,7 @@ pub fn refresh_settings(ui: &AppWindow, state: &mut AppState, force_fields: bool
             fix: c.fix.clone().into(),
         })
         .collect();
-    state.doctor_model.set_vec(items);
+    state.models.doctor.set_vec(items);
     ui.set_doctor_loading(state.doctor_loading);
     refresh_doctor_summary(ui, state);
 }
@@ -641,19 +724,24 @@ pub fn refresh_doctor_summary(ui: &AppWindow, state: &AppState) {
 /// Combo models shared by detail/dialog; rebuilt only when the names
 /// actually change so an open combo / focused field keeps its focus.
 pub fn refresh_combo_models(state: &mut AppState) {
-    let names: Vec<String> = state.lib.profiles.iter().map(|p| p.name.clone()).collect();
+    let names: Vec<String> = state
+        .lib
+        .profiles()
+        .iter()
+        .map(|p| p.name.clone())
+        .collect();
     let sig = format!("{:?}|{:?}", names, category_names());
-    if sig == state.combo_sig {
+    if sig == state.models.combo_sig {
         return;
     }
-    state.combo_sig = sig;
-    state.profile_names_model.set_vec(
+    state.models.combo_sig = sig;
+    state.models.profile_names.set_vec(
         names
             .into_iter()
             .map(slint::SharedString::from)
             .collect::<Vec<_>>(),
     );
-    state.category_names_model.set_vec(
+    state.models.category_names.set_vec(
         category_names()
             .into_iter()
             .map(slint::SharedString::from)
@@ -666,7 +754,7 @@ pub fn refresh_combo_models(state: &mut AppState) {
 /// in open_dialog, so an async refresh (covers, run completion) can
 /// never erase typed input or reset the acknowledgement.
 pub fn refresh_dialog(ui: &AppWindow, state: &mut AppState) {
-    let d = &state.dialog;
+    let d = &state.dialogs.current;
     ui.set_dlg_title(d.title.clone().into());
     ui.set_dlg_body(d.body.clone().into());
     ui.set_dlg_path(
@@ -694,44 +782,47 @@ pub fn refresh_dialog(ui: &AppWindow, state: &mut AppState) {
 
 pub fn refresh_import_candidates(_ui: &AppWindow, state: &mut AppState) {
     let items: Vec<CandidateItem> = state
-        .dialog
+        .dialogs
+        .current
         .import_candidates
         .iter()
         .enumerate()
         .map(|(i, c)| CandidateItem {
             label: c.name.clone().into(),
             detail: format!("{} · {} · {}", c.kind, c.origin, c.exe.display()).into(),
-            selected: state.dialog.import_selected.contains(&i),
+            selected: state.dialogs.current.import_selected.contains(&i),
         })
         .collect();
-    state.import_model.set_vec(items);
+    state.models.import.set_vec(items);
 }
 
 pub fn refresh_candidates(_ui: &AppWindow, state: &mut AppState) {
     let sig = format!(
         "{}|{:?}",
-        state.dialog.candidate_index,
+        state.dialogs.current.candidate_index,
         state
-            .dialog
+            .dialogs
+            .current
             .candidates
             .iter()
             .map(|c| format!("{}:{}", c.rel, c.size))
             .collect::<Vec<_>>()
     );
-    if sig == state.candidates_sig {
+    if sig == state.models.candidates_sig {
         return;
     }
-    state.candidates_sig = sig;
+    state.models.candidates_sig = sig;
     let items: Vec<CandidateItem> = state
-        .dialog
+        .dialogs
+        .current
         .candidates
         .iter()
         .enumerate()
         .map(|(i, c)| CandidateItem {
             label: c.rel.clone().into(),
             detail: util::format_size(c.size).into(),
-            selected: i == state.dialog.candidate_index,
+            selected: i == state.dialogs.current.candidate_index,
         })
         .collect();
-    state.candidates_model.set_vec(items);
+    state.models.candidates.set_vec(items);
 }

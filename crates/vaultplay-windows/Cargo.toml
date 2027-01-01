@@ -8,3 +8,6 @@ description = "VaultPlay Windows room companion: join an EasyTier room by invite
 [[bin]]
 name = "vaultplay-windows"
 path = "src/main.rs"
+
+[dependencies]
+vaultplay-room-proto = { path = "../vaultplay-room-proto" }

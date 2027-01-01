@@ -1,15 +1,22 @@
 //! Split from the former single-file core; see `lib.rs`.
 
-use super::*;
+use super::{
+    default_profile, fingerprint, fold, network_fields_agree, normalize_multiplayer, now_secs,
+    parse_entry, parse_profile, parse_settings, seed_profiles, slugify, valid_id,
+    valid_snapshot_key, validate_limits, validate_source_path, Entry, Error, HashSet, Map, Path,
+    PathBuf, Profile, Result, Settings, Value, CATEGORIES, ENTRY_RESERVED_KEYS,
+    GENERIC_PARENT_CONFIRMED_KEY, LIBRARY_FILE_CAP, NETWORK_LAN, NETWORK_OFF,
+    PROFILE_RESERVED_KEYS, SCHEMA_VERSION, SETTINGS_RESERVED_KEYS,
+};
 
 pub struct Library {
-    pub base: PathBuf,
-    pub entries: Vec<Entry>,
-    pub profiles: Vec<Profile>,
-    pub active_profile: String,
-    pub settings: Settings,
+    pub(crate) base: PathBuf,
+    pub(crate) entries: Vec<Entry>,
+    pub(crate) profiles: Vec<Profile>,
+    pub(crate) active_profile: String,
+    pub(crate) settings: Settings,
     /// Quarantine/repair notices for the UI to surface.
-    pub notices: Vec<String>,
+    pub(crate) notices: Vec<String>,
     pub(crate) root_extra: Map<String, Value>,
     /// Fingerprint of `library.json` as loaded / last saved by us.
     pub(crate) disk_fingerprint: Option<(u64, usize)>,
@@ -17,6 +24,8 @@ pub struct Library {
     /// saving would silently erase it, so `save` refuses until the
     /// user resolves it (fix permissions / move the file) and reopens.
     pub(crate) save_blocked: Option<String>,
+    /// IO port for `library.json` (see `ports`).
+    pub(crate) io: std::sync::Arc<dyn crate::LibraryIo>,
 }
 
 impl Library {
@@ -28,6 +37,28 @@ impl Library {
         }
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
         PathBuf::from(home).join(".local/share/sandbox-manager")
+    }
+
+    pub fn base(&self) -> &PathBuf {
+        &self.base
+    }
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+    pub fn profiles(&self) -> &[Profile] {
+        &self.profiles
+    }
+    pub fn active_profile(&self) -> &str {
+        &self.active_profile
+    }
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+    pub fn settings_mut(&mut self) -> &mut Settings {
+        &mut self.settings
+    }
+    pub fn notices(&self) -> &[String] {
+        &self.notices
     }
 
     pub(crate) fn file(&self) -> PathBuf {
@@ -50,6 +81,7 @@ impl Library {
             root_extra: Map::new(),
             disk_fingerprint: None,
             save_blocked: None,
+            io: crate::ports::fs_io(),
         }
     }
 
@@ -60,15 +92,23 @@ impl Library {
     /// instead of taking the whole library down; a totally corrupt file
     /// is renamed aside, never overwritten.
     pub fn open(base: PathBuf) -> Result<Library> {
-        if base.exists() && !base.is_dir() {
+        Library::open_with(base, crate::ports::fs_io())
+    }
+
+    /// Open through an explicit [`crate::LibraryIo`] port (tests,
+    /// embedders). `open` is this with the filesystem port.
+    pub fn open_with(base: PathBuf, io: std::sync::Arc<dyn crate::LibraryIo>) -> Result<Library> {
+        if io.exists(&base) && !io.is_dir(&base) {
             return Err(Error::msg(format!(
                 "library base is not a directory: {}",
                 base.display()
             )));
         }
         let file = base.join("library.json");
-        if !file.exists() {
-            return Ok(Library::fresh(base, true));
+        if !io.exists(&file) {
+            let mut lib = Library::fresh(base, true);
+            lib.io = io;
+            return Ok(lib);
         }
         // Hold the library lock across read + quarantine so another
         // process cannot save (or rename) underneath us. If the lock
@@ -76,24 +116,28 @@ impl Library {
         // the timeout) we may still read a snapshot, but anything that
         // would need to preserve data on disk then blocks saving
         // instead of silently discarding it on the next save.
-        let lock = if base.is_dir() {
-            acquire_lock(&base.join(".library.lock")).ok()
+        let lock = if io.is_dir(&base) {
+            io.acquire_lock(&base.join(".library.lock")).ok()
         } else {
             None
         };
-        let bytes = read_regular_capped(&file, LIBRARY_FILE_CAP)?;
+        let bytes = io.read_capped(&file, LIBRARY_FILE_CAP)?;
         let parsed: std::result::Result<Value, _> = serde_json::from_slice(&bytes);
         let root = match parsed {
             Ok(Value::Object(map)) => map,
-            _ => return Library::quarantine_corrupt(base, &file, &bytes, lock.is_some()),
+            _ => return Library::quarantine_corrupt(base, &file, &bytes, lock.is_some(), &io),
         };
         let schema = match root.get("schema_version") {
             None => 1,
             Some(Value::Number(n)) => match n.as_u64() {
                 Some(v) => v,
-                None => return Library::quarantine_corrupt(base, &file, &bytes, lock.is_some()),
+                None => {
+                    return Library::quarantine_corrupt(base, &file, &bytes, lock.is_some(), &io)
+                }
             },
-            Some(_) => return Library::quarantine_corrupt(base, &file, &bytes, lock.is_some()),
+            Some(_) => {
+                return Library::quarantine_corrupt(base, &file, &bytes, lock.is_some(), &io)
+            }
         };
         if schema == 0 || schema > SCHEMA_VERSION {
             return Err(Error::msg(format!(
@@ -102,6 +146,7 @@ impl Library {
         }
         let is_v2 = schema >= 2;
         let mut lib = Library::fresh(base, !is_v2);
+        lib.io = io.clone();
         lib.disk_fingerprint = Some(fingerprint(&bytes));
         let mut quarantined: Vec<Value> = Vec::new();
 
@@ -255,7 +300,8 @@ impl Library {
             // it, our quarantine set no longer describes what is on
             // disk, so saving must not proceed from this snapshot.
             let unchanged = lock.is_some()
-                && read_regular_capped(&file, LIBRARY_FILE_CAP)
+                && io
+                    .read_capped(&file, LIBRARY_FILE_CAP)
                     .map(|now| fingerprint(&now) == fingerprint(&bytes))
                     .unwrap_or(false);
             if !unchanged {
@@ -264,7 +310,7 @@ impl Library {
                 lib.notices.push(format!("WARNING: {reason}"));
                 lib.save_blocked = Some(reason);
             } else {
-                match write_quarantine(&lib.base, &payload) {
+                match io.write_quarantine(&lib.base, &payload) {
                     Ok(path) => lib.notices.push(format!(
                         "Quarantined library data was preserved in {}.",
                         path.display()
@@ -307,14 +353,14 @@ impl Library {
                 .iter()
                 .enumerate()
                 .any(|(i, e)| i != index && (e.profile == target || e.id == target))
-                || self.base.join("profiles").join(&target).exists()
+                || self.io.exists(&self.base.join("profiles").join(&target))
             {
                 target = format!("{base_id}-{n}");
                 n += 1;
             }
             let old_dir = self.base.join("profiles").join(&old_profile);
             let new_dir = self.base.join("profiles").join(&target);
-            if old_dir.exists() {
+            if self.io.exists(&old_dir) {
                 if !can_rename {
                     self.notices.push(format!(
                         "Entry '{}' still uses generic profile '{old_profile}'; reopen VaultPlay to migrate it to '{target}'.",
@@ -322,7 +368,7 @@ impl Library {
                     ));
                     continue;
                 }
-                if let Err(e) = std::fs::rename(&old_dir, &new_dir) {
+                if let Err(e) = self.io.rename(&old_dir, &new_dir) {
                     self.notices.push(format!(
                         "Could not migrate generic profile '{old_profile}' to '{target}': {e}"
                     ));
@@ -347,6 +393,7 @@ impl Library {
         file: &Path,
         original_bytes: &[u8],
         have_lock: bool,
+        io: &std::sync::Arc<dyn crate::LibraryIo>,
     ) -> Result<Library> {
         if !have_lock {
             // Renaming without the lock could move a file another
@@ -356,7 +403,7 @@ impl Library {
             ));
         }
         // Fingerprint recheck immediately before the rename.
-        let now = read_regular_capped(file, LIBRARY_FILE_CAP)?;
+        let now = io.read_capped(file, LIBRARY_FILE_CAP)?;
         if fingerprint(&now) != fingerprint(original_bytes) {
             return Err(Error::msg(
                 "library.json changed while opening; reopen to retry",
@@ -374,8 +421,8 @@ impl Library {
                 )
             };
             let candidate = base.join(name);
-            if !candidate.exists() {
-                std::fs::rename(file, &candidate)?;
+            if !io.exists(&candidate) {
+                io.rename(file, &candidate)?;
                 backup = Some(candidate);
                 break;
             }
@@ -389,6 +436,7 @@ impl Library {
             }
         };
         let mut lib = Library::fresh(base, true);
+        lib.io = io.clone();
         lib.notices.push(format!(
             "library.json was corrupt; it was preserved as {} and a fresh library was started.",
             backup.display()
@@ -397,7 +445,7 @@ impl Library {
     }
 
     pub fn reload(&mut self) -> Result<()> {
-        let fresh = Library::open(self.base.clone())?;
+        let fresh = Library::open_with(self.base.clone(), self.io.clone())?;
         *self = fresh;
         Ok(())
     }
@@ -601,10 +649,10 @@ impl Library {
             return Err(Error::msg(reason.clone()));
         }
         self.validate_state()?;
-        ensure_dir_0700(&self.base)?;
-        let _lock = acquire_lock(&self.base.join(".library.lock"))?;
+        self.io.ensure_dir(&self.base)?;
+        let _lock = self.io.acquire_lock(&self.base.join(".library.lock"))?;
         let file = self.file();
-        let on_disk = match read_regular_capped(&file, LIBRARY_FILE_CAP) {
+        let on_disk = match self.io.read_capped(&file, LIBRARY_FILE_CAP) {
             Ok(bytes) => Some(fingerprint(&bytes)),
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
@@ -616,7 +664,7 @@ impl Library {
         // write_atomic treats the rename as the commit point, so an Ok
         // here means disk really holds `bytes` and the fingerprint
         // must advance with it.
-        write_atomic(&file, &bytes)?;
+        self.io.write_atomic(&file, &bytes)?;
         self.disk_fingerprint = Some(fingerprint(&bytes));
         Ok(())
     }
@@ -646,6 +694,13 @@ impl Library {
 
     pub fn get_mut(&mut self, id: &str) -> Option<&mut Entry> {
         self.entries.iter_mut().find(|e| e.id == id)
+    }
+
+    /// Drop an entry from memory without persisting. Rollback for
+    /// a just-added, not-yet-saved entry whose setup failed, so a
+    /// later save cannot persist a half-added game.
+    pub fn discard_entry(&mut self, id: &str) {
+        self.entries.retain(|e| e.id != id);
     }
 
     pub fn profile(&self, id: &str) -> Option<&Profile> {

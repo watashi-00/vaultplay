@@ -53,15 +53,38 @@ pub mod privilege;
 pub mod reflector;
 pub mod room;
 
-pub use build::*;
-pub use doctor::*;
-pub use error::*;
-pub use host::*;
-pub use host_dlls::*;
-pub use profile::*;
-pub use proton::*;
-pub use scope::*;
-pub use validate::*;
+pub use build::build_command;
+pub(crate) use build::{find_gamescope, parse_display};
+pub(crate) use doctor::which;
+#[cfg(test)]
+pub(crate) use doctor::{check, check_opt, evaluate_controllers};
+pub use doctor::{doctor, doctor_exit_code, DoctorCheck};
+pub(crate) use error::{err, io_err, io_error};
+pub use error::{ExecError, Result};
+pub(crate) use host::{
+    env_nonempty, file_name_str, is_joystick_name, list_dir_names, wayland_socket_path,
+    ETC_WHITELIST,
+};
+pub use host::{BuiltCommand, ExecOptions, FsProbe, HostEnv, SessionKind};
+pub use host_dlls::provision_host_dlls;
+pub(crate) use host_dlls::{collect_host_dlls, host_libs_state, path_within, HostLibs};
+pub use profile::{
+    base_dir, ensure_profile, list_profiles, profile_dir, remove_profile, validate_profile_name,
+};
+pub(crate) use profile::{
+    create_dir_0700, reject_symlink, require_absolute_base, synthetic_machine_id,
+};
+pub(crate) use proton::download_https;
+pub use proton::{
+    discover_proton_builds, find_proton, find_proton_with_base, install_managed_proton,
+    UMU_PROTON_LATEST_URL,
+};
+#[cfg(test)]
+pub(crate) use scope::{is_scope_unit_for, scope_unit_profile};
+pub use scope::{lock_profile, running_scopes, stop_scope, ProfileLock};
+pub(crate) use scope::{run_capture, stderr_of};
+pub use validate::{validate_bind_dst, validate_env_key, validate_spawn_paths};
+pub(crate) use validate::{validate_bind_src, validate_proton_dir};
 
 #[cfg(test)]
 mod tests;

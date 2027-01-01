@@ -4782,6 +4782,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.28",
+ "vaultplay-room-proto",
 ]
 
 [[package]]
@@ -4792,6 +4793,14 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.28",
  "vaultplay-core",
+ "vaultplay-room-proto",
+]
+
+[[package]]
+name = "vaultplay-room-proto"
+version = "0.3.1"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
@@ -4811,6 +4820,9 @@ dependencies = [
 [[package]]
 name = "vaultplay-windows"
 version = "0.1.0"
+dependencies = [
+ "vaultplay-room-proto",
+]
 
 [[package]]
 name = "version_check"

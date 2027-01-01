@@ -1,0 +1,9 @@
+[package]
+name = "vaultplay-room-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VaultPlay room protocol: invite codes, EasyTier argv, reflector wire format (platform-independent)"
+
+[dependencies]
+serde_json.workspace = true

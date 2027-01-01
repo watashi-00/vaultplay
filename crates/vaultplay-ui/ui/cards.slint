@@ -1,0 +1,619 @@
+// Game/profile rows and cards (split from main.slint).
+
+import { Theme, ProfileItem, CardItem, SidebarGameItem } from "types.slint";
+import { Btn, StatusChip } from "widgets.slint";
+
+export component Card inherits Rectangle {
+    in property <CardItem> item;
+    in property <bool> list-mode: false;
+    callback clicked(string);
+
+    border-radius: 10px;
+    border-width: root.item.selected ? 2px : 1px;
+    border-color: root.item.selected ? #ffffff : Theme.border;
+    background: touch.has-hover ? Theme.surface-2 : Theme.surface;
+    clip: true;
+    accessible-role: button;
+    accessible-label: root.item.name + ", " + root.item.status
+        + (root.item.running ? ", running" : "")
+        + (root.item.selected ? ", selected" : "")
+        + ", " + root.item.meta + ", " + root.item.playtime;
+    accessible-checkable: true;
+    accessible-checked: root.item.selected;
+
+    if !root.list-mode: VerticalLayout {
+        padding: 10px;
+        spacing: 8px;
+        Rectangle {
+            height: 150px;
+            background: Theme.surface-2;
+            border-radius: 6px;
+            clip: true;
+            Image {
+                // Real covers fill the card (crop); the placeholder
+                // icon stays small and centred instead of stretching.
+                width: root.item.has-cover ? parent.width : 64px;
+                height: root.item.has-cover ? parent.height : 64px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                source: root.item.cover;
+                image-fit: root.item.has-cover ? cover : contain;
+            }
+            if root.item.running: Rectangle {
+                x: parent.width - self.width - 8px;
+                y: 8px;
+                width: 64px;
+                height: 22px;
+                border-radius: 11px;
+                background: Theme.primary;
+                Text {
+                    text: "Running";
+                    color: Theme.on-primary;
+                    font-size: 11px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        Text {
+            text: root.item.name;
+            color: Theme.text;
+            font-size: 15px;
+            font-weight: 600;
+            overflow: elide;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            StatusChip {
+                text: root.item.status;
+                running: false;
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Text {
+                    text: root.item.playtime;
+                    color: Theme.faint;
+                    font-size: 12px;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                }
+            }
+        }
+        Text {
+            text: root.item.meta;
+            color: Theme.muted;
+            font-size: 12px;
+            overflow: elide;
+        }
+    }
+
+    if root.list-mode: HorizontalLayout {
+        padding: 10px;
+        spacing: 14px;
+        Rectangle {
+            width: 52px;
+            background: Theme.surface-2;
+            border-radius: 6px;
+            clip: true;
+            Image {
+                width: root.item.has-cover ? parent.width : 28px;
+                height: root.item.has-cover ? parent.height : 28px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                source: root.item.cover;
+                image-fit: contain;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 3px;
+            horizontal-stretch: 1;
+            Text {
+                text: root.item.name;
+                color: Theme.text;
+                font-size: 15px;
+                font-weight: 600;
+                overflow: elide;
+            }
+            Text {
+                text: root.item.meta;
+                color: Theme.muted;
+                font-size: 12px;
+                overflow: elide;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            StatusChip {
+                text: root.item.status;
+                running: root.item.running;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            width: 90px;
+            Text {
+                text: root.item.playtime;
+                color: Theme.faint;
+                font-size: 12px;
+                horizontal-alignment: right;
+                overflow: elide;
+            }
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(root.item.id); }
+    }
+    if touch.has-hover: Rectangle {
+        x: 8px;
+        y: -30px;
+        width: min(parent.width - 16px, tip.preferred-width + 16px);
+        height: 24px;
+        background: Theme.surface-3;
+        border-color: Theme.border;
+        border-width: 1px;
+        border-radius: 6px;
+        tip := Text {
+            text: root.item.name;
+            color: Theme.text;
+            font-size: 12px;
+            overflow: elide;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Grouping-profile chip with its own menu button. The menu button reports
+// the clicked profile id; it never acts on the active profile instead.
+export component ProfileChip inherits FocusScope {
+    in property <ProfileItem> item;
+    callback clicked(string);
+    callback menu(string);
+    callback arrow(string, int);
+
+    width: 184px;
+    height: 64px;
+    // Focus trap / restore plumbing: when focus-active is true and
+    // focus-token changes (or at creation), this element takes focus.
+    in property <bool> focus-active: false;
+    in property <int> focus-token: 0;
+    changed focus-token => {
+        if (root.focus-active) {
+            root.focus();
+        }
+    }
+    init => {
+        if (root.focus-active) {
+            root.focus();
+        }
+    }
+
+    accessible-role: button;
+    accessible-label: root.item.is-new ? "New profile"
+        : "Profile " + root.item.name + ", "
+            + (root.item.count == 1 ? "1 item" : root.item.count + " items")
+            + (root.item.active ? ", active" : "")
+            + (root.item.description != "" ? ". " + root.item.description : "");
+    accessible-checkable: true;
+    accessible-checked: root.item.active;
+
+    key-pressed(event) => {
+        if (event.text == Key.Return) {
+            root.clicked(root.item.id);
+            return accept;
+        }
+        if (event.text == " ") {
+            return accept;
+        }
+        if (event.text == Key.LeftArrow) {
+            root.arrow(root.item.id, -1);
+            return accept;
+        }
+        if (event.text == Key.RightArrow) {
+            root.arrow(root.item.id, 1);
+            return accept;
+        }
+        return reject;
+    }
+    key-released(event) => {
+        if (event.text == " ") {
+            root.clicked(root.item.id);
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        border-radius: 10px;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus ? #ffffff
+            : (root.item.active ? #ffffff : Theme.border);
+        background: root.item.active ? Theme.surface-3
+            : (touch.has-hover ? Theme.surface-2 : Theme.surface);
+
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 6px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 6px;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                spacing: 2px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    if root.item.is-new: Image {
+                        source: @image-url("../assets/plus.svg");
+                        width: 15px;
+                        height: 15px;
+                        colorize: Theme.text;
+                    }
+                    Text {
+                        text: root.item.name;
+                        color: Theme.text;
+                        font-size: 14px;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+                }
+                Text {
+                    text: root.item.is-new ? "Create a grouping"
+                        : ((root.item.count == 1 ? "1 item"
+                            : root.item.count + " items")
+                            + (root.item.description != ""
+                                ? " · " + root.item.description : ""));
+                    color: Theme.muted;
+                    font-size: 12px;
+                    overflow: elide;
+                }
+            }
+            if !root.item.is-new: VerticalLayout {
+                alignment: center;
+                Btn {
+                    width: 32px;
+                    height: 32px;
+                    flat: true;
+                    has-icon: true;
+                    icon: @image-url("../assets/dots.svg");
+                    tooltip: "Profile actions";
+                    a11y-label: "Actions for profile " + root.item.name;
+                    clicked => { root.menu(root.item.id); }
+                }
+            }
+        }
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            // Leave the menu button area to the button itself.
+            width: root.item.is-new ? parent.width : parent.width - 44px;
+            clicked => { root.clicked(root.item.id); }
+        }
+        if touch.has-hover && !root.item.is-new: Rectangle {
+            x: 0px;
+            y: -34px;
+            width: min(280px, chip-tip.preferred-width + 16px);
+            height: 26px;
+            background: Theme.surface-3;
+            border-color: Theme.border;
+            border-width: 1px;
+            border-radius: 6px;
+            chip-tip := Text {
+                text: root.item.description != ""
+                    ? root.item.name + " — " + root.item.description
+                    : root.item.name;
+                color: Theme.text;
+                font-size: 12px;
+                overflow: elide;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+export component NavItem inherits FocusScope {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: 42px;
+    // Focus trap / restore plumbing: when focus-active is true and
+    // focus-token changes (or at creation), this element takes focus.
+    in property <bool> focus-active: false;
+    in property <int> focus-token: 0;
+    changed focus-token => {
+        if (root.focus-active) {
+            root.focus();
+        }
+    }
+    init => {
+        if (root.focus-active) {
+            root.focus();
+        }
+    }
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+
+    key-pressed(event) => {
+        if (event.text == Key.Return) {
+            root.clicked();
+            return accept;
+        }
+        if (event.text == " ") {
+            return accept;
+        }
+        return reject;
+    }
+    key-released(event) => {
+        if (event.text == " ") {
+            root.clicked();
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        border-radius: 8px;
+        border-width: root.has-focus ? 2px : 0px;
+        border-color: #ffffff;
+        background: root.selected ? Theme.surface-3
+            : (touch.has-hover ? Theme.surface-2 : transparent);
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Image {
+                    source: root.icon;
+                    width: 18px;
+                    height: 18px;
+                    colorize: root.selected ? #ffffff : Theme.muted;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Text {
+                    text: root.text;
+                    color: root.selected ? Theme.text : Theme.muted;
+                    font-size: 14px;
+                    font-weight: root.selected ? 700 : 500;
+                }
+            }
+        }
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.clicked(); }
+        }
+    }
+}
+
+
+// One "My games" sidebar row: cover icon + name. Click (or
+// Enter/Space when focused) opens the game.
+export component SidebarGameRow inherits FocusScope {
+    in property <SidebarGameItem> item;
+    callback clicked(string);
+
+    height: 38px;
+    accessible-role: button;
+    accessible-label: "Open " + root.item.name;
+    accessible-checkable: true;
+    accessible-checked: root.item.selected;
+
+    key-pressed(event) => {
+        if (event.text == Key.Return) {
+            root.clicked(root.item.id);
+            return accept;
+        }
+        if (event.text == " ") {
+            return accept;
+        }
+        return reject;
+    }
+    key-released(event) => {
+        if (event.text == " ") {
+            root.clicked(root.item.id);
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        border-radius: 8px;
+        border-width: root.has-focus ? 2px : 0px;
+        border-color: #ffffff;
+        background: root.item.selected ? Theme.surface-3
+            : (touch.has-hover ? Theme.surface-2 : transparent);
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            spacing: 9px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 26px;
+                    height: 26px;
+                    border-radius: 5px;
+                    clip: true;
+                    background: Theme.surface-3;
+                    if root.item.has-cover: Image {
+                        source: root.item.cover;
+                        width: 26px;
+                        height: 26px;
+                        image-fit: cover;
+                    }
+                    if !root.item.has-cover: Image {
+                        source: @image-url("../assets/gamepad.svg");
+                        width: 16px;
+                        height: 16px;
+                        x: 5px;
+                        y: 5px;
+                        colorize: Theme.muted;
+                    }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Text {
+                    text: root.item.name;
+                    color: root.item.selected ? Theme.text : Theme.muted;
+                    font-size: 13px;
+                    font-weight: root.item.selected ? 700 : 500;
+                    overflow: elide;
+                }
+            }
+            if root.item.running: VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: Theme.ok;
+                }
+            }
+        }
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.clicked(root.item.id); }
+        }
+    }
+}
+
+export component MetaRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    spacing: 12px;
+    Text {
+        text: root.label;
+        color: Theme.faint;
+        font-size: 13px;
+        width: 150px;
+    }
+    Text {
+        text: root.value;
+        color: Theme.text;
+        font-size: 13px;
+        wrap: word-wrap;
+        horizontal-stretch: 1;
+    }
+}
+
+// One Available Games row on Game Servers: selecting it hosts that
+// game (LAN / room / instances below apply to it); Open goes to the
+// game page. Click or Enter/Space selects.
+export component ServerGameRow inherits FocusScope {
+    in property <CardItem> item;
+    callback selected();
+    callback open();
+
+    height: 56px;
+    accessible-role: button;
+    accessible-label: "Host " + root.item.name;
+    accessible-checkable: true;
+    accessible-checked: root.item.selected;
+
+    key-pressed(event) => {
+        if (event.text == Key.Return) {
+            root.selected();
+            return accept;
+        }
+        if (event.text == " ") {
+            return accept;
+        }
+        return reject;
+    }
+    key-released(event) => {
+        if (event.text == " ") {
+            root.selected();
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        border-radius: 8px;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus || root.item.selected ? #ffffff : Theme.border;
+        background: root.item.selected ? Theme.surface-2
+            : (touch.has-hover ? Theme.surface-2 : transparent);
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 12px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 40px;
+                    height: 40px;
+                    border-radius: 6px;
+                    clip: true;
+                    background: Theme.surface-3;
+                    if root.item.has-cover: Image {
+                        source: root.item.cover;
+                        width: 40px;
+                        height: 40px;
+                        image-fit: cover;
+                    }
+                    if !root.item.has-cover: Image {
+                        source: @image-url("../assets/gamepad.svg");
+                        width: 22px;
+                        height: 22px;
+                        x: 9px;
+                        y: 9px;
+                        colorize: Theme.muted;
+                    }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Text {
+                    text: root.item.name;
+                    color: Theme.text;
+                    font-size: 14px;
+                    font-weight: root.item.selected ? 700 : 500;
+                    overflow: elide;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                width: 130px;
+                HorizontalLayout {
+                    alignment: start;
+                    StatusChip {
+                        text: root.item.status;
+                        running: root.item.running;
+                    }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Btn {
+                    text: "Open";
+                    width: 96px;
+                    height: 38px;
+                    a11y-label: "Open " + root.item.name;
+                    clicked => { root.open(); }
+                }
+            }
+        }
+        touch := TouchArea {
+            width: parent.width - 120px;
+            mouse-cursor: pointer;
+            clicked => { root.selected(); }
+        }
+    }
+}
+

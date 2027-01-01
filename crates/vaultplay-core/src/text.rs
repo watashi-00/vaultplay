@@ -1,6 +1,6 @@
 //! Split from the former single-file core; see `lib.rs`.
 
-use super::*;
+use super::{SystemTime, UNIX_EPOCH};
 
 pub(crate) fn now_secs() -> i64 {
     SystemTime::now()

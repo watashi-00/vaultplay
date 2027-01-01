@@ -1,6 +1,11 @@
 //! Split from the former single-file core; see `lib.rs`.
 
-use super::*;
+use super::{
+    default_gpu_preference, default_graphics_renderer, default_network_mode, default_window_mode,
+    default_window_resolution, is_default_gpu_preference, is_default_graphics_renderer,
+    is_default_window_mode, is_default_window_resolution, is_zero, valid_network_mode, BTreeMap,
+    Deserialize, Map, PathBuf, Serialize, Value, NETWORK_LAN, NETWORK_OFF,
+};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Profile {

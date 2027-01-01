@@ -1,6 +1,6 @@
 //! Split from the former single-file core; see `lib.rs`.
 
-use super::*;
+use super::{Error, Result};
 
 /// Validate and normalize CPU/RAM limits. CPU is `1%`..=`6400%`. RAM is a
 /// number (decimals allowed, minimum 0.1 of the unit, so `0.5G` works)

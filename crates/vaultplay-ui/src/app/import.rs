@@ -1,6 +1,12 @@
 //! Split from the former single-file app module; see `app.rs`.
 
-use super::*;
+use super::{
+    append_game_log, apply_installed, close_dialog, confirm_add, confirm_profile_dialog,
+    confirm_remove, open_dialog, open_dialog_queued, persist, refresh_all, refresh_candidates,
+    refresh_detail, refresh_dialog, refresh_library, refresh_multiplayer_target, refresh_settings,
+    show_error, show_execution_error, show_info, with_app, AppState, AppWindow, DialogKind,
+    DialogState, HashSet, ImportCandidate, Instant,
+};
 
 #[cfg(debug_assertions)]
 pub fn open_import_preview_snapshot(
@@ -19,7 +25,7 @@ pub(crate) fn open_import_preview(
 ) {
     let existing: HashSet<String> = state
         .lib
-        .entries
+        .entries()
         .iter()
         .map(|e| e.source_exe.clone())
         .collect();
@@ -104,29 +110,33 @@ pub fn import_steam_clicked(ui: &AppWindow, state: &mut AppState) {
 }
 
 pub fn import_item_toggled(ui: &AppWindow, state: &mut AppState, index: i32) {
-    if index < 0 || index as usize >= state.dialog.import_candidates.len() {
+    if index < 0 || index as usize >= state.dialogs.current.import_candidates.len() {
         return;
     }
     let index = index as usize;
-    if !state.dialog.import_selected.remove(&index) {
-        state.dialog.import_selected.insert(index);
+    if !state.dialogs.current.import_selected.remove(&index) {
+        state.dialogs.current.import_selected.insert(index);
     }
-    state.dialog.confirm_label = format!("Import {} games", state.dialog.import_selected.len());
-    state.dialog.confirm_enabled = !state.dialog.import_selected.is_empty();
+    state.dialogs.current.confirm_label = format!(
+        "Import {} games",
+        state.dialogs.current.import_selected.len()
+    );
+    state.dialogs.current.confirm_enabled = !state.dialogs.current.import_selected.is_empty();
     refresh_dialog(ui, state);
-    state.dlg_focus_slot = 8 + index as i32;
-    state.dlg_focus_token = state.dlg_focus_token.wrapping_add(1);
-    ui.set_dlg_focus_index(state.dlg_focus_slot);
-    ui.set_dlg_focus_token(state.dlg_focus_token);
+    state.dialogs.focus_slot = 8 + index as i32;
+    state.dialogs.focus_token = state.dialogs.focus_token.wrapping_add(1);
+    ui.set_dlg_focus_index(state.dialogs.focus_slot);
+    ui.set_dlg_focus_token(state.dialogs.focus_token);
 }
 
 pub(crate) fn confirm_import(ui: &AppWindow, state: &mut AppState) {
     let selected: Vec<ImportCandidate> = state
-        .dialog
+        .dialogs
+        .current
         .import_candidates
         .iter()
         .enumerate()
-        .filter(|(i, _)| state.dialog.import_selected.contains(i))
+        .filter(|(i, _)| state.dialogs.current.import_selected.contains(i))
         .map(|(_, c)| c.clone())
         .collect();
     let mut added = 0usize;
@@ -134,7 +144,7 @@ pub(crate) fn confirm_import(ui: &AppWindow, state: &mut AppState) {
     for candidate in selected {
         let options = vaultplay_core::AddOptions {
             name: Some(candidate.name.clone()),
-            sandbox_profile: Some(state.lib.active_profile.clone()),
+            sandbox_profile: Some(state.lib.active_profile().to_string()),
             category: Some("Games".to_string()),
             confirmed_generic_parent: false,
             steam_app_id: candidate.steam_app_id,
@@ -144,7 +154,7 @@ pub(crate) fn confirm_import(ui: &AppWindow, state: &mut AppState) {
                 if let Err(e) = vaultplay_exec::ensure_profile(&state.base, &entry.profile) {
                     // Roll the entry back out: a skipped import must
                     // not leave (or save) a half-added game.
-                    state.lib.entries.retain(|e| e.id != entry.id);
+                    state.lib.discard_entry(&entry.id);
                     skipped.push(format!("{}: {e}", candidate.name));
                 } else {
                     added += 1;
@@ -181,7 +191,7 @@ pub fn sb_args_edited(ui: &AppWindow, _state: &mut AppState, launch: &str, insta
 }
 
 pub fn sb_args_commit(ui: &AppWindow, state: &mut AppState, launch: &str, install: &str) -> bool {
-    let Some(entry_id) = state.detail_id.clone() else {
+    let Some(entry_id) = state.view.detail_id.clone() else {
         return false;
     };
     let launch_args = match vaultplay_core::parse_command_args(launch) {
@@ -220,21 +230,21 @@ pub fn sb_args_commit(ui: &AppWindow, state: &mut AppState, launch: &str, instal
 }
 
 pub(crate) fn confirm_dll_prompt(ui: &AppWindow, state: &mut AppState) {
-    let Some(entry_id) = state.dialog.target_id.clone() else {
+    let Some(entry_id) = state.dialogs.current.target_id.clone() else {
         close_dialog(ui, state);
         return;
     };
-    if state.dll_download_cancel.is_some() {
+    if state.dll.download_cancel.is_some() {
         show_info(ui, state, "A redistributable download is already running.");
         close_dialog(ui, state);
         return;
     }
-    let packages = state.dialog.dll_packages.clone();
-    state.dll_missing = state.dialog.dll_missing.clone();
-    state.dll_return_kind = state.dialog.pending_run;
+    let packages = state.dialogs.current.dll_packages.clone();
+    state.dll.missing = state.dialogs.current.dll_missing.clone();
+    state.dll.return_kind = state.dialogs.current.pending_run;
     close_dialog(ui, state);
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    state.dll_download_cancel = Some(cancel.clone());
+    state.dll.download_cancel = Some(cancel.clone());
     ui.set_dll_download_label("Downloading official redistributable(s)…".into());
     let base = state.base.clone();
     let total = packages.len();
@@ -275,21 +285,21 @@ pub(crate) fn confirm_dll_prompt(ui: &AppWindow, state: &mut AppState) {
         }
         let _ = slint::invoke_from_event_loop(move || {
             with_app(move |ui, state| {
-                state.dll_download_cancel = None;
+                state.dll.download_cancel = None;
                 ui.set_dll_download_label(String::new().into());
                 match result {
                     Ok(()) => {
-                        state.dll_entry_id = Some(entry_id.clone());
-                        state.dll_queue =
+                        state.dll.entry_id = Some(entry_id.clone());
+                        state.dll.queue =
                             packages.into_iter().map(|package| (package, 0)).collect();
                         crate::runner::start_next_redist(ui, state);
                     }
                     Err(e) if e.contains("cancelled") => {
-                        state.dll_return_kind = None;
-                        state.dll_missing.clear();
-                        state.dll_queue.clear();
-                        state.dll_entry_id = None;
-                        state.dll_current = None;
+                        state.dll.return_kind = None;
+                        state.dll.missing.clear();
+                        state.dll.queue.clear();
+                        state.dll.entry_id = None;
+                        state.dll.current = None;
                         append_game_log(
                             ui,
                             state,
@@ -301,11 +311,11 @@ pub(crate) fn confirm_dll_prompt(ui: &AppWindow, state: &mut AppState) {
                         refresh_all(ui, state);
                     }
                     Err(e) => {
-                        state.dll_return_kind = None;
-                        state.dll_missing.clear();
-                        state.dll_queue.clear();
-                        state.dll_entry_id = None;
-                        state.dll_current = None;
+                        state.dll.return_kind = None;
+                        state.dll.missing.clear();
+                        state.dll.queue.clear();
+                        state.dll.entry_id = None;
+                        state.dll.current = None;
                         show_execution_error(
                             ui,
                             state,
@@ -320,7 +330,7 @@ pub(crate) fn confirm_dll_prompt(ui: &AppWindow, state: &mut AppState) {
 }
 
 pub fn dll_download_cancel_clicked(ui: &AppWindow, state: &mut AppState) {
-    if let Some(cancel) = &state.dll_download_cancel {
+    if let Some(cancel) = &state.dll.download_cancel {
         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         ui.set_dll_download_label("Cancelling download…".into());
     }
@@ -333,7 +343,7 @@ pub fn dll_download_cancel_clicked(ui: &AppWindow, state: &mut AppState) {
 pub fn dialog_confirm(ui: &AppWindow, state: &mut AppState) {
     if state.backup_busy
         && !matches!(
-            state.dialog.kind,
+            state.dialogs.current.kind,
             DialogKind::Message
                 | DialogKind::About
                 | DialogKind::ProfileMenu
@@ -348,7 +358,7 @@ pub fn dialog_confirm(ui: &AppWindow, state: &mut AppState) {
         );
         return;
     }
-    match state.dialog.kind {
+    match state.dialogs.current.kind {
         DialogKind::Add => confirm_add(ui, state),
         DialogKind::NewProfile
         | DialogKind::RenameProfile
@@ -356,7 +366,7 @@ pub fn dialog_confirm(ui: &AppWindow, state: &mut AppState) {
         | DialogKind::DeleteProfile => confirm_profile_dialog(ui, state),
         DialogKind::RemoveGame => confirm_remove(ui, state),
         DialogKind::NetworkOn => {
-            if let Some(entry_id) = state.dialog.target_id.clone() {
+            if let Some(entry_id) = state.dialogs.current.target_id.clone() {
                 if let Some(entry) = state.lib.get_mut(&entry_id) {
                     entry.set_network_mode("lan");
                 }
@@ -365,14 +375,14 @@ pub fn dialog_confirm(ui: &AppWindow, state: &mut AppState) {
                 close_dialog(ui, state);
             } else {
                 // Settings default (no target entry).
-                state.lib.settings.set_network_default("lan");
+                state.lib.settings_mut().set_network_default("lan");
                 persist(ui, state);
                 refresh_settings(ui, state, false);
                 close_dialog(ui, state);
             }
         }
         DialogKind::WriteFolder => {
-            if let Some(entry_id) = state.dialog.target_id.clone() {
+            if let Some(entry_id) = state.dialogs.current.target_id.clone() {
                 if let Some(entry) = state.lib.get_mut(&entry_id) {
                     entry.write_game_dir = true;
                 }
@@ -382,8 +392,8 @@ pub fn dialog_confirm(ui: &AppWindow, state: &mut AppState) {
             close_dialog(ui, state);
         }
         DialogKind::GenericParent => {
-            let target = state.dialog.target_id.clone();
-            let pending = state.dialog.pending_run;
+            let target = state.dialogs.current.target_id.clone();
+            let pending = state.dialogs.current.pending_run;
             close_dialog(ui, state);
             if let Some(entry_id) = target {
                 match state.lib.confirm_generic_parent(&entry_id) {
@@ -398,11 +408,12 @@ pub fn dialog_confirm(ui: &AppWindow, state: &mut AppState) {
             }
         }
         DialogKind::Chooser => {
-            let target = state.dialog.target_id.clone();
+            let target = state.dialogs.current.target_id.clone();
             let candidate = state
-                .dialog
+                .dialogs
+                .current
                 .candidates
-                .get(state.dialog.candidate_index)
+                .get(state.dialogs.current.candidate_index)
                 .cloned();
             if let (Some(entry_id), Some(candidate)) = (target, candidate) {
                 apply_installed(ui, state, &entry_id, candidate.host_path.clone());
@@ -438,7 +449,8 @@ pub fn dialog_confirm(ui: &AppWindow, state: &mut AppState) {
         DialogKind::ImportPreview => confirm_import(ui, state),
         DialogKind::DllPrompt => confirm_dll_prompt(ui, state),
         DialogKind::Changelog => {
-            state.lib.settings.last_seen_version = Some(env!("CARGO_PKG_VERSION").to_string());
+            state.lib.settings_mut().last_seen_version =
+                Some(env!("CARGO_PKG_VERSION").to_string());
             persist(ui, state);
             close_dialog(ui, state);
         }
@@ -450,21 +462,21 @@ pub fn dialog_confirm(ui: &AppWindow, state: &mut AppState) {
 }
 
 pub fn dialog_cancel(ui: &AppWindow, state: &mut AppState) {
-    if state.dialog.kind == DialogKind::ProtonSetup {
-        state.lib.settings.proton_onboarding_dismissed = true;
+    if state.dialogs.current.kind == DialogKind::ProtonSetup {
+        state.lib.settings_mut().proton_onboarding_dismissed = true;
         persist(ui, state);
     }
-    if state.dialog.kind == DialogKind::Changelog {
-        state.lib.settings.last_seen_version = Some(env!("CARGO_PKG_VERSION").to_string());
+    if state.dialogs.current.kind == DialogKind::Changelog {
+        state.lib.settings_mut().last_seen_version = Some(env!("CARGO_PKG_VERSION").to_string());
         persist(ui, state);
     }
     // close_dialog drains queued dialogs and the add queue for every
     // kind, and restores focus when nothing else opens.
     close_dialog(ui, state);
-    if state.page == 1 {
+    if state.view.page == 1 {
         refresh_detail(ui, state, false);
     }
-    if state.page == 2 {
+    if state.view.page == 2 {
         refresh_settings(ui, state, false);
     }
 }
@@ -472,7 +484,7 @@ pub fn dialog_cancel(ui: &AppWindow, state: &mut AppState) {
 /// Enter key: confirms, except on destructive dialogs where Cancel is
 /// the safe default.
 pub fn dialog_enter(ui: &AppWindow, state: &mut AppState) {
-    match state.dialog.kind {
+    match state.dialogs.current.kind {
         DialogKind::RemoveGame
         | DialogKind::DeleteProfile
         | DialogKind::CloseRunning
@@ -481,7 +493,7 @@ pub fn dialog_enter(ui: &AppWindow, state: &mut AppState) {
         | DialogKind::DllPrompt => dialog_cancel(ui, state),
         DialogKind::ProfileMenu | DialogKind::ProtonSetup => {}
         DialogKind::Add => {
-            if state.dialog.warning.is_empty() || ui.get_dlg_ack() {
+            if state.dialogs.current.warning.is_empty() || ui.get_dlg_ack() {
                 dialog_confirm(ui, state);
             }
         }
@@ -490,14 +502,14 @@ pub fn dialog_enter(ui: &AppWindow, state: &mut AppState) {
 }
 
 pub fn candidate_clicked(ui: &AppWindow, state: &mut AppState, index: i32) {
-    if index >= 0 && (index as usize) < state.dialog.candidates.len() {
-        state.dialog.candidate_index = index as usize;
+    if index >= 0 && (index as usize) < state.dialogs.current.candidates.len() {
+        state.dialogs.current.candidate_index = index as usize;
         refresh_candidates(ui, state);
         // The model rebuild recreates the buttons; put focus back.
-        state.dlg_focus_slot = 8 + index;
-        state.dlg_focus_token = state.dlg_focus_token.wrapping_add(1);
-        ui.set_dlg_focus_index(state.dlg_focus_slot);
-        ui.set_dlg_focus_token(state.dlg_focus_token);
+        state.dialogs.focus_slot = 8 + index;
+        state.dialogs.focus_token = state.dialogs.focus_token.wrapping_add(1);
+        ui.set_dlg_focus_index(state.dialogs.focus_slot);
+        ui.set_dlg_focus_token(state.dialogs.focus_token);
     }
 }
 

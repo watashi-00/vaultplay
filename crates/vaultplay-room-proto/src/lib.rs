@@ -9,12 +9,36 @@
 //! by the VaultPlay reflector, and the invite code is the only thing
 //! players exchange.
 //!
-//! This module is pure: it mints/parses invite codes, builds the
-//! `easytier-core` command line, parses `easytier-cli` peer output
-//! and defines the reflector wire format. Spawning and supervising
-//! the sidecars belongs to vaultplay-exec. See docs/multiplayer.md.
+//! This crate is pure and platform-independent (no Linux-only
+//! deps) so the Windows companion shares the exact invite parser,
+//! relay list and `easytier-core` argv builder with the Linux
+//! build instead of mirroring them. It mints/parses invite codes,
+//! builds the `easytier-core` command line, parses `easytier-cli`
+//! peer output and defines the reflector wire format. Spawning and
+//! supervising the sidecars belongs to vaultplay-exec.
+//! See docs/multiplayer.md.
 
-use crate::{Error, Result};
+pub mod sha256;
+
+/// Errors from invite/peer parsing. Messages are user-facing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomError(pub String);
+
+impl RoomError {
+    pub fn msg(message: impl Into<String>) -> RoomError {
+        RoomError(message.into())
+    }
+}
+
+impl std::fmt::Display for RoomError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RoomError {}
+
+pub type Result<T> = std::result::Result<T, RoomError>;
 use std::net::Ipv4Addr;
 
 /// Shared EasyTier nodes used when a room is opened. Rooms still
@@ -120,14 +144,14 @@ impl RoomInvite {
         let rest = code
             .trim()
             .strip_prefix("vaultplay://room/")
-            .ok_or_else(|| Error::msg("invite code must start with vaultplay://room/"))?;
+            .ok_or_else(|| RoomError::msg("invite code must start with vaultplay://room/"))?;
         let (path, query) = match rest.split_once('?') {
             Some((path, query)) => (path, Some(query)),
             None => (rest, None),
         };
         let (name, secret) = path
             .split_once('/')
-            .ok_or_else(|| Error::msg("invite code is missing its secret"))?;
+            .ok_or_else(|| RoomError::msg("invite code is missing its secret"))?;
         let valid = |s: &str| {
             !s.is_empty()
                 && s.len() <= 64
@@ -135,7 +159,13 @@ impl RoomInvite {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         };
         if !valid(name) || !valid(secret) {
-            return Err(Error::msg("invite code contains invalid characters"));
+            return Err(RoomError::msg("invite code contains invalid characters"));
+        }
+        // Only VaultPlay-minted rooms: a foreign EasyTier network
+        // name is not a room invite (the relay fallback also only
+        // carries vaultplay-* rooms).
+        if !name.starts_with("vaultplay-") {
+            return Err(RoomError::msg("invite code is not a VaultPlay room"));
         }
         // Legacy codes without a query keep the defaults.
         let mut invite = RoomInvite {
@@ -147,15 +177,15 @@ impl RoomInvite {
         if let Some(query) = query {
             for pair in query.split('&') {
                 let Some((key, value)) = pair.split_once('=') else {
-                    return Err(Error::msg("invite code has a malformed parameter"));
+                    return Err(RoomError::msg("invite code has a malformed parameter"));
                 };
                 match key {
                     "host" => {
                         let ip: Ipv4Addr = value
                             .parse()
-                            .map_err(|_| Error::msg("invite host address is invalid"))?;
+                            .map_err(|_| RoomError::msg("invite host address is invalid"))?;
                         if !is_room_ip(ip) {
-                            return Err(Error::msg(
+                            return Err(RoomError::msg(
                                 "invite host address is outside the room subnet",
                             ));
                         }
@@ -164,7 +194,7 @@ impl RoomInvite {
                     "ports" => {
                         invite.discovery_ports = parse_discovery_ports(value)?;
                     }
-                    _ => return Err(Error::msg("invite code has an unknown parameter")),
+                    _ => return Err(RoomError::msg("invite code has an unknown parameter")),
                 }
             }
         }
@@ -183,16 +213,18 @@ pub fn parse_discovery_ports(text: &str) -> Result<Vec<u16>> {
         }
         let port: u16 = part
             .parse()
-            .map_err(|_| Error::msg(format!("invalid discovery port {part:?}")))?;
+            .map_err(|_| RoomError::msg(format!("invalid discovery port {part:?}")))?;
         if port == 0 || port == REFLECTOR_PORT {
-            return Err(Error::msg(format!("discovery port {port} is not allowed")));
+            return Err(RoomError::msg(format!(
+                "discovery port {port} is not allowed"
+            )));
         }
         if !ports.contains(&port) {
             ports.push(port);
         }
     }
     if ports.is_empty() || ports.len() > 16 {
-        return Err(Error::msg("invite must carry 1 to 16 discovery ports"));
+        return Err(RoomError::msg("invite must carry 1 to 16 discovery ports"));
     }
     Ok(ports)
 }
@@ -314,9 +346,9 @@ impl RoomPeer {
 /// are ignored so a pinned-version bump does not break status.
 pub fn parse_peer_list(json: &str) -> Result<Vec<RoomPeer>> {
     let value: serde_json::Value = serde_json::from_str(json)
-        .map_err(|e| Error::msg(format!("invalid easytier-cli peer output: {e}")))?;
+        .map_err(|e| RoomError::msg(format!("invalid easytier-cli peer output: {e}")))?;
     let Some(rows) = value.as_array() else {
-        return Err(Error::msg("easytier-cli peer output is not a list"));
+        return Err(RoomError::msg("easytier-cli peer output is not a list"));
     };
     let text = |row: &serde_json::Value, key: &str| {
         row.get(key)
@@ -486,14 +518,15 @@ mod tests {
             RoomInvite::parse("vaultplay://room/vaultplay-game-abcd/0123abcd").expect("legacy");
         assert_eq!(legacy.host_ipv4, ROOM_HOST_IP);
         assert_eq!(legacy.discovery_ports, DEFAULT_DISCOVERY_PORTS.to_vec());
-        let custom =
-            RoomInvite::parse("vaultplay://room/n/s?host=10.144.144.1&ports=9999,12345,9999")
-                .expect("custom");
+        let custom = RoomInvite::parse(
+            "vaultplay://room/vaultplay-n/s?host=10.144.144.1&ports=9999,12345,9999",
+        )
+        .expect("custom");
         assert_eq!(custom.discovery_ports, vec![9999, 12345]);
         // Host outside the room subnet and reflector port are refused.
-        assert!(RoomInvite::parse("vaultplay://room/n/s?host=192.168.1.5").is_err());
-        assert!(RoomInvite::parse("vaultplay://room/n/s?ports=41414").is_err());
-        assert!(RoomInvite::parse("vaultplay://room/n/s?bogus=1").is_err());
+        assert!(RoomInvite::parse("vaultplay://room/vaultplay-n/s?host=192.168.1.5").is_err());
+        assert!(RoomInvite::parse("vaultplay://room/vaultplay-n/s?ports=41414").is_err());
+        assert!(RoomInvite::parse("vaultplay://room/vaultplay-n/s?bogus=1").is_err());
     }
 
     #[test]

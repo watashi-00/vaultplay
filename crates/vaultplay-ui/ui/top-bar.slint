@@ -1,0 +1,97 @@
+// TopBar (split from main.slint; properties/callbacks are
+// bound to AppWindow at the instantiation site).
+
+import { LineEdit } from "std-widgets.slint";
+import { Theme } from "types.slint";
+import { Btn } from "widgets.slint";
+
+export component TopBar inherits Rectangle {
+    in property <int> page: 0; // 0 library, 1 detail, 2 settings, 3 multiplayer
+    in property <int> restore-focus-target: 1;
+    in property <int> restore-focus-token: 0;
+    in-out property <string> search-text: "";
+    callback about-clicked();
+    callback add-clicked();
+    callback clear-search();
+    callback search-edited(string);
+
+    height: 56px;
+    background: Theme.surface;
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                spacing: 10px;
+                Image {
+                    source: @image-url("../assets/gamepad.svg");
+                    width: 24px;
+                    height: 24px;
+                    colorize: #ffffff;
+                }
+                Text {
+                    text: "VaultPlay";
+                    color: Theme.text;
+                    font-size: 18px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        if root.page == 0: VerticalLayout {
+            alignment: center;
+            width: 340px;
+            FocusScope {
+                property <int> focus-token: root.restore-focus-token;
+                changed focus-token => {
+                    if (root.restore-focus-target == 0) {
+                        search.focus();
+                    }
+                }
+                key-pressed(event) => {
+                    if (event.text == Key.Escape) {
+                        root.clear-search();
+                        return accept;
+                    }
+                    return reject;
+                }
+                search := LineEdit {
+                    placeholder-text: "Search name, profile, status, category…";
+                    text <=> root.search-text;
+                    accessible-label: "Search name, profile, status or category in all profiles";
+                    edited(text) => { root.search-edited(text); }
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Btn {
+                text: "Add";
+                has-icon: true;
+                icon: @image-url("../assets/plus.svg");
+                primary: true;
+                width: 96px;
+                focus-active: root.restore-focus-target == 2;
+                focus-token: root.restore-focus-token;
+                clicked => { root.add-clicked(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Btn {
+                text: "About";
+                flat: true;
+                width: 84px;
+                clicked => { root.about-clicked(); }
+            }
+        }
+    }
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.border;
+    }
+}

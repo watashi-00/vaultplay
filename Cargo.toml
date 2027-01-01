@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/vaultplay-core",
+    "crates/vaultplay-room-proto",
     "crates/vaultplay-exec",
     "crates/vaultplay-cli",
     "crates/vaultplay-ui",

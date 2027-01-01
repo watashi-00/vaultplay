@@ -1,6 +1,13 @@
 //! Split from the former single-file core; see `lib.rs`.
 
-use super::*;
+use super::{
+    default_gpu_preference, default_graphics_renderer, default_window_mode,
+    default_window_resolution, expand_home_prefix, fold, has_mz_magic, is_setup_stem,
+    normalize_multiplayer, now_secs, slugify, validate_graphics_compatibility, validate_limits,
+    validate_proton_dir, AddOptions, BTreeMap, Component, Entry, Error, HashSet, Library, Map,
+    OnceLock, Path, PathBuf, Profile, Result, Settings, Value, CATEGORIES,
+    GENERIC_PARENT_CONFIRMED_KEY, INPUT_AUTO_CONTROLLERS, INPUT_SEAT, MAX_INSTANCES,
+};
 
 impl Library {
     pub(crate) fn check_profile_name(

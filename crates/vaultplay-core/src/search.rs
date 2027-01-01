@@ -1,6 +1,6 @@
 //! Split from the former single-file core; see `lib.rs`.
 
-use super::*;
+use super::{entry_status, fold, stem_tokens, Entry, Library, Path};
 
 pub(crate) fn capitalize(s: &str) -> String {
     let mut chars = s.chars();

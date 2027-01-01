@@ -1,6 +1,9 @@
 //! Split from the former single-file executor; see `lib.rs`.
 
-use super::*;
+use super::{
+    err, fs, io_err, profile_dir, require_absolute_base, Path, PathBuf, PermissionsExt, Result,
+    Write,
+};
 
 /// Provisioned i386 host libs under `<base>/host-libs/i386`.
 

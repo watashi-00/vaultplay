@@ -1,6 +1,6 @@
 //! Split from the former single-file core; see `lib.rs`.
 
-use super::*;
+use super::{detect_gpus, Entry, Error, GpuInfo, Path, PathBuf, Result};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bind {

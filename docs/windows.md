@@ -226,7 +226,7 @@ opening the game to every network.
   path; broadcast discovery is a bonus to test, never a promise.**
 - The secret already has a clean channel: EasyTier reads
   `ET_NETWORK_SECRET` from the environment, matching
-  `easytier_env()` in `room.rs`. Keep it out of argv (visible in
+  `easytier_env()` in `vaultplay-room-proto`. Keep it out of argv (visible in
   process listings) and out of files and logs.
 - EasyTier is LGPL-3.0. Bundling the unmodified sidecar as a
   separate, replaceable process is the clean redistribution
@@ -346,13 +346,12 @@ Rules that do not bend:
 
 1. Friend pastes the invite (`vaultplay://room/<name>/<secret>`
    with optional `?host=...&ports=...`, same format as
-   `room.rs`), passes it as an argument, or presses Enter to
-   read it from the clipboard. There is no `vaultplay://`
-   protocol handler.
-2. The companion parses and validates with the same rules as
-   `RoomInvite::parse` (the parser is mirrored in the Windows
-   crate, which must not depend on the Linux-only core/exec
-   crates). Invalid code: named error, nothing starts.
+   `vaultplay-room-proto`), passes it as an argument, or presses
+   Enter to read it from the clipboard. There is no
+   `vaultplay://` protocol handler.
+2. The companion parses and validates with `RoomInvite::parse`
+   from `vaultplay-room-proto`, shared with the Linux build.
+   Invalid code: named error, nothing starts.
 3. Friend picks the game executable: typed path, `browse` for a
    file dialog, Enter for the remembered game, or Enter with
    none remembered to join without launching. Extra game
@@ -450,11 +449,21 @@ says this on startup, and closing the room ends it.
 ### Build and release shape
 
 - Built on Windows runners (`windows-latest`, `windows-11-arm`)
-  with the pinned Rust toolchain, `--locked`, static CRT.
+  with the pinned Rust toolchain, `--locked`, static CRT (no
+  VC++ redistributable needed).
+- The companion is `crates/vaultplay-windows`, depending only on
+  `vaultplay-room-proto` (invite parser, relay list, EasyTier
+  argv and SHA-256; platform-independent, no `libc`) shared with
+  the Linux build. It must not depend on `vaultplay-exec`
+  (Linux sandbox engine) or `vaultplay-core`. The earlier
+  copied invite parser/relay list were de-duplicated into the
+  proto crate (issue #15).
 - EasyTier 2.6.4 is pinned with per-arch SHA-256 in
   `packaging/windows/build-portable.sh` and verified at
   packaging time; a zip missing any required sidecar file fails
-  the build instead of shipping partial. NSIS is pinned in CI.
+  the build instead of shipping partial. The elevated helper
+  re-verifies the bundled files against pinned hashes at
+  runtime. NSIS is pinned in CI.
 - The companion versions independently (`0.1.0`) from the Linux
   workspace version; the release tag governs the Linux version
   only.

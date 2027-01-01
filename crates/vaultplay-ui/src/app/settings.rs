@@ -1,6 +1,10 @@
 //! Split from the former single-file app module; see `app.rs`.
 
-use super::*;
+use super::{
+    cached_gpus, close_dialog, open_dialog, persist, refresh_detail, refresh_doctor_summary,
+    refresh_library, refresh_settings, set_dialog_error, show_error, show_info, util, with_app,
+    AppState, AppWindow, ChangelogBlockItem, DialogKind, DialogState, Instant,
+};
 
 pub fn sb_compat_changed(
     ui: &AppWindow,
@@ -9,7 +13,7 @@ pub fn sb_compat_changed(
     window_index: i32,
     gpu_index: i32,
 ) {
-    let Some(entry_id) = state.detail_id.clone() else {
+    let Some(entry_id) = state.view.detail_id.clone() else {
         return;
     };
     if state.removing_id.as_deref() == Some(entry_id.as_str()) {
@@ -53,7 +57,7 @@ pub fn sb_compat_text_commit(
     resolution: &str,
     frame_rate: &str,
 ) -> bool {
-    let Some(entry_id) = state.detail_id.clone() else {
+    let Some(entry_id) = state.view.detail_id.clone() else {
         return false;
     };
     let Some(entry) = state.lib.get(&entry_id).cloned() else {
@@ -100,7 +104,7 @@ pub fn sb_compat_text_commit(
 }
 
 pub fn sb_proton_changed(ui: &AppWindow, state: &mut AppState, index: i32) {
-    let Some(entry_id) = state.detail_id.clone() else {
+    let Some(entry_id) = state.view.detail_id.clone() else {
         return;
     };
     if state.removing_id.as_deref() == Some(entry_id.as_str()) {
@@ -111,7 +115,8 @@ pub fn sb_proton_changed(ui: &AppWindow, state: &mut AppState, index: i32) {
         None
     } else {
         state
-            .sb_proton_dirs
+            .models
+            .proton_dirs
             .get((index - 1) as usize)
             .map(|dir| dir.display().to_string())
     };
@@ -134,7 +139,7 @@ pub fn sb_proton_changed(ui: &AppWindow, state: &mut AppState, index: i32) {
 }
 
 pub fn sb_legacy_preset(ui: &AppWindow, state: &mut AppState) {
-    let Some(entry_id) = state.detail_id.clone() else {
+    let Some(entry_id) = state.view.detail_id.clone() else {
         return;
     };
     if state.removing_id.as_deref() == Some(entry_id.as_str()) {
@@ -159,7 +164,7 @@ pub fn sb_legacy_preset(ui: &AppWindow, state: &mut AppState) {
 }
 
 pub fn sb_write_toggled(ui: &AppWindow, state: &mut AppState, on: bool) {
-    let Some(entry_id) = state.detail_id.clone() else {
+    let Some(entry_id) = state.view.detail_id.clone() else {
         return;
     };
     if state.removing_id.as_deref() == Some(entry_id.as_str()) {
@@ -263,7 +268,7 @@ pub fn sb_mem_max(ui: &AppWindow, state: &mut AppState) {
 }
 
 pub fn sb_limits_commit(ui: &AppWindow, state: &mut AppState, cpu: &str, mem: &str) {
-    let Some(entry_id) = state.detail_id.clone() else {
+    let Some(entry_id) = state.view.detail_id.clone() else {
         return;
     };
     let (cpu, mem) = match set_limit_errors(ui, cpu, mem, false) {
@@ -297,7 +302,7 @@ pub fn sb_limits_commit(ui: &AppWindow, state: &mut AppState, cpu: &str, mem: &s
 }
 
 pub fn set_net_toggled(ui: &AppWindow, state: &mut AppState, on: bool) {
-    if on && !state.lib.settings.net {
+    if on && !state.lib.settings().net {
         // Turning the default on affects every future add; confirm it
         // explicitly instead of applying it silently.
         open_dialog(
@@ -317,18 +322,18 @@ pub fn set_net_toggled(ui: &AppWindow, state: &mut AppState, on: bool) {
     }
     state
         .lib
-        .settings
+        .settings_mut()
         .set_network_default(if on { "lan" } else { "off" });
     persist(ui, state);
     refresh_settings(ui, state, false);
 }
 
 pub fn steam_toggled(ui: &AppWindow, state: &mut AppState, on: bool) {
-    state.lib.settings.steam_covers = on;
+    state.lib.settings_mut().steam_covers = on;
     persist(ui, state);
     refresh_settings(ui, state, false);
     if on {
-        state.steam_failed.clear();
+        state.covers.steam_failed.clear();
         crate::covers::pump_covers(state);
         refresh_library(ui, state);
     }
@@ -361,11 +366,11 @@ pub fn set_limits_commit(ui: &AppWindow, state: &mut AppState, cpu: &str, mem: &
     ui.set_set_cpu(cpu.clone().into());
     ui.set_set_mem(mem.clone().into());
     ui.set_set_error(String::new().into());
-    if state.lib.settings.cpu == cpu && state.lib.settings.mem == mem {
+    if state.lib.settings_mut().cpu == cpu && state.lib.settings_mut().mem == mem {
         return;
     }
-    state.lib.settings.cpu = cpu;
-    state.lib.settings.mem = mem;
+    state.lib.settings_mut().cpu = cpu;
+    state.lib.settings_mut().mem = mem;
     if persist(ui, state) {
         ui.set_set_saved(true);
         state.set_saved_at = Some(Instant::now());
@@ -442,7 +447,8 @@ pub(crate) fn changelog_blocks(markdown: &str) -> Vec<ChangelogBlockItem> {
 
 pub fn changelog_clicked(ui: &AppWindow, state: &mut AppState) {
     state
-        .changelog_model
+        .models
+        .changelog
         .set_vec(changelog_blocks(changelog_text()));
     open_dialog(
         ui,
@@ -474,7 +480,7 @@ pub(crate) fn update_status_text(state: &AppState) -> String {
 }
 
 pub fn update_toggled(ui: &AppWindow, state: &mut AppState, on: bool) {
-    state.lib.settings.update_checks = on;
+    state.lib.settings_mut().update_checks = on;
     persist(ui, state);
     refresh_settings(ui, state, false);
 }
@@ -573,12 +579,12 @@ pub fn proton_install_clicked(ui: &AppWindow, state: &mut AppState) {
                 match result {
                     Ok(path) => {
                         state.proton_status = format!("Proton installed: {}", path.display());
-                        state.lib.settings.proton_onboarding_dismissed = true;
+                        state.lib.settings_mut().proton_onboarding_dismissed = true;
                         state.proton_cache = None;
                         persist(ui, state);
                         show_info(ui, state, "Proton is ready.");
                         if util::async_may_close_dialog(
-                            state.dialog.kind.as_i32(),
+                            state.dialogs.current.kind.as_i32(),
                             DialogKind::ProtonSetup.as_i32(),
                         ) {
                             close_dialog(ui, state);
@@ -607,15 +613,15 @@ pub fn proton_choose_clicked(_ui: &AppWindow, _state: &mut AppState) {
                     let home = vaultplay_exec::HostEnv::from_env().home;
                     match vaultplay_exec::find_proton(Some(&path), None, &home) {
                         Ok(found) => {
-                            state.lib.settings.proton_dir =
+                            state.lib.settings_mut().proton_dir =
                                 Some(found.to_string_lossy().into_owned());
-                            state.lib.settings.proton_onboarding_dismissed = true;
+                            state.lib.settings_mut().proton_onboarding_dismissed = true;
                             state.proton_status = format!("Using Proton: {}", found.display());
                             state.proton_cache = None;
                             persist(ui, state);
                             show_info(ui, state, "Proton folder saved.");
                             if util::async_may_close_dialog(
-                                state.dialog.kind.as_i32(),
+                                state.dialogs.current.kind.as_i32(),
                                 DialogKind::ProtonSetup.as_i32(),
                             ) {
                                 close_dialog(ui, state);
@@ -632,7 +638,7 @@ pub fn proton_choose_clicked(_ui: &AppWindow, _state: &mut AppState) {
 }
 
 pub fn proton_clear_clicked(ui: &AppWindow, state: &mut AppState) {
-    state.lib.settings.proton_dir = None;
+    state.lib.settings_mut().proton_dir = None;
     state.proton_cache = None;
     state.proton_status = "Using automatic Proton discovery.".to_string();
     persist(ui, state);
@@ -641,18 +647,18 @@ pub fn proton_clear_clicked(ui: &AppWindow, state: &mut AppState) {
 }
 
 pub fn maybe_proton_onboarding(ui: &AppWindow, state: &mut AppState) {
-    if state.lib.entries.is_empty()
-        && !state.lib.settings.proton_onboarding_dismissed
+    if state.lib.entries().is_empty()
+        && !state.lib.settings().proton_onboarding_dismissed
         && !state.doctor.is_empty()
         && !proton_found(state)
-        && state.dialog.kind == DialogKind::None
+        && state.dialogs.current.kind == DialogKind::None
     {
         proton_setup_clicked(ui, state);
     }
 }
 
 pub fn sb_steam_bridge_toggled(ui: &AppWindow, state: &mut AppState, on: bool) {
-    let Some(entry_id) = state.detail_id.clone() else {
+    let Some(entry_id) = state.view.detail_id.clone() else {
         return;
     };
     if on {

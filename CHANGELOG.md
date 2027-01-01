@@ -83,6 +83,17 @@
   (Npcap), whose license does not permit redistribution; install
   Npcap yourself if broadcast discovery needs it.
 
+- Internal refactor (issue #15), no behavior change intended:
+  oversized files split into focused modules (Slint pages/overlays,
+  UI util/runner, CLI commands, DLL catalog, room/reflector, command
+  builder), `AppState` fields
+  grouped, glob imports replaced with explicit lists, per-entry UI
+  refresh for cover/run completion, `Library` fields encapsulated
+  behind accessors with an IO port for `library.json`, and the room
+  protocol (invite, relays, EasyTier argv, reflector wire format)
+  extracted to `vaultplay-room-proto` so the Windows companion no
+  longer mirrors the parser/relay list.
+
 - Add **backup/export and restore** (Settings → Backup, per-game
   Export saves, `sandbox backup export|import`): a backup folder
   holds the library snapshot, covers and per-game saves/settings

@@ -33,3 +33,9 @@ impl From<String> for Error {
         Error::Msg(message)
     }
 }
+
+impl From<vaultplay_room_proto::RoomError> for Error {
+    fn from(e: vaultplay_room_proto::RoomError) -> Error {
+        Error::Msg(e.0)
+    }
+}

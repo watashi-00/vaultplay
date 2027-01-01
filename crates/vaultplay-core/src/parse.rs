@@ -1,6 +1,14 @@
 //! Split from the former single-file core; see `lib.rs`.
 
-use super::*;
+use super::{
+    default_cpu, default_gpu_preference, default_graphics_renderer, default_mem,
+    default_window_mode, default_window_resolution, ensure_dir_0700, fold, is_setup_stem,
+    normalize_multiplayer, now_secs, sync_dir, valid_id, valid_network_mode, validate_command_args,
+    validate_graphics_compatibility, validate_limits, validate_proton_dir, Entry, Error, Map,
+    OpenOptionsExt, Path, PathBuf, Profile, Result, Settings, Value, Write, CATEGORIES,
+    DEFAULT_WINDOW_RESOLUTION, GENERIC_PARENT_CONFIRMED_KEY, GPU_AUTO, GRAPHICS_AUTO, NETWORK_LAN,
+    NETWORK_OFF, WINDOW_DEFAULT,
+};
 
 pub(crate) fn write_quarantine(base: &Path, payload: &Value) -> Result<PathBuf> {
     ensure_dir_0700(base)?;
