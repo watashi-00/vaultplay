@@ -29,14 +29,23 @@ fi
 python3 - "$OUT" "target/dist/$ET_ZIP" <<'PY'
 import sys, zipfile, pathlib
 out, zpath = pathlib.Path(sys.argv[1]), sys.argv[2]
+# Exactly the files the companion hash-verifies at runtime
+# (PINNED_EASYTIER_FILES in crates/vaultplay-windows). No
+# WinDivert32.sys: upstream does not ship one and an unverified
+# driver must never ride along.
 keep = {"easytier-core.exe", "easytier-cli.exe", "wintun.dll",
-        "Packet.dll", "WinDivert64.sys", "WinDivert32.sys"}
+        "Packet.dll", "WinDivert64.sys"}
+found = set()
 with zipfile.ZipFile(zpath) as z:
     for name in z.namelist():
         base = name.rsplit("/", 1)[-1]
         if base in keep:
             (out / "easytier" / base).write_bytes(z.read(name))
+            found.add(base)
             print("easytier/" + base)
+missing = keep - found
+if missing:
+    raise SystemExit(f"pinned EasyTier zip is missing: {sorted(missing)}")
 PY
 install -m755 "$EXE" "$OUT/vaultplay-windows.exe"
 install -m644 packaging/windows/README.txt "$OUT/README.txt"

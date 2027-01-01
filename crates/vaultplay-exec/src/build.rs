@@ -146,9 +146,8 @@ pub(crate) fn find_contained_helper(base: &Path, home: &Path) -> Option<PathBuf>
     candidates.push(home.join(".local/bin/vaultplay-room-helper"));
     candidates.push(PathBuf::from("/usr/bin/vaultplay-room-helper"));
     candidates.push(PathBuf::from("/app/bin/vaultplay-room-helper"));
-    if let Some(path) = which("vaultplay-room-helper") {
-        candidates.push(path);
-    }
+    // No PATH fallback: a PATH entry must not substitute the
+    // helper that carries (or will carry) CAP_NET_RAW.
     candidates.into_iter().find(|c| executable_file(c))
 }
 

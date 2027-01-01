@@ -373,14 +373,26 @@ Rules that do not bend:
 
 ### Firewall rules the helper manages
 
-Named, grouped, and removed on stop; a "Remove VaultPlay firewall
-rules" button exists for the crash case, and the helper cleans up
-stale rules with its own group name on start.
+Session-named (`VaultPlayRoom-<parent pid>-<helper pid>-...`)
+and removed on stop by their exact unique names; fixed global
+rule names are never deleted, so one session cannot remove
+another session's or user's rules. The elevated helper
+re-validates every argument (`--ip` in the guest range,
+`--game` an absolute `.exe` or empty, `--status`/`--stop` the
+exact session files, `--parent` the companion executable),
+verifies the bundled `easytier-core.exe`, `easytier-cli.exe`,
+`wintun.dll`, `Packet.dll` and `WinDivert64.sys` against pinned
+SHA-256 hashes before spawning anything, scrubs inherited
+`ET_*` environment, resolves netsh/tasklist/PowerShell by
+absolute System32 path, and surfaces netsh errors in the status
+log instead of claiming success.
 
-| Rule | Program | Direction | Remote addresses | Profiles |
-| --- | --- | --- | --- | --- |
-| VaultPlay room sidecar | `easytier-core.exe` (full path) | Inbound TCP+UDP | Any (peer/relay endpoints are not known ahead) | Any |
-| VaultPlay room game | chosen game exe (full path) | Inbound TCP+UDP | `10.144.144.0/24` only | Any (adapter is usually Public) |
+| Rule | Program | Direction | Local ports | Remote addresses | Profiles |
+| --- | --- | --- | --- | --- | --- |
+| VaultPlay room sidecar TCP/UDP | `easytier-core.exe` (full path) | Inbound, one rule per protocol | 11010 (the pinned listener) | Any (peer/relay endpoints are not known ahead) | Any |
+| VaultPlay room game TCP/UDP | chosen game exe (full path) | Inbound, one rule per protocol | invite discovery ports | `10.144.144.0/24` only | Any (adapter is usually Public) |
+
+No `protocol=any` and no any/any inbound rule exists.
 
 Outbound is left at the Windows default. The game rule is the
 important scoping: the game accepts connections from the room,

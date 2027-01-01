@@ -2,18 +2,20 @@
 //! supervision for "Open to world".
 //!
 //! A room session owns two child processes:
-//!   * `easytier-core` (official release, pinned version + SHA-256,
-//!     provisioned into `<base>/easytier/<version>/`), creating the
-//!     `vaultplay0` TUN with a stable room address, and
+//!   * `easytier-core` (official release, pinned version + SHA-256
+//!     of the zip and of the extracted binaries, provisioned into
+//!     `<base>/easytier/<version>/`), creating the `vaultplay0`
+//!     TUN with a stable room address, and
 //!   * `vaultplay-room-helper reflect`, the UDP broadcast
 //!     reflector (see `reflector`).
 //!
 //! Privilege is one-time and minimal: file capabilities granted
-//! through polkit (`CAP_NET_ADMIN` on easytier-core, `CAP_NET_RAW`
-//! on the helper). Everything then runs as the user; stopping the
-//! room is a plain SIGTERM. If the grant is declined the session
-//! still runs in no-TUN mode (SOCKS5 + port forwards, direct-IP
-//! only) and says so.
+//! through polkit (`CAP_NET_ADMIN` on the pinned easytier-core,
+//! `CAP_NET_RAW` on the helper; see `privilege`). Everything then
+//! runs as the user; stopping the room is a plain SIGTERM. TUN is
+//! the only transport: without the grant the room fails naming
+//! the grant instead of degrading to a no-TUN SOCKS5 listener
+//! into the room network.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -30,25 +32,12 @@ use vaultplay_core::{
     ROOM_GUEST_MAX, ROOM_GUEST_MIN, ROOM_HOST_IP,
 };
 
-use crate::reflector::{has_file_capability, helper_is_privileged};
+use crate::privilege::{
+    current_uid_is_authorized, easytier_pin, has_file_capability, helper_is_privileged,
+    sha256_file, version_matches_pin, EASYTIER_VERSION,
+};
 use crate::{err, ExecError, Result};
 
-/// Pinned official EasyTier release. Bump deliberately: update the
-/// version and both checksums from the GitHub release assets, then
-/// re-run the two-node room test (docs/multiplayer.md).
-pub const EASYTIER_VERSION: &str = "2.6.4";
-const EASYTIER_RELEASES: [(&str, &str, &str); 2] = [
-    (
-        "x86_64",
-        "https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-linux-x86_64-v2.6.4.zip",
-        "61b659eaedba658fa66fe47d17e1426cdd77e5d02fa15fed447bb4357c09dfd6",
-    ),
-    (
-        "aarch64",
-        "https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-linux-aarch64-v2.6.4.zip",
-        "f533ec25a7ea714e09f645615012200278058525795cc3bb690ff011aec1a70f",
-    ),
-];
 const EASYTIER_ZIP_CAP: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
@@ -57,6 +46,8 @@ pub struct EasytierBinaries {
     pub cli: PathBuf,
     pub version: String,
     /// "managed" (provisioned by VaultPlay), "path" or "env".
+    /// Every source is accepted only when both binaries match
+    /// the pinned SHA-256 and report the pinned version.
     pub source: String,
 }
 
@@ -72,11 +63,14 @@ fn executable(path: &Path) -> bool {
 }
 
 fn easytier_version(core: &Path) -> Option<String> {
-    let output = Command::new(core)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+    // Only ever called after the binary matched the pinned
+    // SHA-256, so an override directory cannot get arbitrary
+    // code executed by a version probe. ET_* is scrubbed so a
+    // stale environment cannot redirect the probe.
+    let mut command = Command::new(core);
+    command.arg("--version").stdin(Stdio::null());
+    scrub_easytier_env(&mut command);
+    let output = command.output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -87,23 +81,53 @@ fn easytier_version(core: &Path) -> Option<String> {
         .map(|v| v.to_string())
 }
 
-fn binaries_in(dir: &Path, source: &str) -> Option<EasytierBinaries> {
-    let core = dir.join("easytier-core");
-    let cli = dir.join("easytier-cli");
-    if executable(&core) && executable(&cli) {
-        let version = easytier_version(&core)?;
-        return Some(EasytierBinaries {
-            core,
-            cli,
-            version,
-            source: source.to_string(),
-        });
+/// Remove every `ET_*` variable from a sidecar command. EasyTier
+/// reads most options from the environment (config file, proxy
+/// networks, SOCKS5, port forwards, exit nodes), so inheriting
+/// the parent's ET_* would let a stale or hostile environment
+/// reconfigure the room sidecar behind the supervisor's back.
+/// The caller then sets exactly the variables it means to set.
+fn scrub_easytier_env(command: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("ET_") {
+            command.env_remove(&key);
+        }
     }
-    None
 }
 
-/// Locate already-available EasyTier binaries without downloading:
-/// `$VAULTPLAY_EASYTIER_DIR`, the managed provision, then `PATH`.
+/// Accept a directory's EasyTier pair only when both binaries
+/// are the pinned build: SHA-256 first (never execute an
+/// unpinned binary to ask), then the reported version.
+fn binaries_in(dir: &Path, source: &str) -> Option<EasytierBinaries> {
+    let pin = easytier_pin()?;
+    let core = dir.join("easytier-core");
+    let cli = dir.join("easytier-cli");
+    if !executable(&core) || !executable(&cli) {
+        return None;
+    }
+    if sha256_file(&core).ok()? != pin.core_sha256 {
+        return None;
+    }
+    if sha256_file(&cli).ok()? != pin.cli_sha256 {
+        return None;
+    }
+    let version = easytier_version(&core)?;
+    if !version_matches_pin(&version) {
+        return None;
+    }
+    Some(EasytierBinaries {
+        core,
+        cli,
+        version,
+        source: source.to_string(),
+    })
+}
+
+/// Locate already-available EasyTier binaries without
+/// downloading: `$VAULTPLAY_EASYTIER_DIR`, the managed
+/// provision, then `PATH`. Overrides that do not match the pin
+/// (hash or version) are rejected, never used and never
+/// executed; provisioning then installs the pinned build.
 pub fn find_easytier(base: &Path) -> Option<EasytierBinaries> {
     if let Ok(dir) = std::env::var("VAULTPLAY_EASYTIER_DIR") {
         if let Some(found) = binaries_in(Path::new(&dir), "env") {
@@ -123,20 +147,17 @@ pub fn find_easytier(base: &Path) -> Option<EasytierBinaries> {
     None
 }
 
-/// Locate the reflector helper: `$VAULTPLAY_ROOM_HELPER`, a
-/// root-owned libexec install (the only layout the polkit grant
-/// will run as root), next to the running binary (install layout
-/// and cargo target dir), then `PATH`.
+/// Locate the reflector helper: a root-owned libexec/package
+/// install (the only layout the polkit grant will run as root),
+/// then next to the running binary (install layout and cargo
+/// target dir). No environment or PATH override: a PATH entry
+/// must not be able to substitute the capability-carrying
+/// helper.
 pub fn find_room_helper() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("VAULTPLAY_ROOM_HELPER") {
-        let path = PathBuf::from(path);
-        if executable(&path) {
-            return Some(path);
-        }
-    }
     for candidate in [
         "/usr/local/libexec/vaultplay/vaultplay-room-helper",
         "/usr/libexec/vaultplay/vaultplay-room-helper",
+        "/usr/bin/vaultplay-room-helper",
     ] {
         let candidate = PathBuf::from(candidate);
         if executable(&candidate) && helper_is_privileged(&candidate) {
@@ -151,14 +172,6 @@ pub fn find_room_helper() -> Option<PathBuf> {
             }
         }
     }
-    if let Ok(path) = std::env::var("PATH") {
-        for dir in path.split(':').filter(|d| !d.is_empty()) {
-            let candidate = Path::new(dir).join("vaultplay-room-helper");
-            if executable(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
     None
 }
 
@@ -166,9 +179,9 @@ pub fn find_room_helper() -> Option<PathBuf> {
 pub struct RoomPrerequisites {
     pub easytier: Option<EasytierBinaries>,
     pub helper: Option<PathBuf>,
-    /// easytier-core carries CAP_NET_ADMIN (can create the TUN).
+    /// easytier-core carries exactly CAP_NET_ADMIN.
     pub tun_capability: bool,
-    /// Helper carries CAP_NET_RAW (can capture broadcast).
+    /// Helper carries exactly CAP_NET_RAW.
     pub capture_capability: bool,
 }
 
@@ -199,20 +212,20 @@ pub fn ensure_easytier(base: &Path, progress: &mut dyn FnMut(&str)) -> Result<Ea
         return Ok(found);
     }
     let arch = std::env::consts::ARCH;
-    let (_, url, sha256) = EASYTIER_RELEASES
-        .iter()
-        .find(|(name, _, _)| *name == arch)
-        .ok_or_else(|| {
-            ExecError::Message(format!(
-                "no pinned EasyTier build for architecture {arch}; \
-                 install easytier-core/easytier-cli {EASYTIER_VERSION} on PATH"
-            ))
-        })?;
+    let pin = easytier_pin().ok_or_else(|| {
+        ExecError::Message(format!(
+            "no pinned EasyTier build for architecture {arch}; rooms are unavailable"
+        ))
+    })?;
     crate::require_absolute_base(base)?;
     crate::reject_symlink(&base.join("easytier"), "managed EasyTier directory")?;
     let parent = base.join("easytier");
     std::fs::create_dir_all(&parent)
         .map_err(|e| crate::io_error("cannot create EasyTier directory", &parent, &e))?;
+    // Explicit modes: a group-writable umask must not make the
+    // managed tree fail the grant's ancestor validation (or,
+    // worse, be replaceable by the group).
+    set_mode(&parent, 0o755)?;
     let staging = parent.join(format!(
         ".install-{}-{}",
         std::process::id(),
@@ -224,18 +237,20 @@ pub fn ensure_easytier(base: &Path, progress: &mut dyn FnMut(&str)) -> Result<Ea
     }
     std::fs::create_dir_all(&staging)
         .map_err(|e| crate::io_error("cannot create EasyTier staging", &staging, &e))?;
+    set_mode(&staging, 0o755)?;
     let result = (|| -> Result<EasytierBinaries> {
         progress(&format!(
             "Downloading EasyTier {EASYTIER_VERSION} (official release)…"
         ));
         let zip = staging.join("easytier.zip");
-        crate::download_https(url, &zip, EASYTIER_ZIP_CAP)?;
+        crate::download_https(pin.url, &zip, EASYTIER_ZIP_CAP)?;
         progress("Verifying SHA-256…");
         let actual = sha256_file(&zip)?;
-        if actual != *sha256 {
+        if actual != pin.zip_sha256 {
             return err(format!(
                 "EasyTier download checksum mismatch (got {actual}, \
-                 pinned {sha256}); refusing install"
+                 pinned {}); refusing install",
+                pin.zip_sha256
             ));
         }
         progress("Extracting easytier-core and easytier-cli…");
@@ -246,14 +261,30 @@ pub fn ensure_easytier(base: &Path, progress: &mut dyn FnMut(&str)) -> Result<Ea
                 &staging.join(name),
             )?;
         }
+        // The extracted binaries must match the pin too, not
+        // just the zip that carried them.
+        for (name, expected) in [
+            ("easytier-core", pin.core_sha256),
+            ("easytier-cli", pin.cli_sha256),
+        ] {
+            let extracted = staging.join(name);
+            set_mode(&extracted, 0o755)?;
+            let actual = sha256_file(&extracted)?;
+            if actual != expected {
+                return err(format!(
+                    "extracted {name} checksum mismatch (got {actual}, \
+                     pinned {expected}); refusing install"
+                ));
+            }
+        }
         let dest = managed_dir(base);
         if dest.exists() {
             if let Some(found) = binaries_in(&dest, "managed") {
                 return Ok(found);
             }
             return err(format!(
-                "managed EasyTier destination {} exists but is incomplete; \
-                 remove it and retry",
+                "managed EasyTier destination {} exists but does not match \
+                 the pinned {EASYTIER_VERSION} build; remove it and retry",
                 dest.display()
             ));
         }
@@ -277,25 +308,10 @@ pub fn ensure_easytier(base: &Path, progress: &mut dyn FnMut(&str)) -> Result<Ea
     result
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
-    let mut file =
-        std::fs::File::open(path).map_err(|e| crate::io_error("cannot read download", path, &e))?;
-    let mut hasher = vaultplay_core::sha256::Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|e| crate::io_error("cannot read download", path, &e))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+fn set_mode(path: &Path, mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .map_err(|e| crate::io_error("cannot set permissions", path, &e))
 }
 
 fn extract_zip_entry(zip: &Path, entry: &str, dest: &Path) -> Result<()> {
@@ -330,29 +346,64 @@ fn extract_zip_entry(zip: &Path, entry: &str, dest: &Path) -> Result<()> {
 }
 
 /// One-time privilege grant through polkit: runs the helper's
-/// `grant` mode via pkexec, which sets CAP_NET_ADMIN on
-/// easytier-core and CAP_NET_RAW on the helper after validating
-/// ownership. Blocks until the user answers the prompt; callers
-/// run it on a worker thread. Returns an error naming the exact
-/// manual command when pkexec is unavailable or declined.
+/// `grant` mode via pkexec, which sets CAP_NET_ADMIN on the
+/// pinned easytier-core and CAP_NET_RAW on the helper after
+/// validating both (see `privilege::grant_capabilities`), and
+/// authorizes this uid for the helper. The polkit action's
+/// message expands `$(command_line)`, so the prompt shows the
+/// exact helper and easytier-core paths being granted. Blocks
+/// until the user answers the prompt; callers run it on a
+/// worker thread.
 pub fn grant_room_capabilities(base: &Path) -> Result<()> {
     let prerequisites = room_prerequisites(base);
-    let easytier = prerequisites
-        .easytier
-        .ok_or_else(|| ExecError::Message("EasyTier is not provisioned yet".to_string()))?;
+    let easytier = prerequisites.easytier.ok_or_else(|| {
+        ExecError::Message(
+            "pinned EasyTier is not provisioned yet (an override that does not              match the pinned build is rejected)"
+                .to_string(),
+        )
+    })?;
     let helper = prerequisites.helper.ok_or_else(|| {
         ExecError::Message(
             "vaultplay-room-helper not found next to the VaultPlay binary".to_string(),
         )
     })?;
-    if prerequisites.tun_capability && prerequisites.capture_capability {
+    if prerequisites.tun_capability
+        && prerequisites.capture_capability
+        && current_uid_is_authorized()
+    {
         return Ok(());
     }
+    // Canonical absolute paths: the polkit prompt shows them
+    // verbatim and the root grant walks them without symlinks.
+    let core = std::fs::canonicalize(&easytier.core).unwrap_or_else(|_| easytier.core.clone());
+    let helper = std::fs::canonicalize(&helper).unwrap_or(helper);
     let manual = format!(
-        "sudo setcap cap_net_admin+ep {} && sudo setcap cap_net_raw+ep {}",
-        easytier.core.display(),
-        helper.display()
+        "sudo chmod 700 {core} && sudo setcap cap_net_admin+ep {core} && \
+         sudo setcap cap_net_raw+ep {helper} && \
+         sudo install -d -m755 /etc/vaultplay && echo $(id -u) | \
+         sudo tee -a /etc/vaultplay/room-helper-authorized-uids >/dev/null && \
+         sudo chmod 644 /etc/vaultplay/room-helper-authorized-uids",
+        core = core.display(),
+        helper = helper.display()
     );
+    // A shared/root-owned easytier-core must not receive
+    // CAP_NET_ADMIN (every local user could execute it); the
+    // root grant enforces this too, but failing here names the
+    // fix instead of a declined-looking prompt.
+    {
+        use std::os::unix::fs::MetadataExt;
+        let uid = unsafe { libc::getuid() };
+        if let Ok(meta) = std::fs::metadata(&core) {
+            if meta.uid() != uid {
+                return err(format!(
+                    "easytier-core at {} is owned by uid {}, not you; the grant                      only applies to your own pinned provision under {}",
+                    core.display(),
+                    meta.uid(),
+                    managed_dir(base).display()
+                ));
+            }
+        }
+    }
     if !helper_is_privileged(&helper) {
         // pkexec must never execute a user-writable binary as root:
         // any process of this user could replace it behind a
@@ -360,7 +411,11 @@ pub fn grant_room_capabilities(base: &Path) -> Result<()> {
         // helper in /usr/bin (root-owned) and install.sh offers a
         // root-owned libexec copy; anything else grants manually.
         return err(format!(
-            "the room helper at {} is not root-owned, so it cannot be run              through pkexec safely; reinstall from a package or install the              helper root-owned (sudo install -Dm755 {}              /usr/local/libexec/vaultplay/vaultplay-room-helper), or grant              manually: {manual}",
+            "the room helper at {} is not root-owned, so it cannot be run \
+             through pkexec safely; reinstall from a package or install the \
+             helper root-owned (sudo install -Dm755 {} \
+             /usr/local/libexec/vaultplay/vaultplay-room-helper), or grant \
+             manually: {manual}",
             helper.display(),
             helper.display()
         ));
@@ -368,7 +423,7 @@ pub fn grant_room_capabilities(base: &Path) -> Result<()> {
     let status = Command::new("pkexec")
         .arg(&helper)
         .arg("grant")
-        .arg(&easytier.core)
+        .arg(&core)
         .arg(&helper)
         .stdin(Stdio::null())
         .status()
@@ -382,7 +437,7 @@ pub fn grant_room_capabilities(base: &Path) -> Result<()> {
         ));
     }
     let after = room_prerequisites(base);
-    if after.tun_capability && after.capture_capability {
+    if after.tun_capability && after.capture_capability && current_uid_is_authorized() {
         Ok(())
     } else {
         err(format!(
@@ -413,9 +468,6 @@ pub struct RoomConfig {
     pub invite: RoomInvite,
     pub role: RoomRole,
     pub hostname: String,
-    /// TUN when capabilities allow; the session degrades to NoTun
-    /// with a named reason instead of failing outright.
-    pub prefer_tun: bool,
     pub relays: Vec<String>,
     /// Advanced/testing overrides; empty/None keep production
     /// defaults (public relays, default listeners, reflector on
@@ -467,7 +519,6 @@ impl RoomConfig {
             invite,
             role,
             hostname: default_hostname(role),
-            prefer_tun: true,
             relays: DEFAULT_RELAYS.iter().map(|s| s.to_string()).collect(),
             listeners: Vec::new(),
             control_bind: None,
@@ -502,8 +553,6 @@ pub enum RoomState {
     /// host to appear (guest).
     WaitingForPeers,
     Connected,
-    /// Running without TUN; direct-IP only, no discovery relay.
-    DegradedNoTun(String),
     Failed(String),
     Stopped,
 }
@@ -514,7 +563,6 @@ impl RoomState {
             RoomState::Starting => "starting".to_string(),
             RoomState::WaitingForPeers => "waiting for peers".to_string(),
             RoomState::Connected => "connected".to_string(),
-            RoomState::DegradedNoTun(reason) => format!("no-TUN fallback ({reason})"),
             RoomState::Failed(reason) => format!("failed: {reason}"),
             RoomState::Stopped => "stopped".to_string(),
         }
@@ -877,48 +925,34 @@ pub fn start_room(config: RoomConfig, progress: &mut dyn FnMut(&str)) -> Result<
     preflight_stale_sidecars(&binaries.core, helper.as_deref(), &config.cancel, progress);
     config.cancel.check()?;
     let prerequisites = room_prerequisites(&config.base);
-    let (transport, degraded_reason) = if !config.prefer_tun {
-        (RoomTransport::NoTun, Some("no-TUN requested".to_string()))
-    } else if prerequisites.tun_capability {
-        (RoomTransport::Tun, None)
-    } else {
-        (
-            RoomTransport::NoTun,
-            Some(
-                "TUN permission not granted yet (one-time polkit grant); \
-                 direct-IP via SOCKS5/port-forward only"
-                    .to_string(),
-            ),
-        )
-    };
+    if !prerequisites.tun_capability {
+        // No degraded fallback: a room without the TUN grant
+        // would need a SOCKS5/port-forward listener into the
+        // room network, which is exactly the surface phase 1
+        // removes. Fail before spawning anything, naming the
+        // one-time grant.
+        return err(
+            "TUN permission not granted yet: run the one-time permission grant \
+             (Grant permission button or `sandbox room grant`) before opening \
+             a room; there is no no-TUN fallback",
+        );
+    }
+    let transport = RoomTransport::Tun;
     let own_ipv4 = match config.role {
         RoomRole::Host => config.invite.host_ipv4,
         RoomRole::Guest => room_ip(random_guest_slot()),
     };
     let rpc_port = free_loopback_port();
     let rpc_portal = format!("127.0.0.1:{rpc_port}");
-    let port_forwards = if transport == RoomTransport::NoTun && config.role == RoomRole::Guest {
-        config
-            .invite
-            .discovery_ports
-            .iter()
-            .map(|port| format!("udp://127.0.0.1:{port}/{}:{port}", config.invite.host_ipv4))
-            .collect()
-    } else {
-        Vec::new()
-    };
     let argv = easytier_command(
         &binaries.core.to_string_lossy(),
         &config.invite,
         &EasytierOptions {
             hostname: config.hostname.clone(),
             ipv4: own_ipv4,
-            transport,
             relays: config.relays.clone(),
             rpc_portal: rpc_portal.clone(),
             listeners: config.listeners.clone(),
-            port_forwards,
-            socks5_port: free_loopback_port(),
         },
     );
     progress(&format!(
@@ -932,19 +966,12 @@ pub fn start_room(config: RoomConfig, progress: &mut dyn FnMut(&str)) -> Result<
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Scrub every inherited ET_* (config file, proxy networks,
+    // SOCKS5, port forwards, exit nodes all read from the
+    // environment), then set exactly the room secret.
+    scrub_easytier_env(&mut command);
     for (key, value) in easytier_env(&config.invite) {
         command.env(key, value);
-    }
-    // A stale ET_* in the parent environment must not override the
-    // room identity.
-    for key in [
-        "ET_NETWORK_NAME",
-        "ET_IPV4",
-        "ET_DHCP",
-        "ET_PEERS",
-        "ET_NO_TUN",
-    ] {
-        command.env_remove(key);
     }
     // Owner/session markers for preflight (see classify_sidecar).
     let session_id = new_session_id();
@@ -1020,12 +1047,11 @@ pub fn start_room(config: RoomConfig, progress: &mut dyn FnMut(&str)) -> Result<
             binaries.source
         ),
     );
-    if let Some(reason) = &degraded_reason {
-        push_log(&inner, &secret, format!("room degraded: {reason}"));
-    }
-
-    // Reflector helper (TUN mode, or explicit bind-capture tests).
-    if transport == RoomTransport::Tun || session.config.capture_bind_fallback {
+    // Reflector helper for broadcast discovery. Capture needs
+    // the CAP_NET_RAW grant; without it the helper still runs
+    // (and authenticates its caller when it holds the
+    // capability) and direct-IP join works.
+    {
         match helper {
             Some(helper_path) => {
                 if let Err(e) = session.spawn_helper(&helper_path, &mut threads) {
@@ -1057,7 +1083,7 @@ pub fn start_room(config: RoomConfig, progress: &mut dyn FnMut(&str)) -> Result<
         let session = session.clone();
         let cli = binaries.cli.clone();
         threads.push(std::thread::spawn(move || {
-            session.supervise(&cli, &rpc_portal, degraded_reason)
+            session.supervise(&cli, &rpc_portal)
         }));
     }
     if let Ok(mut slot) = session.threads.lock() {
@@ -1168,7 +1194,7 @@ impl RoomSession {
         Ok(())
     }
 
-    fn supervise(&self, cli: &Path, rpc_portal: &str, degraded_reason: Option<String>) {
+    fn supervise(&self, cli: &Path, rpc_portal: &str) {
         let started = Instant::now();
         let mut tun_checked = false;
         while !self.stop.load(Ordering::Relaxed) {
@@ -1229,8 +1255,6 @@ impl RoomSession {
                                  peer; close and rejoin to take a new slot",
                                 self.own_ipv4
                             ))
-                        } else if let Some(reason) = &degraded_reason {
-                            RoomState::DegradedNoTun(reason.clone())
                         } else if remote.is_empty() {
                             RoomState::WaitingForPeers
                         } else {
@@ -1368,9 +1392,12 @@ fn terminate(child: &mut Child) {
 }
 
 fn query_peers(cli: &Path, rpc_portal: &str) -> Result<Vec<RoomPeer>> {
-    let output = Command::new(cli)
+    let mut command = Command::new(cli);
+    command
         .args(["-p", rpc_portal, "-o", "json", "peer", "list"])
-        .stdin(Stdio::null())
+        .stdin(Stdio::null());
+    scrub_easytier_env(&mut command);
+    let output = command
         .output()
         .map_err(|e| ExecError::Message(format!("cannot run easytier-cli: {e}")))?;
     if !output.status.success() {
@@ -1438,13 +1465,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pinned_release_table_is_well_formed() {
-        for (arch, url, sha) in EASYTIER_RELEASES {
-            assert!(url.starts_with("https://github.com/EasyTier/EasyTier/releases/download/"));
-            assert!(url.contains(EASYTIER_VERSION), "{arch}");
-            assert_eq!(sha.len(), 64);
-            assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()));
+    fn unpinned_override_is_rejected_without_executing_it() {
+        // A directory whose easytier-core is not the pinned build
+        // must be rejected by hash, and the binary must never be
+        // executed for a version probe (it would leave a marker).
+        let dir = std::env::temp_dir().join(format!(
+            "vaultplay-unpinned-{}-{}",
+            std::process::id(),
+            new_session_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("executed");
+        for name in ["easytier-core", "easytier-cli"] {
+            let script = format!(
+                "#!/bin/sh\ntouch {}\necho easytier-core 2.6.4\n",
+                marker.display()
+            );
+            std::fs::write(dir.join(name), script).unwrap();
+            set_mode(&dir.join(name), 0o755).unwrap();
         }
+        assert!(binaries_in(&dir, "env").is_none());
+        assert!(!marker.exists(), "unpinned binary was executed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1610,7 +1652,21 @@ mod tests {
         let dead_start = proc_start_time(dead_pid).unwrap_or(0);
         short.wait().unwrap();
         let mut stale = spawn_fake(dead_pid, dead_start);
-        std::thread::sleep(Duration::from_millis(200));
+        // Wait until both fakes have exec'd and are visible as
+        // managed sidecars; a fixed sleep flakes under load.
+        let core_canon = std::fs::canonicalize(&core).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let visible = [&foreign, &stale].iter().all(|child| {
+                read_snapshot(child.id() as i32)
+                    .map(|snap| is_managed_sidecar(&snap, &core_canon, None))
+                    .unwrap_or(false)
+            });
+            if visible || Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let cancel = RoomCancelToken::new();
         let mut progress = |_: &str| {};
         preflight_stale_sidecars(&core, None, &cancel, &mut progress);

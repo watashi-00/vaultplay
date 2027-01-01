@@ -210,17 +210,12 @@ pub enum RoomTransport {
     /// granted once to the managed easytier-core binary through
     /// polkit; the game itself never gets privileges.
     Tun,
-    /// No TUN: SOCKS5 + port forwards only. Direct-IP games can be
-    /// forwarded, broadcast discovery cannot. Fallback when the
-    /// user declines the privilege prompt.
-    NoTun,
 }
 
 impl RoomTransport {
     pub fn label(self) -> &'static str {
         match self {
             RoomTransport::Tun => "TUN",
-            RoomTransport::NoTun => "no-TUN (SOCKS5/port-forward)",
         }
     }
 }
@@ -240,20 +235,12 @@ pub fn easytier_env(invite: &RoomInvite) -> Vec<(String, String)> {
 pub struct EasytierOptions {
     pub hostname: String,
     pub ipv4: Ipv4Addr,
-    pub transport: RoomTransport,
     pub relays: Vec<String>,
     /// RPC portal for easytier-cli status queries, loopback only.
     pub rpc_portal: String,
     /// Extra listeners (tests / LAN-only rooms). Empty keeps the
     /// EasyTier defaults, which NAT traversal needs.
     pub listeners: Vec<String>,
-    /// NoTun only: UDP port forwards `local -> host room address`
-    /// for the discovery/game ports, so a guest can at least reach
-    /// the host by unicast. Empty in TUN mode.
-    pub port_forwards: Vec<String>,
-    /// NoTun only: SOCKS5 listen port on loopback. Chosen free by
-    /// the supervisor so two rooms on one machine do not collide.
-    pub socks5_port: u16,
 }
 
 /// Build the `easytier-core` argv for one room participant.
@@ -289,19 +276,11 @@ pub fn easytier_command(
         "--console-log-level".into(),
         "warn".into(),
     ];
-    match options.transport {
-        RoomTransport::Tun => {}
-        RoomTransport::NoTun => {
-            argv.push("--no-tun".into());
-            argv.push("true".into());
-            argv.push("--socks5".into());
-            argv.push(options.socks5_port.to_string());
-            for forward in &options.port_forwards {
-                argv.push("--port-forward".into());
-                argv.push(forward.clone());
-            }
-        }
-    }
+    // TUN is the only transport. There is deliberately no
+    // no-TUN/SOCKS5 fallback: an unauthenticated SOCKS5 listener
+    // into the room network is a privilege-boundary hole, and a
+    // room without the TUN grant fails with the grant named
+    // instead of degrading silently.
     if !options.listeners.is_empty() {
         argv.push("--listeners".into());
         argv.extend(options.listeners.iter().cloned());
@@ -526,38 +505,19 @@ mod tests {
             &EasytierOptions {
                 hostname: "host".into(),
                 ipv4: ROOM_HOST_IP,
-                transport: RoomTransport::Tun,
                 relays: DEFAULT_RELAYS.iter().map(|s| s.to_string()).collect(),
                 rpc_portal: "127.0.0.1:15888".into(),
                 listeners: Vec::new(),
-                port_forwards: Vec::new(),
-                socks5_port: 1080,
             },
         );
         assert!(argv.iter().any(|a| a == "--network-name"));
         assert!(argv.iter().any(|a| a == "10.144.144.1"));
         assert!(!argv.iter().any(|a| a == "--no-tun"));
         assert!(!argv.iter().any(|a| a.contains(&invite.network_secret)));
-        let guest = easytier_command(
-            "easytier-core",
-            &invite,
-            &EasytierOptions {
-                hostname: "guest".into(),
-                ipv4: room_ip(7),
-                transport: RoomTransport::NoTun,
-                relays: Vec::new(),
-                rpc_portal: "127.0.0.1:15889".into(),
-                listeners: Vec::new(),
-                port_forwards: vec!["udp://127.0.0.1:9999/10.144.144.1:9999".into()],
-                socks5_port: 11080,
-            },
-        );
-        assert!(guest.iter().any(|a| a == "--no-tun"));
-        assert!(guest.iter().any(|a| a == "--socks5"));
-        assert!(guest
-            .iter()
-            .any(|a| a == "udp://127.0.0.1:9999/10.144.144.1:9999"));
-        assert!(!guest.iter().any(|a| a == "--dhcp"));
+        // No SOCKS5/no-TUN/port-forward surface exists to enable.
+        for forbidden in ["--no-tun", "--socks5", "--port-forward", "--dhcp"] {
+            assert!(!argv.iter().any(|a| a == forbidden), "{forbidden}");
+        }
     }
 
     #[test]

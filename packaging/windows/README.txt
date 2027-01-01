@@ -31,8 +31,14 @@ What this is and is not
 - Anyone with the invite is on a virtual LAN with this PC while
   the room is up. The invite dies when the host closes the room.
 - The game firewall rule only accepts connections from the room
-  subnet (10.144.144.0/24). If Windows still asks about the game,
-  allow it; the scoped rule is what limits exposure.
+  subnet (10.144.144.0/24) on the invite discovery ports, and
+  the sidecar rule only on its pinned listener port. If Windows
+  still asks about the game, allow it; the scoped rule is what
+  limits exposure.
+- Before the administrator prompt, and again inside the elevated
+  helper, the bundled EasyTier/Wintun/WinDivert files are
+  verified against pinned SHA-256 hashes; a modified bundle
+  refuses to run elevated.
 - Antivirus may flag WinDivert64.sys (used by EasyTier for LAN
   broadcast discovery). It is the unmodified file from the
   official EasyTier 2.6.4 release; hashes are in SHA256SUMS.txt.

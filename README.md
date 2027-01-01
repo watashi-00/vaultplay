@@ -60,9 +60,11 @@ cgroup.
   The host keeps a stable room address (10.144.144.1), UDP
   broadcast discovery is relayed between room peers, and the
   pinned EasyTier release is downloaded and SHA-256-verified on
-  first use. A one-time polkit grant gives the sidecars exactly
-  the TUN/capture capabilities they need; without it the room
-  degrades honestly to SOCKS5/port-forward direct-IP. See
+  first use (overrides that do not match the pin are rejected).
+  A one-time polkit grant gives the sidecars exactly the
+  TUN/capture capabilities they need, with the exact paths in
+  the prompt; without it the room refuses to start instead of
+  degrading to a no-TUN SOCKS5 listener. See
   [docs/multiplayer.md](docs/multiplayer.md).
 - **Busy state with Stop**, streaming execution log, playtime credited
   while the game runs.

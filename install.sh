@@ -40,12 +40,18 @@ elif [ -t 0 ] && command -v sudo >/dev/null 2>&1; then
     *)
       sudo install -Dm755 -o root -g root \
         target/release/vaultplay-room-helper "$HELPER_DEST"
+      # The polkit action for the libexec layout: its prompt
+      # shows the exact paths being granted.
+      sudo install -Dm644 -o root -g root \
+        packaging/org.vaultplay.room-helper.policy \
+        /usr/share/polkit-1/actions/org.vaultplay.room-helper.policy
       echo "installed root-owned helper: $HELPER_DEST"
       ;;
   esac
 else
   echo "non-interactive install: skipping root-owned helper at $HELPER_DEST;"
   echo "run: sudo install -Dm755 target/release/vaultplay-room-helper $HELPER_DEST"
+  echo "and: sudo install -Dm644 packaging/org.vaultplay.room-helper.policy /usr/share/polkit-1/actions/"
   echo "or the room grant will print a manual setcap command instead"
 fi
 echo "check prerequisites: sandbox doctor"

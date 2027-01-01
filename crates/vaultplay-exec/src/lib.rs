@@ -32,7 +32,8 @@ use vaultplay_core::{valid_network_mode, validate_limits, RunRequest, GAME_BIND_
 
 // Module map: `error` (ExecError), `host` (HostEnv/FsProbe),
 // `host_dlls` (i386/DLL provisioning), `validate` (bind/env/spawn
-// validation), `profile` (profile dirs/machine-id/listing),
+// validation), `privilege` (pinned EasyTier, capability grant,
+// helper caller auth), `profile` (profile dirs/machine-id/listing),
 // `proton` (discovery/install), `build` (`build_command` stages:
 // validate, scope, mounts, display, audio, input, binds, env,
 // Proton, finish), `scope` (systemd scope lifecycle), `doctor`
@@ -48,6 +49,7 @@ mod proton;
 mod scope;
 mod validate;
 
+pub mod privilege;
 pub mod reflector;
 pub mod room;
 

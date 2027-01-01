@@ -5,15 +5,43 @@
 <policyconfig>
   <vendor>VaultPlay</vendor>
   <vendor_url>https://github.com/watashi-00/vaultplay</vendor_url>
+  <!-- One action per root-owned helper layout: the package
+       /usr/bin copy and the libexec copies install.sh offers.
+       The message expands $(command_line) so the prompt shows
+       the exact helper and easytier-core paths being granted;
+       the helper itself re-validates both paths, the pinned
+       EasyTier SHA-256 and the invoking uid before granting. -->
   <action id="org.vaultplay.room-helper.grant">
     <description>Grant network capabilities to the VaultPlay room sidecars</description>
-    <message>Authentication is required to grant CAP_NET_ADMIN to easytier-core and CAP_NET_RAW to the VaultPlay room helper</message>
+    <message>Authentication is required to grant CAP_NET_ADMIN to the pinned easytier-core and CAP_NET_RAW to the VaultPlay room helper: $(command_line)</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
       <allow_active>auth_admin_keep</allow_active>
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/vaultplay-room-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">grant</annotate>
+  </action>
+  <action id="org.vaultplay.room-helper.grant-libexec">
+    <description>Grant network capabilities to the VaultPlay room sidecars</description>
+    <message>Authentication is required to grant CAP_NET_ADMIN to the pinned easytier-core and CAP_NET_RAW to the VaultPlay room helper: $(command_line)</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/vaultplay/vaultplay-room-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">grant</annotate>
+  </action>
+  <action id="org.vaultplay.room-helper.grant-local-libexec">
+    <description>Grant network capabilities to the VaultPlay room sidecars</description>
+    <message>Authentication is required to grant CAP_NET_ADMIN to the pinned easytier-core and CAP_NET_RAW to the VaultPlay room helper: $(command_line)</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/vaultplay/vaultplay-room-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">grant</annotate>
   </action>
 </policyconfig>

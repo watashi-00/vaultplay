@@ -275,9 +275,11 @@ pub fn sb_close_room(ui: &AppWindow, state: &mut AppState) {
     show_info(ui, state, "Room closed.");
 }
 
-/// One-time polkit grant (CAP_NET_ADMIN + CAP_NET_RAW). After a
-/// successful grant, a degraded no-TUN room restarts itself with
-/// the same invite so the code players already have keeps working.
+/// One-time polkit grant (CAP_NET_ADMIN + CAP_NET_RAW, prompt
+/// shows the exact paths). Rooms require the grant to start at
+/// all; after a successful grant an open room restarts itself
+/// with the same invite so the reflector picks up CAP_NET_RAW
+/// and the code players already have keeps working.
 pub fn sb_room_grant(ui: &AppWindow, state: &mut AppState) {
     if state.room_busy {
         return;

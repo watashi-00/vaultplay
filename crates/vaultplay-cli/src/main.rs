@@ -905,8 +905,8 @@ Options:
   --name GAME     game name used in the room name (host only)
   --ports CSV     discovery UDP ports to relay (host only; default
                   9999,27015,27016,7777,28960)
-  --no-tun        no TUN device: SOCKS5 127.0.0.1:1080 + UDP port
-                  forwards to the host; no broadcast discovery
+  Rooms always use the TUN device; there is no no-TUN/SOCKS5
+  fallback. Without the one-time grant, host/join fail naming it.
   --relay URL     EasyTier relay/peer URL (repeatable; replaces the
                   public defaults)
   --no-relay      no relay peers (direct/LAN only, pair with
@@ -948,7 +948,7 @@ fn cmd_room(args: &[String]) -> i32 {
                     binaries.core.display()
                 ),
                 None => println!(
-                    "easytier: not provisioned (sandbox room provision downloads the pinned release)"
+                    "easytier: pinned build not provisioned (sandbox room provision downloads it; unpinned overrides are rejected)"
                 ),
             }
             match &prerequisites.helper {
@@ -969,6 +969,14 @@ fn cmd_room(args: &[String]) -> i32 {
                     "granted"
                 } else {
                     "not granted"
+                }
+            );
+            println!(
+                "helper caller authorization: {}",
+                if vaultplay_exec::privilege::current_uid_is_authorized() {
+                    "authorized"
+                } else {
+                    "not authorized (run sandbox room grant)"
                 }
             );
             0
@@ -1004,7 +1012,6 @@ fn cmd_room(args: &[String]) -> i32 {
             };
             let mut name = "game".to_string();
             let mut ports: Option<Vec<u16>> = None;
-            let mut no_tun = false;
             let mut grant = false;
             let mut relays: Vec<String> = Vec::new();
             let mut no_relay = false;
@@ -1032,7 +1039,6 @@ fn cmd_room(args: &[String]) -> i32 {
                                 .unwrap_or_else(|e| die(&e.to_string())),
                         );
                     }
-                    "--no-tun" => no_tun = true,
                     "--grant" => grant = true,
                     "--relay" => relays.push(value("--relay")),
                     "--no-relay" => no_relay = true,
@@ -1099,7 +1105,6 @@ fn cmd_room(args: &[String]) -> i32 {
                 }
             }
             let mut config = RoomConfig::new(base.clone(), invite, role);
-            config.prefer_tun = !no_tun;
             if no_relay {
                 config.relays = Vec::new();
             } else if !relays.is_empty() {

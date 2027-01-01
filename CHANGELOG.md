@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- Privilege-boundary hardening (review phase 1): only the pinned
+  EasyTier 2.6.4 build ever receives CAP_NET_ADMIN — the extracted
+  `easytier-core`/`easytier-cli` SHA-256 and reported version are
+  verified, environment/PATH overrides that do not match the pin
+  are rejected without being executed, and the root grant
+  re-verifies the hash on the open descriptor. The polkit prompt
+  shows the exact paths (`$(command_line)`), with actions for the
+  `/usr/bin` and libexec helper layouts. The grant validates
+  ancestors, mode, setuid/setgid, POSIX ACLs and hardlink count,
+  chmods `easytier-core` owner-only, restores prior capability
+  xattrs exactly on failure, and records the invoking uid on a
+  root-owned list: the CAP_NET_RAW helper authenticates its
+  caller against it, so other local users cannot borrow the
+  capability (`contained-exec` drops all capabilities instead).
+  The no-TUN SOCKS5/port-forward fallback is removed; a room
+  without the grant fails naming it. On Windows the elevated
+  helper verifies the bundled EasyTier/Wintun/WinDivert hashes
+  at runtime, strictly validates its arguments, and creates
+  only session-named firewall rules scoped by program, TCP/UDP
+  and port (game rules also by room subnet), surfacing netsh
+  errors instead of deleting fixed global rule names.
+
 - Network/room hardening (review phase 2): network is **off by
   default** everywhere (code, persistence and docs agree; the
   persisted `net`/`network_mode` pair must agree or it is

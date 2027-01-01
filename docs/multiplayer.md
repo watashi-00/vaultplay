@@ -59,9 +59,16 @@ What happens on Open to world / Join:
    `crates/vaultplay-exec/src/room.rs`, downloaded from GitHub
    releases into `~/.local/share/sandbox-manager/easytier/2.6.4/`,
    checksum-verified before extraction, and only
-   `easytier-core`/`easytier-cli` are extracted. An existing
+   `easytier-core`/`easytier-cli` are extracted (their own
+   SHA-256 values are pinned and verified too). An existing
    install (`$VAULTPLAY_EASYTIER_DIR`, the managed folder, or
-   `PATH`) is used as-is and its version is reported.
+   `PATH`) is used only when both binaries match the pinned
+   hash and report the pinned version; an override that does
+   not match is rejected without being executed, and the
+   pinned build is provisioned instead. Inherited `ET_*`
+   environment is scrubbed before spawning the sidecar, so it
+   cannot reconfigure the room (config file, proxy networks,
+   SOCKS5, port forwards).
 3. The supervisor spawns `easytier-core` with the secret in the
    environment (never argv), a static room address (host
    `10.144.144.1`, guests a random slot in `.2-.250`, re-rolled by
@@ -110,34 +117,51 @@ Privilege is one-time and minimal. Creating the TUN needs
 `CAP_NET_ADMIN` and AF_PACKET capture needs `CAP_NET_RAW`; the
 **Grant permission** button (or `sandbox room grant`) runs one
 polkit prompt that sets exactly those file capabilities on the
-managed `easytier-core` and on `vaultplay-room-helper`. The grant
-only runs from a root-owned helper (the `/usr/bin` copy from a
-package, or the `/usr/local/libexec/vaultplay` copy `install.sh`
-offers): pkexec never executes a user-writable binary as root.
-Inside the grant, both targets are opened with `O_NOFOLLOW`,
-validated on the open file descriptor, and granted with
-`fsetxattr` on that descriptor, so a symlink swap between check
-and set cannot redirect a capability; the helper target must be
-the grant executable itself. Everything then runs
-as the user; the game and the VaultPlay UI never get
-capabilities, and stopping the room needs no privilege. Manual
-equivalent:
+pinned `easytier-core` and on `vaultplay-room-helper`. The
+polkit action message expands `$(command_line)`, so the prompt
+shows the exact helper and easytier-core paths, and actions
+cover the `/usr/bin` package layout and both libexec layouts
+(`/usr/libexec/vaultplay`, `/usr/local/libexec/vaultplay`). The
+grant only runs from a root-owned helper: pkexec never executes
+a user-writable binary as root. Inside the grant, both targets
+and every ancestor directory are opened with
+`openat`/`O_NOFOLLOW` and validated on the descriptors (owner,
+mode, setuid/setgid, POSIX ACLs, single hardlink), the pinned
+SHA-256 of `easytier-core` and its sibling `easytier-cli` is
+verified on the open files (the target is never executed as
+root), `easytier-core` is chmodded owner-only so other local
+users cannot execute its capability, and capabilities are set
+with `fsetxattr` on the same descriptors. A failed grant
+restores the exact prior capability xattrs and mode; a
+pre-existing grant is never erased by rollback. The grant also
+records the invoking uid in the root-owned
+`/etc/vaultplay/room-helper-authorized-uids`: when the helper
+holds `CAP_NET_RAW`, `reflect` authenticates its caller
+against that list, so another local user cannot borrow the
+capability, and `contained-exec` drops all capabilities before
+exec. Everything then runs as the user; the game and the
+VaultPlay UI never get capabilities, and stopping the room
+needs no privilege. Manual equivalent:
 
 ```bash
+sudo chmod 700 ~/.local/share/sandbox-manager/easytier/2.6.4/easytier-core
 sudo setcap cap_net_admin+ep ~/.local/share/sandbox-manager/easytier/2.6.4/easytier-core
-sudo setcap cap_net_raw+ep ~/.local/bin/vaultplay-room-helper
+sudo setcap cap_net_raw+ep /usr/local/libexec/vaultplay/vaultplay-room-helper
+sudo install -d -m755 /etc/vaultplay
+echo $(id -u) | sudo tee -a /etc/vaultplay/room-helper-authorized-uids >/dev/null
+sudo chmod 644 /etc/vaultplay/room-helper-authorized-uids
 ```
 
 Reinstalling VaultPlay replaces the helper binary and drops its
 capability; `sandbox doctor` / `sandbox room status` report the
-grant state and the button re-grants (an open degraded room
-restarts itself with the same invite after a grant).
+grant and caller-authorization state and the button re-grants
+(an open room restarts itself with the same invite after a
+grant so the reflector picks up `CAP_NET_RAW`).
 
-Without the grant the room still runs in no-TUN mode and says so:
-SOCKS5 on 127.0.0.1:1080 plus UDP port forwards from the guest to
-the host room address for the discovery ports. Direct-IP join by
-forwarded port can work; broadcast server-browser discovery
-cannot, and the UI does not claim otherwise.
+Without the grant the room does not start: it fails naming the
+one-time grant. There is no no-TUN SOCKS5/port-forward
+fallback; an unauthenticated SOCKS5 listener into the room
+network is exactly the surface that was removed.
 
 Relay choice: community shared EasyTier nodes by default
 (the old official public.easytier.cn/top nodes stopped resolving
