@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Add the project EasyTier relay fallback (Oracle, sa-saopaulo-1,
+  relays only `vaultplay-*` rooms) ahead of the community shared
+  nodes in the default relay list, on Linux and Windows.
+
 ## 0.3.0 — 2027-01-01
 
 - Add the **Windows room companion** (`crates/vaultplay-windows`,

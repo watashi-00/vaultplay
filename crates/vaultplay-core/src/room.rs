@@ -23,7 +23,11 @@ use std::net::Ipv4Addr;
 /// public.easytier.cn/top nodes stopped resolving in late 2026, so
 /// these are long-lived community shared nodes; `--relay` (CLI)
 /// or a self-hosted node replaces them.
-pub const DEFAULT_RELAYS: [&str; 4] = [
+pub const DEFAULT_RELAYS: [&str; 6] = [
+    // Project relay fallback (Oracle, sa-saopaulo-1): relays only
+    // vaultplay-* rooms, so it cannot be abused as a public relay.
+    "tcp://147.15.1.242:11010",
+    "udp://147.15.1.242:11010",
     "tcp://easytier.weiai.org.cn:11010",
     "udp://easytier.weiai.org.cn:11010",
     "tcp://225284.xyz:11010",

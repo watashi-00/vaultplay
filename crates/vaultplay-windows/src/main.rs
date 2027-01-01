@@ -17,7 +17,11 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const RELAYS: [&str; 4] = [
+const RELAYS: [&str; 6] = [
+    // Project relay fallback (Oracle, sa-saopaulo-1), vaultplay-*
+    // rooms only. Keep in sync with vaultplay-core DEFAULT_RELAYS.
+    "tcp://147.15.1.242:11010",
+    "udp://147.15.1.242:11010",
     "tcp://easytier.weiai.org.cn:11010",
     "udp://easytier.weiai.org.cn:11010",
     "tcp://225284.xyz:11010",
