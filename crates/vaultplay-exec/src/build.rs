@@ -433,6 +433,7 @@ fn validate_request(
     })
 }
 
+#[allow(unused_variables)] // stages destructure the whole BuildCtx
 fn stage_scope(ctx: &mut BuildCtx) {
     let BuildCtx {
         base,
@@ -478,6 +479,7 @@ fn stage_scope(ctx: &mut BuildCtx) {
     ];
 }
 
+#[allow(unused_variables)] // stages destructure the whole BuildCtx
 fn stage_mounts(ctx: &mut BuildCtx) -> Result<()> {
     let BuildCtx {
         base,
@@ -683,6 +685,7 @@ fn stage_mounts(ctx: &mut BuildCtx) -> Result<()> {
     Ok(())
 }
 
+#[allow(unused_variables)] // stages destructure the whole BuildCtx
 fn stage_display(ctx: &mut BuildCtx) {
     let BuildCtx {
         base,
@@ -879,6 +882,7 @@ fn stage_display(ctx: &mut BuildCtx) {
     }
 }
 
+#[allow(unused_variables)] // stages destructure the whole BuildCtx
 fn stage_audio(ctx: &mut BuildCtx) {
     let BuildCtx {
         base,
@@ -932,6 +936,7 @@ fn stage_audio(ctx: &mut BuildCtx) {
     }
 }
 
+#[allow(unused_variables)] // stages destructure the whole BuildCtx
 fn stage_input(ctx: &mut BuildCtx) -> Result<()> {
     let BuildCtx {
         base,
@@ -1058,6 +1063,7 @@ fn stage_input(ctx: &mut BuildCtx) -> Result<()> {
     Ok(())
 }
 
+#[allow(unused_variables)] // stages destructure the whole BuildCtx
 fn stage_user_binds(ctx: &mut BuildCtx) {
     let BuildCtx {
         base,
@@ -1096,6 +1102,7 @@ fn stage_user_binds(ctx: &mut BuildCtx) {
     }
 }
 
+#[allow(unused_variables)] // stages destructure the whole BuildCtx
 fn stage_extra_env(ctx: &mut BuildCtx) {
     let BuildCtx {
         base,
@@ -1129,6 +1136,7 @@ fn stage_extra_env(ctx: &mut BuildCtx) {
     }
 }
 
+#[allow(unused_variables)] // stages destructure the whole BuildCtx
 fn stage_proton(ctx: &mut BuildCtx) -> Result<()> {
     let BuildCtx {
         base,
@@ -1256,6 +1264,7 @@ fn stage_proton(ctx: &mut BuildCtx) -> Result<()> {
     Ok(())
 }
 
+#[allow(unused_variables)] // stages destructure the whole BuildCtx
 fn stage_finish(ctx: &mut BuildCtx) {
     let BuildCtx {
         base,
