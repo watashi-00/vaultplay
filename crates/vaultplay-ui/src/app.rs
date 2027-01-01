@@ -254,6 +254,9 @@ pub struct AppState {
     /// Entry ids whose PE pre-scan prompt was already shown this
     /// session, so declining does not block every Play click.
     pub dll_prescan_prompted: HashSet<String>,
+    /// Cancel flag for the redistributable download in flight;
+    /// None when no download is running.
+    pub dll_download_cancel: Option<Arc<AtomicBool>>,
     pub cover_cache: HashMap<String, Image>,
     pub cover_broken: HashSet<String>,
     pub cover_inflight: HashSet<String>,
@@ -369,6 +372,7 @@ impl AppState {
             dll_timed_out: false,
             dll_return_kind: None,
             dll_prescan_prompted: HashSet::new(),
+            dll_download_cancel: None,
             cover_cache: HashMap::new(),
             cover_broken: HashSet::new(),
             cover_inflight: HashSet::new(),

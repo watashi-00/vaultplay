@@ -347,6 +347,7 @@ pub(crate) fn confirm_add(ui: &AppWindow, state: &mut AppState) {
         sandbox_profile: grouping,
         category: Some(category),
         confirmed_generic_parent: ack || state.dialog.warning.is_empty(),
+        steam_app_id: None,
     };
     match state.lib.add(&path, options) {
         Ok(entry) => {

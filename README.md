@@ -40,6 +40,12 @@ cgroup.
   frame-rate cap, and a per-game Proton build selector. A legacy
   Direct3D preset applies DXVK in a 1024x768 virtual desktop with
   the integrated GPU (when present) and a 30 FPS cap.
+- **Limited Steam bridge** (opt-in, per game): Steam imports capture
+  the app id; enabling the bridge exposes only the host
+  `steamclient.so` libraries (read-only) and the Steam IPC pipe, so
+  Steamworks/DRM games can talk to your running, logged-in Steam
+  client without your home, Steam config or credentials entering the
+  sandbox. Off by default; Steam must be running.
 - **Game Servers page**: Available Games is the host selector
   (selecting a game hosts it: LAN toggle, Open to world room and
   how many instances it may open, 1-16), Join takes an invite
@@ -204,12 +210,28 @@ removal fails closed if that cannot be verified.
 Before launch VaultPlay scans the game's PE imports, and after a
 crash it scans the Wine log, for missing runtime DLLs. When an
 official redistributable covers them (Visual C++ 2005-2022, DirectX
-June 2010, OpenAL 1.1), it asks first, downloads the installer from
-the vendor with a pinned SHA-256, installs it only inside that game's
-isolated profile with the network off, verifies the DLLs actually
-landed in the prefix, and relaunches the game. Unknown DLLs are
-reported by name instead of silently ignored. The CLI equivalent is
-`sandbox dlls <game.exe> [--name PROFILE] [--install --yes]`.
+June 2010, OpenAL 1.1 and XNA Framework 3.1/4.0 Refresh), it
+asks first, downloads the installer from the vendor with a pinned
+SHA-256 (progress shown, cancellable; unsigned artifacts are
+refused), installs it only inside that game's isolated profile with
+the network off, verifies the DLLs actually landed in the prefix
+(including the .NET Framework directories and the GAC), and
+relaunches the game. Unknown DLLs are reported by name instead of
+silently ignored, with specific guidance where one exists: Games
+for Windows LIVE (`xlive.dll`) and the Visual Basic 6 runtime
+(`msvbvm60.dll`) are no longer hosted by Microsoft, so VaultPlay
+cannot download them and will not use mirrors; use the copy bundled
+with the game, a re-release without the dependency, or your own
+copy via `host-dlls` below. Native Microsoft .NET Framework is
+also not automated: Proton prefixes provide .NET through Wine
+Mono, and the Microsoft installer detects that registration and
+exits without installing, so VaultPlay reports it instead of
+pretending; use protontricks/winetricks outside VaultPlay if a
+game truly needs native .NET. The CLI equivalents are
+`sandbox dlls <game.exe> [--name PROFILE] [--install --yes]` and
+`sandbox dlls --package ID [--name PROFILE] --install --yes` (for
+example `--package xna-3.1` when a game needs XNA 3.1 rather than
+the 4.0 Refresh default).
 
 For DLLs with no official package, provision them manually: some
 installers and games need native Windows runtime DLLs that Wine

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Add an opt-in, per-game **limited Steam bridge**: importing from
+  Steam captures the app id, and enabling the bridge bind-mounts only
+  the host `steamclient.so` libraries (read-only) plus the Steam IPC
+  pipe and sets `SteamAppId`, so Steamworks games can talk to the
+  running, logged-in Steam client. No home, Steam config or
+  credential files enter the sandbox. CLI: `--steam-bridge APPID`.
+
 - Complete the **DLL automation**: PE import pre-scan with
   architecture selection before launch (log scan kept as fallback,
   including exit-0 dialogs), catalog extended to Visual C++
@@ -13,6 +20,16 @@
   prefix (including WinSxS), automatic relaunch, persisted
   installed/attempted packages per game, installer timeout,
   DirectX extraction cleanup, and `sandbox dlls` in the CLI.
+  Follow-up: XNA 3.1/4.0 Refresh packages (official, SHA-256
+  pinned, MSI via the prefix's msiexec, verification in the GAC;
+  native .NET Framework is reported with guidance instead, since
+  its installer detects Wine Mono's registration and installs
+  nothing), DirectX
+  DXSETUP run from its extraction folder (it aborted with -9
+  otherwise), download progress with cancel in the UI, structural
+  Authenticode presence required on top of the pinned hash, and
+  specific guidance for Games for Windows LIVE / VB6, which
+  Microsoft no longer hosts.
 
 - Reorganize **Game Servers**: Available Games (cover, status,
   Open) on the left is the host selector, with the LAN toggle,

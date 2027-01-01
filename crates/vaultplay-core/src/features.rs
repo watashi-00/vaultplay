@@ -127,6 +127,9 @@ pub struct ImportCandidate {
     pub kind: String,
     /// Human-readable origin, e.g. `Steam` or the scanned folder.
     pub origin: String,
+    /// Steam app id when discovered from an appmanifest; the bridge
+    /// itself stays off until the user enables it per game.
+    pub steam_app_id: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -260,6 +263,7 @@ fn candidate_for_root(root: &Path, origin: &str, state: &mut ScanState) -> Optio
     collect_exes(root, state, &mut exes);
     let exe = choose_exe(root, &exes)?;
     Some(ImportCandidate {
+        steam_app_id: None,
         name: candidate_name(root, &exe),
         kind: if is_setup_stem(&stem(&exe)) {
             "setup".to_string()
@@ -311,6 +315,7 @@ pub fn scan_import_folder(folder: &Path) -> Result<ImportReport> {
             }
         } else if meta.is_file() && is_exe(child) && has_mz_magic(child) && !ignored_exe(child) {
             let candidate = ImportCandidate {
+                steam_app_id: None,
                 name: candidate_name(&root, child),
                 kind: if is_setup_stem(&stem(child)) {
                     "setup".to_string()
@@ -443,6 +448,9 @@ pub fn scan_steam_library(home: &Path) -> ImportReport {
                 if let Some(name) = vdf_string(&text, "name").filter(|n| !n.trim().is_empty()) {
                     candidate.name = name;
                 }
+                candidate.steam_app_id = vdf_string(&text, "appid")
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .filter(|id| *id > 0);
                 if seen.insert(candidate.exe.clone()) {
                     report.candidates.push(candidate);
                 }

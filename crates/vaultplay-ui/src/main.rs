@@ -62,6 +62,7 @@ fn apply_snapshot_page(ui: &AppWindow, state: &mut app::AppState, page: &str) {
                         exe: std::path::PathBuf::from("/home/user/mygames/Example Game/game.exe"),
                         kind: "game".to_string(),
                         origin: "Folder /home/user/mygames".to_string(),
+                        steam_app_id: None,
                     },
                     vaultplay_core::ImportCandidate {
                         name: "Steam Example".to_string(),
@@ -70,6 +71,7 @@ fn apply_snapshot_page(ui: &AppWindow, state: &mut app::AppState, page: &str) {
                         ),
                         kind: "game".to_string(),
                         origin: "Steam".to_string(),
+                        steam_app_id: Some(620),
                     },
                 ],
                 truncated: false,
@@ -492,6 +494,9 @@ fn wire_callbacks(ui: &AppWindow) {
         app::with_app(move |ui, st| app::sb_proton_changed(ui, st, index));
     });
     ui.on_sb_legacy_preset(|| app::with_app(app::sb_legacy_preset));
+    ui.on_sb_steam_bridge_toggled(|on| {
+        app::with_app(move |ui, st| app::sb_steam_bridge_toggled(ui, st, on));
+    });
     ui.on_sb_write_toggled(|on| {
         app::with_app(move |ui, st| app::sb_write_toggled(ui, st, on));
     });
@@ -568,6 +573,9 @@ fn wire_callbacks(ui: &AppWindow) {
     });
     ui.on_dismiss_banner(|| {
         app::with_app(app::dismiss_banner);
+    });
+    ui.on_dll_download_cancel(|| {
+        app::with_app(app::dll_download_cancel_clicked);
     });
     // Only accept the drop when at least one .exe is in it; accepting
     // everything and rejecting afterwards is a broken promise.

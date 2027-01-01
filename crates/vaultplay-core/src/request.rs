@@ -46,6 +46,12 @@ pub struct RunRequest {
     /// "contained" (gamescope). Installers always use "default".
     pub window_mode: String,
     pub window_resolution: String,
+    /// Limited Steam bridge: Some(app_id) asks the executor to bind
+    /// only the host steamclient.so libraries read-only into the
+    /// sandbox HOME and set SteamAppId/SteamGameId. None (default)
+    /// keeps Steam fully outside. Play runs only; installers and
+    /// redistributables never get it.
+    pub steam_bridge_app_id: Option<u32>,
 }
 
 pub const NETWORK_OFF: &str = "off";

@@ -587,6 +587,8 @@ impl Library {
             proton_dir: None,
             dll_packages_installed: Vec::new(),
             dll_packages_attempted: Vec::new(),
+            steam_app_id: opts.steam_app_id.filter(|id| *id > 0),
+            steam_bridge: false,
             extra: {
                 let mut extra = Map::new();
                 if generic_parent && opts.confirmed_generic_parent {

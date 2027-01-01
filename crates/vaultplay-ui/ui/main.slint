@@ -1196,6 +1196,8 @@ export component AppWindow inherits Window {
     in property <string> banner: "";
     in property <bool> banner-error: true;
     in property <int> banner-more: 0;
+    // Redistributable download progress row (empty = inactive).
+    in property <string> dll-download-label: "";
     in property <string> doctor-summary: "Doctor: not checked";
     in property <bool> doctor-ok: false;
     in property <int> doctor-state: 0; // 0 unknown/checking, 1 ok, 2 issues
@@ -1259,6 +1261,8 @@ export component AppWindow inherits Window {
     in property <string> sb-network-mode: "lan";
     in property <string> sb-room-invite: "";
     in property <bool> sb-write: false;
+    in property <bool> sb-steam-bridge: false;
+    in property <bool> sb-steam-known: false;
     in-out property <string> sb-cpu: "";
     in-out property <string> sb-mem: "";
     in property <string> sb-error: "";
@@ -1410,6 +1414,7 @@ export component AppWindow inherits Window {
     pure callback mp-can-drop(data-transfer) -> bool;
     pure callback mp-transfer-to-string(data-transfer) -> string;
     callback sb-write-toggled(bool);
+    callback sb-steam-bridge-toggled(bool);
     callback sb-limits-edited(string, string);
     callback sb-limits-commit(string, string);
     callback sb-cpu-max();
@@ -1448,6 +1453,7 @@ export component AppWindow inherits Window {
     callback dialog-browse();
     callback candidate-clicked(int);
     callback dismiss-banner();
+    callback dll-download-cancel();
     pure callback can-drop-files(data-transfer) -> bool;
     callback files-dropped(data-transfer);
 
@@ -1698,6 +1704,42 @@ export component AppWindow inherits Window {
                             y: parent.height - 1px;
                             height: 1px;
                             background: root.banner-error ? Theme.danger : Theme.border;
+                        }
+                    }
+
+                    // redistributable download progress + cancel
+                    if root.dll-download-label != "": Rectangle {
+                        background: Theme.surface-2;
+                        accessible-role: text;
+                        accessible-label: root.dll-download-label;
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 8px;
+                            padding-top: 8px;
+                            padding-bottom: 8px;
+                            spacing: 10px;
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: root.dll-download-label;
+                                    color: Theme.text;
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            Btn {
+                                text: "Cancel download";
+                                width: 150px;
+                                height: 36px;
+                                a11y-label: "Cancel redistributable download";
+                                clicked => { root.dll-download-cancel(); }
+                            }
+                        }
+                        Rectangle {
+                            y: parent.height - 1px;
+                            height: 1px;
+                            background: Theme.border;
                         }
                     }
 
@@ -2332,6 +2374,13 @@ export component AppWindow inherits Window {
                                         checked: root.sb-write;
                                         row-enabled: !root.d-removing;
                                         toggled(v) => { root.sb-write-toggled(v); }
+                                    }
+                                    ToggleRow {
+                                        label: "Steam bridge (limited)";
+                                        hint: root.sb-steam-known ? "Off: Steam stays outside. On: only steamclient.so (read-only) and the Steam IPC pipe enter, so this game can talk to your running, logged-in Steam client. No home, config or credential files are exposed." : "No Steam app id known for this game. Re-import it from Steam to enable the limited bridge.";
+                                        checked: root.sb-steam-bridge;
+                                        row-enabled: !root.d-removing && root.sb-steam-known;
+                                        toggled(v) => { root.sb-steam-bridge-toggled(v); }
                                     }
                                     if root.busy: Text {
                                         text: "Sandbox changes apply from the next run; the current run keeps its settings.";

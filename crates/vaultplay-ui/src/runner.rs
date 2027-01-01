@@ -113,10 +113,18 @@ fn prompt_dll_packages(
     let unknown_note = if unknown.is_empty() {
         String::new()
     } else {
-        format!(
-            "\n\nNo official package is known for: {}. You can provision those manually via host-dlls (see README).",
-            unknown.join(", ")
-        )
+        let guidance: Vec<String> = unknown
+            .iter()
+            .filter_map(|dll| vaultplay_core::dll_guidance(dll).map(|g| g.to_string()))
+            .collect();
+        if guidance.is_empty() {
+            format!(
+                "\n\nNo official package is known for: {}. You can provision those manually via host-dlls (see README).",
+                unknown.join(", ")
+            )
+        } else {
+            format!("\n\n{}", guidance.join("\n\n"))
+        }
     };
     append_game_log(
         ui,
@@ -206,7 +214,17 @@ pub fn start_next_redist(ui: &AppWindow, state: &mut AppState) {
                 writable: false,
             });
             if step == 0 {
-                request.command = vec![format!("/work/redist/{}", package.file_name)];
+                // MSI packages (XNA) run through the prefix's
+                // msiexec; Proton does not execute .msi directly.
+                request.command = if package.file_name.ends_with(".msi") {
+                    vec![
+                        "msiexec.exe".to_string(),
+                        "/i".to_string(),
+                        format!("/work/redist/{}", package.file_name),
+                    ]
+                } else {
+                    vec![format!("/work/redist/{}", package.file_name)]
+                };
                 request
                     .command
                     .extend(package.install_args.iter().map(|arg| arg.to_string()));
@@ -220,6 +238,12 @@ pub fn start_next_redist(ui: &AppWindow, state: &mut AppState) {
                     .iter()
                     .map(|arg| arg.to_string())
                     .collect();
+                // DXSETUP spawns helpers (infinst.exe) by bare
+                // name; from any other cwd it aborts with -9
+                // before installing the later cabinets.
+                if let Some(cwd) = package.second_command_cwd {
+                    request.cwd = Some(cwd.to_string());
+                }
             }
         }
         Err(e) => {
@@ -926,8 +950,13 @@ fn finish_run(
                     state,
                     entry_id,
                     &format!(
-                        "missing DLL(s) {}: no official redistributable package is known. Provision them manually via host-dlls (see README).",
-                        unknown.join(", ")
+                        "missing DLL(s) {}: no official redistributable package is known. {}",
+                        unknown.join(", "),
+                        unknown
+                            .iter()
+                            .filter_map(|dll| vaultplay_core::dll_guidance(dll))
+                            .collect::<Vec<_>>()
+                            .join(" ")
                     ),
                 );
                 refresh_all(ui, state);

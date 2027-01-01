@@ -414,6 +414,8 @@ pub fn refresh_detail(ui: &AppWindow, state: &mut AppState, force_fields: bool) 
     ui.set_sb_net(vaultplay_core::effective_network_mode(&entry) != "off");
     ui.set_sb_network_mode(vaultplay_core::effective_network_mode(&entry).into());
     ui.set_sb_write(entry.write_game_dir);
+    ui.set_sb_steam_bridge(entry.steam_bridge);
+    ui.set_sb_steam_known(entry.steam_app_id.is_some());
     ui.set_sb_renderer_index(match entry.graphics_renderer.as_str() {
         vaultplay_core::GRAPHICS_DXVK => 1,
         vaultplay_core::GRAPHICS_WINED3D => 2,

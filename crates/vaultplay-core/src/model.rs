@@ -149,6 +149,17 @@ pub struct Entry {
     pub dll_packages_installed: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dll_packages_attempted: Vec<String>,
+    /// Steam app id captured at import time from appmanifest_*.acf.
+    /// Presence alone grants nothing; see `steam_bridge`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steam_app_id: Option<u32>,
+    /// Opt-in limited Steam bridge for this game only: the executor
+    /// bind-mounts just the host steamclient.so libraries (read-only)
+    /// and sets SteamAppId, so Proton's lsteamclient can talk to the
+    /// already-running, already-logged-in host Steam client. No home,
+    /// config, loginusers or credential files enter the sandbox.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub steam_bridge: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -189,6 +200,8 @@ impl Default for Entry {
             proton_dir: None,
             dll_packages_installed: Vec::new(),
             dll_packages_attempted: Vec::new(),
+            steam_app_id: None,
+            steam_bridge: false,
             extra: Map::new(),
         }
     }
@@ -248,6 +261,7 @@ pub struct AddOptions {
     pub category: Option<String>,
     /// Set after the user confirmed a generic-parent exposure warning.
     pub confirmed_generic_parent: bool,
+    pub steam_app_id: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

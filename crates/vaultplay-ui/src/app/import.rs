@@ -135,6 +135,7 @@ pub(crate) fn confirm_import(ui: &AppWindow, state: &mut AppState) {
             sandbox_profile: Some(state.lib.active_profile.clone()),
             category: Some("Games".to_string()),
             confirmed_generic_parent: false,
+            steam_app_id: candidate.steam_app_id,
         };
         match state.lib.add(&candidate.exe, options) {
             Ok(entry) => {
@@ -215,35 +216,98 @@ pub(crate) fn confirm_dll_prompt(ui: &AppWindow, state: &mut AppState) {
         close_dialog(ui, state);
         return;
     };
+    if state.dll_download_cancel.is_some() {
+        show_info(ui, state, "A redistributable download is already running.");
+        close_dialog(ui, state);
+        return;
+    }
     let packages = state.dialog.dll_packages.clone();
     state.dll_missing = state.dialog.dll_missing.clone();
     state.dll_return_kind = state.dialog.pending_run;
     close_dialog(ui, state);
-    show_info(ui, state, "Downloading official redistributable(s)…");
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    state.dll_download_cancel = Some(cancel.clone());
+    ui.set_dll_download_label("Downloading official redistributable(s)…".into());
     let base = state.base.clone();
+    let total = packages.len();
     std::thread::spawn(move || {
-        let result: std::result::Result<Vec<PathBuf>, String> = packages
-            .iter()
-            .map(|package| {
-                vaultplay_core::download_dll_package(&base, package).map_err(|e| e.to_string())
-            })
-            .collect();
-        let _ = slint::invoke_from_event_loop(move || {
-            with_app(move |ui, state| match result {
-                Ok(_) => {
-                    state.dll_entry_id = Some(entry_id.clone());
-                    state.dll_queue = packages.into_iter().map(|package| (package, 0)).collect();
-                    crate::runner::start_next_redist(ui, state);
+        let mut result: std::result::Result<(), String> = Ok(());
+        for (index, package) in packages.iter().enumerate() {
+            let name = package.name;
+            let mut last_mb = u64::MAX;
+            let mut progress = |downloaded: u64| {
+                // Update the row at most once per downloaded MB.
+                let mb = downloaded / (1024 * 1024);
+                if mb == last_mb {
+                    return;
                 }
-                Err(e) => show_execution_error(
-                    ui,
-                    state,
-                    &entry_id,
-                    &format!("redistributable download failed: {e}"),
-                ),
+                last_mb = mb;
+                let label = format!(
+                    "Downloading {} ({}/{}) — {} MB downloaded",
+                    name,
+                    index + 1,
+                    total,
+                    mb
+                );
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_app(move |ui, _state| {
+                        ui.set_dll_download_label(label.into());
+                    });
+                });
+            };
+            if let Err(e) = vaultplay_core::download_dll_package_progress(
+                &base,
+                package,
+                &cancel,
+                &mut progress,
+            ) {
+                result = Err(e.to_string());
+                break;
+            }
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(move |ui, state| {
+                state.dll_download_cancel = None;
+                ui.set_dll_download_label(String::new().into());
+                match result {
+                    Ok(()) => {
+                        state.dll_entry_id = Some(entry_id.clone());
+                        state.dll_queue =
+                            packages.into_iter().map(|package| (package, 0)).collect();
+                        crate::runner::start_next_redist(ui, state);
+                    }
+                    Err(e) if e.contains("cancelled") => {
+                        state.dll_return_kind = None;
+                        append_game_log(
+                            ui,
+                            state,
+                            &entry_id,
+                            &["redistributable download cancelled; nothing was installed"
+                                .to_string()],
+                        );
+                        show_info(ui, state, "Redistributable download cancelled.");
+                        refresh_all(ui, state);
+                    }
+                    Err(e) => {
+                        state.dll_return_kind = None;
+                        show_execution_error(
+                            ui,
+                            state,
+                            &entry_id,
+                            &format!("redistributable download failed: {e}"),
+                        );
+                    }
+                }
             });
         });
     });
+}
+
+pub fn dll_download_cancel_clicked(ui: &AppWindow, state: &mut AppState) {
+    if let Some(cancel) = &state.dll_download_cancel {
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        ui.set_dll_download_label("Cancelling download…".into());
+    }
 }
 
 // ---------------------------------------------------------------------

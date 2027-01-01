@@ -44,6 +44,7 @@ fn req() -> RunRequest {
         extra_env: Vec::new(),
         window_mode: "default".to_string(),
         window_resolution: "1280x720".to_string(),
+        steam_bridge_app_id: None,
     }
 }
 
@@ -1302,4 +1303,55 @@ fn request_compatibility_env_wins_and_is_allowlisted() {
     )
     .is_err());
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn steam_bridge_binds_only_steamclient_and_sets_app_id() {
+    let base = temp_base("steam-bridge");
+    let home = temp_base("steam-home");
+    let proton = base.join("FakeProton");
+    fs::create_dir_all(&proton).unwrap();
+    let bin = proton.join("proton");
+    fs::write(&bin, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    for arch in ["linux64", "linux32"] {
+        let dir = home.join(".local/share/Steam").join(arch);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("steamclient.so"), b"fake").unwrap();
+    }
+    // Credential-shaped files beside the libs must never enter argv.
+    fs::write(home.join(".local/share/Steam/config.vdf"), b"secret").unwrap();
+    let mut h = host();
+    h.home = home.clone();
+    let mut r = req();
+    r.proton = true;
+    r.steam_bridge_app_id = Some(620);
+    r.command = vec!["/work/game/Game.exe".into()];
+    let opts = ExecOptions {
+        proton_dir: Some(proton),
+        ..ExecOptions::default()
+    };
+    let built = build_command(&base, &r, &opts, &h, &probe_with_etc()).expect("build bridge");
+    assert!(argv_has_pair(
+        &built.argv,
+        "--ro-bind",
+        &home
+            .join(".local/share/Steam/linux64/steamclient.so")
+            .to_string_lossy()
+    ));
+    assert!(built
+        .argv
+        .windows(3)
+        .any(|w| w[0] == "--setenv" && w[1] == "SteamAppId" && w[2] == "620"));
+    assert!(built
+        .argv
+        .windows(3)
+        .any(|w| w[0] == "--setenv" && w[1] == "STEAM_COMPAT_APP_ID" && w[2] == "620"));
+    assert!(!built.argv.iter().any(|a| a.contains("config.vdf")));
+    // Missing client is an explicit error, never a silent no-op.
+    let mut h2 = host();
+    h2.home = temp_base("steam-empty");
+    assert!(build_command(&base, &r, &opts, &h2, &probe_with_etc()).is_err());
+    let _ = fs::remove_dir_all(&base);
+    let _ = fs::remove_dir_all(&home);
 }

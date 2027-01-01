@@ -225,6 +225,7 @@ struct Validated {
     binds: Vec<(PathBuf, String, bool)>,
     extra_env: Vec<(String, String)>,
     proton_dir: Option<PathBuf>,
+    steam_libs: Vec<(PathBuf, String)>,
     gui: bool,
     audio: bool,
     input: bool,
@@ -250,6 +251,7 @@ struct BuildCtx<'a> {
     binds: Vec<(PathBuf, String, bool)>,
     extra_env: Vec<(String, String)>,
     proton_dir: Option<PathBuf>,
+    steam_libs: Vec<(PathBuf, String)>,
     gui: bool,
     audio: bool,
     input: bool,
@@ -257,6 +259,42 @@ struct BuildCtx<'a> {
     prof: PathBuf,
     argv: Vec<String>,
     bw: Vec<String>,
+}
+
+/// Limited Steam bridge surface: only the steamclient.so libraries
+/// (and the IPC pipe, when the client is running) from the host Steam
+/// install. Never the Steam config, loginusers or credential files.
+fn find_steam_bridge_libs(home: &Path) -> Vec<(PathBuf, String)> {
+    let roots = [
+        home.join(".local/share/Steam"),
+        home.join(".steam/steam"),
+        home.join(".steam/root"),
+        home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+    ];
+    for root in &roots {
+        let mut libs = Vec::new();
+        for arch in ["linux64", "linux32"] {
+            let lib = root.join(arch).join("steamclient.so");
+            if lib.is_file() {
+                if let Ok(real) = fs::canonicalize(&lib) {
+                    libs.push((
+                        real,
+                        format!("/home/sandbox/steam-client/{arch}/steamclient.so"),
+                    ));
+                }
+            }
+        }
+        if !libs.is_empty() {
+            for pipe in [home.join(".steam/steam.pipe"), root.join("steam.pipe")] {
+                if pipe.exists() {
+                    libs.push((pipe, "/home/sandbox/.steam/steam.pipe".to_string()));
+                    break;
+                }
+            }
+            return libs;
+        }
+    }
+    Vec::new()
 }
 
 fn validate_request(
@@ -405,6 +443,27 @@ fn validate_request(
         None
     };
 
+    let steam_libs = match req.steam_bridge_app_id {
+        Some(0) => return err("Steam bridge app id must be positive"),
+        Some(_) if !req.proton => {
+            return err("Steam bridge needs Proton; it is a Steamworks bridge for Windows games")
+        }
+        Some(_) => {
+            let libs = find_steam_bridge_libs(&host.home);
+            if libs.is_empty() {
+                return err(
+                    "Steam bridge is on but no host steamclient.so was found under ~/.local/share/Steam or ~/.steam; install/start Steam or turn the bridge off",
+                );
+            }
+            warnings.push(
+                "Steam bridge on: only steamclient.so (read-only) and the Steam IPC pipe enter the sandbox; the game can talk to your logged-in Steam client, but no home/config/credential files are exposed"
+                    .to_string(),
+            );
+            libs
+        }
+        None => Vec::new(),
+    };
+
     // Proton implies the full game surface.
     let gui = opts.gui || req.proton || contained.is_some();
     let audio = opts.audio || req.proton;
@@ -425,6 +484,7 @@ fn validate_request(
         binds,
         extra_env,
         proton_dir,
+        steam_libs,
         gui,
         audio,
         input,
@@ -448,6 +508,7 @@ fn stage_scope(ctx: &mut BuildCtx) {
         binds,
         extra_env,
         proton_dir,
+        steam_libs,
         gui,
         audio,
         input,
@@ -494,6 +555,7 @@ fn stage_mounts(ctx: &mut BuildCtx) -> Result<()> {
         binds,
         extra_env,
         proton_dir,
+        steam_libs,
         gui,
         audio,
         input,
@@ -700,6 +762,7 @@ fn stage_display(ctx: &mut BuildCtx) {
         binds,
         extra_env,
         proton_dir,
+        steam_libs,
         gui,
         audio,
         input,
@@ -897,6 +960,7 @@ fn stage_audio(ctx: &mut BuildCtx) {
         binds,
         extra_env,
         proton_dir,
+        steam_libs,
         gui,
         audio,
         input,
@@ -951,6 +1015,7 @@ fn stage_input(ctx: &mut BuildCtx) -> Result<()> {
         binds,
         extra_env,
         proton_dir,
+        steam_libs,
         gui,
         audio,
         input,
@@ -1078,6 +1143,7 @@ fn stage_user_binds(ctx: &mut BuildCtx) {
         binds,
         extra_env,
         proton_dir,
+        steam_libs,
         gui,
         audio,
         input,
@@ -1117,6 +1183,7 @@ fn stage_extra_env(ctx: &mut BuildCtx) {
         binds,
         extra_env,
         proton_dir,
+        steam_libs,
         gui,
         audio,
         input,
@@ -1151,6 +1218,7 @@ fn stage_proton(ctx: &mut BuildCtx) -> Result<()> {
         binds,
         extra_env,
         proton_dir,
+        steam_libs,
         gui,
         audio,
         input,
@@ -1203,7 +1271,12 @@ fn stage_proton(ctx: &mut BuildCtx) -> Result<()> {
             ),
             ("STEAM_COMPAT_INSTALL_PATH", GAME_BIND_DST),
             ("STEAM_COMPAT_LIBRARY_PATHS", "/work/steamapps"),
-            ("STEAM_COMPAT_APP_ID", "0"),
+            (
+                "STEAM_COMPAT_APP_ID",
+                &req.steam_bridge_app_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "0".to_string()),
+            ),
             ("WINEPREFIX", "/home/sandbox/proton-compat/pfx"),
             // WoW64: 32-bit .exe runs on 64-bit Wine unix libs, so amd64
             // libfreetype loads; without it Wine wants i386 FreeType,
@@ -1211,6 +1284,13 @@ fn stage_proton(ctx: &mut BuildCtx) -> Result<()> {
             ("PROTON_USE_WOW64", "1"),
         ] {
             push_env(bw, key, value);
+        }
+        if let Some(app_id) = req.steam_bridge_app_id {
+            for (src, dst) in steam_libs.iter() {
+                push_bind(bw, "--ro-bind", src, dst);
+            }
+            push_env(bw, "SteamAppId", &app_id.to_string());
+            push_env(bw, "SteamGameId", &app_id.to_string());
         }
         // 32-bit Wine (old setup.exe) dlopens libfreetype.so.6; Ubuntu
         // without the i386 arch only ships amd64. Provisioned i386 libs
@@ -1279,6 +1359,7 @@ fn stage_finish(ctx: &mut BuildCtx) {
         binds,
         extra_env,
         proton_dir,
+        steam_libs,
         gui,
         audio,
         input,
@@ -1392,6 +1473,7 @@ pub fn build_command(
         binds: validated.binds,
         extra_env: validated.extra_env,
         proton_dir: validated.proton_dir,
+        steam_libs: validated.steam_libs,
         gui: validated.gui,
         audio: validated.audio,
         input: validated.input,

@@ -636,3 +636,33 @@ pub fn maybe_proton_onboarding(ui: &AppWindow, state: &mut AppState) {
         proton_setup_clicked(ui, state);
     }
 }
+
+pub fn sb_steam_bridge_toggled(ui: &AppWindow, state: &mut AppState, on: bool) {
+    let Some(entry_id) = state.detail_id.clone() else {
+        return;
+    };
+    if on {
+        let known = state
+            .lib
+            .get(&entry_id)
+            .map(|e| e.steam_app_id.is_some())
+            .unwrap_or(false);
+        if !known {
+            show_error(
+                ui,
+                state,
+                "No Steam app id known for this game; re-import it from Steam first.",
+            );
+            refresh_detail(ui, state, false);
+            return;
+        }
+    }
+    if let Some(entry) = state.lib.get_mut(&entry_id) {
+        entry.steam_bridge = on;
+    }
+    persist(ui, state);
+    if state.running.is_some() {
+        show_info(ui, state, "Steam bridge change applies from the next run.");
+    }
+    refresh_detail(ui, state, false);
+}

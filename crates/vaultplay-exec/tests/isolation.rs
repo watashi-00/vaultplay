@@ -170,6 +170,7 @@ fn request(ctx: &Ctx, command: Vec<String>) -> RunRequest {
         extra_env: Vec::new(),
         window_mode: "default".to_string(),
         window_resolution: "1280x720".to_string(),
+        steam_bridge_app_id: None,
     }
 }
 

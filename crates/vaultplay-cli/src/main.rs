@@ -37,6 +37,7 @@ Usage:
   sandbox rm <name> [--yes]
   sandbox doctor
   sandbox dlls <game.exe> [--name PROFILE] [--install --yes]
+  sandbox dlls --package ID [--name PROFILE] --install --yes
   sandbox room <status|provision|grant|host|join> (see sandbox room --help)
   sandbox --version
 
@@ -92,6 +93,11 @@ Run/shell options:
                   __NV_PRIME_RENDER_OFFLOAD, named MangoHud/DXVK/VKD3D/
                   Wine/Proton/SDL/Mesa tuning knobs). Prefixes are not
                   accepted. Repeatable.
+  --steam-bridge APPID
+                  limited Steam bridge (Proton only): bind only the host
+                  steamclient.so libraries read-only and set SteamAppId,
+                  so the game can talk to your running, logged-in Steam
+                  client. No home, config or credential files enter.
   --window MODE[:RES]
                   default, virtual-desktop:1024x768 or
                   contained:1024x768 (gamescope; host focus loss does
@@ -140,6 +146,7 @@ struct RunArgs {
     window_mode: String,
     window_resolution: String,
     print_cmd: bool,
+    steam_bridge_app_id: Option<u32>,
 }
 
 fn expand_user(path: &str) -> PathBuf {
@@ -287,6 +294,14 @@ fn parse_run_args(args: &[String]) -> Result<(RunArgs, Vec<String>), String> {
                 opts.window_resolution = resolution.to_string();
                 opts.gui = true;
             }
+            "--steam-bridge" => {
+                let v = take_value(&mut i, "--steam-bridge")?;
+                let id = v.parse::<u32>().ok().filter(|id| *id > 0).ok_or_else(|| {
+                    format!("--steam-bridge expects a positive Steam app id, got {v:?}")
+                })?;
+                opts.steam_bridge_app_id = Some(id);
+                opts.proton = true;
+            }
             "--env" => {
                 let v = take_value(&mut i, "--env")?;
                 opts.env.push(parse_env(&v)?);
@@ -414,6 +429,7 @@ fn cmd_run(args: &[String], shell: bool) -> i32 {
         extra_env: Vec::new(),
         window_mode: opts.window_mode.clone(),
         window_resolution: opts.window_resolution.clone(),
+        steam_bridge_app_id: opts.steam_bridge_app_id,
     };
     let exec_opts = ExecOptions {
         gui: opts.gui,
@@ -616,6 +632,7 @@ fn cmd_dlls(args: &[String]) -> i32 {
     let mut profile = "default".to_string();
     let mut install = false;
     let mut yes = false;
+    let mut package_id: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -627,15 +644,61 @@ fn cmd_dlls(args: &[String]) -> i32 {
                     .unwrap_or_else(|| die("--name expects a value"));
             }
             "--install" => install = true,
+            "--package" => {
+                i += 1;
+                package_id = Some(
+                    args.get(i)
+                        .cloned()
+                        .unwrap_or_else(|| die("--package expects a catalog id")),
+                );
+            }
             "--yes" | "-y" => yes = true,
             "--help" | "-h" => {
                 println!("usage: sandbox dlls <game.exe> [--name PROFILE] [--install --yes]");
+                println!("       sandbox dlls --package ID [--name PROFILE] --install --yes");
+                for package in vaultplay_core::DLL_PACKAGES {
+                    println!("  package: {} ({})", package.id, package.name);
+                }
                 return 0;
             }
             other if !other.starts_with("--") && exe.is_none() => exe = Some(expand_user(other)),
             other => die(&format!("unknown dlls option {other:?}")),
         }
         i += 1;
+    }
+    if let Some(id) = &package_id {
+        let Some(package) = vaultplay_core::package_by_id(id) else {
+            die(&format!(
+                "unknown dll package {id:?}; run sandbox dlls --help"
+            ));
+        };
+        if !install || !yes {
+            die("--package downloads and runs official redistributable installers in the profile; pass --install --yes to confirm");
+        }
+        let base = base_dir();
+        let profile_dir = base.join("profiles").join(&profile);
+        let missing = vec![vaultplay_core::MissingDll {
+            dll: package.dlls.first().copied().unwrap_or("").to_string(),
+            package: Some(package),
+        }];
+        let mut packages = vaultplay_core::packages_for_missing(&missing);
+        if !packages.iter().any(|p| p.id == package.id) {
+            packages.push(package);
+        }
+        // packages_for_missing also returns siblings sharing the
+        // anchor DLL (dotnet 4.0/4.8 share clr.dll); keep only the
+        // requested package and its prerequisites.
+        let mut keep: Vec<&str> = vec![package.id];
+        let mut stack: Vec<&str> = package.requires.to_vec();
+        while let Some(req) = stack.pop() {
+            keep.push(req);
+            if let Some(req_package) = vaultplay_core::package_by_id(req) {
+                stack.extend(req_package.requires.iter().copied());
+            }
+        }
+        packages.retain(|p| keep.contains(&p.id));
+        let requested: Vec<String> = package.dlls.iter().map(|d| d.to_string()).collect();
+        return install_dll_packages(&base, &profile_dir, &profile, packages, &requested);
     }
     let exe = exe.unwrap_or_else(|| {
         die("usage: sandbox dlls <game.exe> [--name PROFILE] [--install --yes]")
@@ -659,7 +722,12 @@ fn cmd_dlls(args: &[String]) -> i32 {
                 });
             }
             Some(_) => println!("present: {dll}"),
-            None => {}
+            None => {
+                if let Some(guidance) = vaultplay_core::dll_guidance(dll) {
+                    println!("missing: {dll} (no automatable official package)");
+                    println!("  {guidance}");
+                }
+            }
         }
     }
     if missing.is_empty() {
@@ -675,24 +743,56 @@ fn cmd_dlls(args: &[String]) -> i32 {
         die("--install downloads and runs official redistributable installers in the profile; pass --yes to confirm");
     }
     let requested: Vec<String> = missing.iter().map(|m| m.dll.clone()).collect();
+    install_dll_packages(&base, &profile_dir, &profile, packages, &requested)
+}
+
+fn install_dll_packages(
+    base: &Path,
+    profile_dir: &Path,
+    profile: &str,
+    packages: Vec<&'static vaultplay_core::DllPackage>,
+    requested: &[String],
+) -> i32 {
     for package in packages {
         println!("downloading {} ...", package.name);
-        if let Err(e) = vaultplay_core::download_dll_package(&base, package) {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut last_mb = u64::MAX;
+        let mut progress = |downloaded: u64| {
+            let mb = downloaded / (1024 * 1024);
+            if mb != last_mb {
+                last_mb = mb;
+                println!("  {} MB downloaded", mb);
+            }
+        };
+        if let Err(e) =
+            vaultplay_core::download_dll_package_progress(base, package, &cancel, &mut progress)
+        {
             die(&e.to_string());
         }
-        let steps: Vec<Vec<String>> = {
-            let mut first = vec![format!("/work/redist/{}", package.file_name)];
+        let steps: Vec<(Vec<String>, Option<String>)> = {
+            let mut first = if package.file_name.ends_with(".msi") {
+                vec![
+                    "msiexec.exe".to_string(),
+                    "/i".to_string(),
+                    format!("/work/redist/{}", package.file_name),
+                ]
+            } else {
+                vec![format!("/work/redist/{}", package.file_name)]
+            };
             first.extend(package.install_args.iter().map(|a| a.to_string()));
-            let mut steps = vec![first];
+            let mut steps = vec![(first, None)];
             if let Some(second) = package.second_command {
-                steps.push(second.iter().map(|a| a.to_string()).collect());
+                steps.push((
+                    second.iter().map(|a| a.to_string()).collect(),
+                    package.second_command_cwd.map(|cwd| cwd.to_string()),
+                ));
             }
             steps
         };
-        for command in steps {
+        for (command, cwd) in steps {
             let _ = std::fs::create_dir_all(profile_dir.join("work/redist"));
             let req = RunRequest {
-                profile: profile.clone(),
+                profile: profile.to_string(),
                 cpu: "400%".into(),
                 mem: "8G".into(),
                 pids: 1024,
@@ -705,12 +805,13 @@ fn cmd_dlls(args: &[String]) -> i32 {
                     writable: false,
                 }],
                 command,
-                cwd: None,
+                cwd,
                 input_devices: Vec::new(),
                 input_devices_explicit: true,
                 extra_env: Vec::new(),
                 window_mode: "default".into(),
                 window_resolution: "1280x720".into(),
+                steam_bridge_app_id: None,
             };
             let exec_opts = ExecOptions {
                 gui: true,
@@ -722,12 +823,11 @@ fn cmd_dlls(args: &[String]) -> i32 {
             };
             let host = HostEnv::from_env();
             let probe = FsProbe::real();
-            let _lock =
-                lock_profile(&base, &profile, false).unwrap_or_else(|e| die(&e.to_string()));
-            ensure_profile(&base, &profile).unwrap_or_else(|e| die(&e.to_string()));
-            let built = build_command(&base, &req, &exec_opts, &host, &probe)
+            let _lock = lock_profile(base, profile, false).unwrap_or_else(|e| die(&e.to_string()));
+            ensure_profile(base, profile).unwrap_or_else(|e| die(&e.to_string()));
+            let built = build_command(base, &req, &exec_opts, &host, &probe)
                 .unwrap_or_else(|e| die(&e.to_string()));
-            validate_spawn_paths(&base, &req).unwrap_or_else(|e| die(&e.to_string()));
+            validate_spawn_paths(base, &req).unwrap_or_else(|e| die(&e.to_string()));
             let (program, rest) = built
                 .argv
                 .split_first()
@@ -744,9 +844,9 @@ fn cmd_dlls(args: &[String]) -> i32 {
             }
         }
         if package.id == "directx-jun2010" {
-            vaultplay_core::cleanup_directx_extraction(&profile_dir);
+            vaultplay_core::cleanup_directx_extraction(profile_dir);
         }
-        let absent = vaultplay_core::verify_package_dlls(&profile_dir, package, &requested);
+        let absent = vaultplay_core::verify_package_dlls(profile_dir, package, requested);
         if !absent.is_empty() {
             die(&format!(
                 "{} installed but {} still missing from profile",

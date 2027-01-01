@@ -487,6 +487,7 @@ impl Library {
             extra_env: Vec::new(),
             window_mode: WINDOW_DEFAULT.to_string(),
             window_resolution: DEFAULT_WINDOW_RESOLUTION.to_string(),
+            steam_bridge_app_id: None,
         })
     }
 
@@ -538,6 +539,23 @@ impl Library {
         request.command = vec![format!("{GAME_BIND_DST}/{file_name}")];
         request.cwd = Some(GAME_BIND_DST.to_string());
         Ok(request)
+    }
+
+    /// Limited Steam bridge, play only. Enabling it without a known
+    /// app id is an explicit error, never a silent no-op: the user
+    /// asked for Steamworks and must know it cannot be provided.
+    pub(crate) fn apply_steam_bridge(entry: &Entry, request: &mut RunRequest) -> Result<()> {
+        if !entry.steam_bridge {
+            return Ok(());
+        }
+        let Some(app_id) = entry.steam_app_id.filter(|id| *id > 0) else {
+            return Err(Error::msg(format!(
+                "'{}' has the Steam bridge on but no Steam app id; re-import it from Steam or turn the bridge off",
+                entry.name
+            )));
+        };
+        request.steam_bridge_app_id = Some(app_id);
+        Ok(())
     }
 
     pub(crate) fn apply_play_compatibility(entry: &Entry, request: &mut RunRequest) -> Result<()> {
@@ -652,6 +670,7 @@ impl Library {
             request
                 .command
                 .extend(validate_command_args(&entry.launch_args)?);
+            Self::apply_steam_bridge(entry, &mut request)?;
             Self::apply_play_compatibility(entry, &mut request)?;
             return Ok(request);
         }
