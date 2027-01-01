@@ -32,6 +32,9 @@ jobs:
             libwayland-dev libx11-dev libgl1-mesa-dev bubblewrap \
             rpm libarchive-tools zstd
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-ubuntu-24.04${{ matrix.arch == 'aarch64' && '-arm' || '' }}
       - name: Test and build
         run: |
           cargo test --workspace
@@ -77,6 +80,9 @@ jobs:
           flatpak install --user -y flathub \
             org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-ubuntu-24.04
       - run: cargo build --workspace --release
       - name: Build Flatpak bundle
         run: |
@@ -106,6 +112,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-${{ matrix.arch }}
       - name: Test and build companion
         run: |
           cargo test -p vaultplay-windows
