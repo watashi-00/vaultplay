@@ -55,6 +55,34 @@
   deadlock on piped curl stderr, and the tarball/checksum asset
   pair is selected by exact name.
 
+- **Withdraw the Flatpak** from distribution: inside a Flatpak the
+  engine cannot reach the host bubblewrap/systemd/gamescope/Proton
+  it drives, so the bundle could not actually run games. It
+  returns only if it can run the engine for real. The orphan
+  visual-test screenshot baselines are removed for the same
+  reason: unmaintained, they proved nothing.
+- Harden the release pipeline: the tag must match the Cargo
+  workspace version or the build fails before packaging, all
+  builds are `--locked` on a pinned Rust toolchain, actions and
+  downloads (appimagetool + runtime, NSIS) are pinned by
+  version/SHA, workflow tokens are least-privilege (only the
+  publish job writes), and publishing goes through a draft whose
+  uploaded asset set is verified complete before it goes live, so
+  a partial upload is a loud failure, never a half release.
+- Add packaging smoke tests in CI for deb/rpm/Arch/tarball/
+  AppImage and the Windows zip/installer (contents, dependency
+  lists, licenses, static CRT). The AppImage now bundles the GUI
+  libraries it links (fontconfig, xkbcommon, Wayland client) with
+  their license texts; runtime dependencies are consistent
+  across deb/rpm/Arch and documented for AppImage/tarball. Every
+  package carries a generated `THIRD-PARTY-LICENSES.txt` for the
+  exact crate closure of the shipped binaries.
+- Windows companion: build with a static CRT (no VC++
+  redistributable needed), ship the complete EasyTier/Wintun/
+  WinDivert license texts, and stop bundling `Packet.dll`
+  (Npcap), whose license does not permit redistribution; install
+  Npcap yourself if broadcast discovery needs it.
+
 - Add **backup/export and restore** (Settings → Backup, per-game
   Export saves, `sandbox backup export|import`): a backup folder
   holds the library snapshot, covers and per-game saves/settings

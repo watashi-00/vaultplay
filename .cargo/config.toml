@@ -1,0 +1,10 @@
+# Windows companion: static CRT, so the portable zip / installer
+# needs no VC++ redistributable on the friend's machine. Scoped to
+# the MSVC targets only; Linux builds are unaffected. The Windows
+# packaging smoke test verifies no vcruntime/msvcp/ucrtbase import
+# sneaks back in.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

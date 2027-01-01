@@ -1,0 +1,35 @@
+Third-party components in the VaultPlay Windows companion
+==========================================================
+
+vaultplay-windows.exe
+  VaultPlay code, MIT. See VaultPlay-MIT.txt. The companion has
+  no third-party crate dependencies.
+
+easytier/easytier-core.exe, easytier/easytier-cli.exe
+  EasyTier 2.6.4, unmodified official release build, LGPL-3.0.
+  See EasyTier-LGPL-3.0.txt and GPL-3.0.txt (the LGPL
+  incorporates the GPL). Source for this exact version:
+  https://github.com/EasyTier/EasyTier/tree/v2.6.4
+  The sidecars are separate, replaceable processes; you may swap
+  them for your own build of the same version.
+
+easytier/wintun.dll
+  Wintun, Copyright (C) WireGuard LLC, shipped unmodified under
+  the Wintun Prebuilt Binaries License. See
+  Wintun-Prebuilt-Binaries-License.txt. It is distributed
+  alongside software that uses it only via the Permitted API
+  (through easytier-core).
+
+easytier/WinDivert64.sys (and WinDivert32.sys where present)
+  WinDivert, written by basil, dual-licensed LGPL-3.0 or
+  GPL-2.0, shipped unmodified as in the official EasyTier
+  2.6.4 release. See WinDivert-LICENSE.txt, EasyTier-LGPL-3.0.txt,
+  GPL-3.0.txt and GPL-2.0.txt. Source:
+  https://github.com/basil00/Divert
+
+Packet.dll (Npcap) is deliberately NOT bundled: Npcap is not
+open source and its license does not permit redistribution
+without special permission from the Nmap Project. If UDP
+broadcast discovery needs it on your machine, install Npcap
+yourself from https://npcap.com; direct-IP join does not depend
+on VaultPlay shipping it.

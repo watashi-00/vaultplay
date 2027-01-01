@@ -1,10 +1,20 @@
 #!/bin/sh
 # Portable Linux tarball (any distro): binaries + desktop + install.sh.
-# Usage: packaging/build-tar.sh [version] [arch]
+# Host requirements (bubblewrap, systemd, gamescope/Xwayland, curl,
+# unzip, tar, polkit, fontconfig/xkbcommon/Wayland/GL/X11 libraries)
+# are NOT bundled; see README Requirements. Usage:
+# packaging/build-tar.sh [version] [arch]
 set -eu
 cd "$(dirname "$0")/.."
-VERSION="${1:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}"
+. packaging/common.sh
+VERSION="$(vp_version "${1:-}")"
+vp_require_binaries
+LICENSES="$(vp_licenses)"
 ARCH="${2:-$(uname -m)}"
+if [ "$ARCH" != "$(uname -m)" ]; then
+  echo "error: tarball arch $ARCH does not match build arch $(uname -m); binaries would be mislabeled" >&2
+  exit 1
+fi
 ROOT="target/dist/vaultplay-${VERSION}-linux-${ARCH}"
 rm -rf "$ROOT" "$ROOT.tar.gz"
 mkdir -p "$ROOT/bin" target/dist
@@ -13,7 +23,9 @@ for bin in vaultplay sandbox vaultplay-room-helper; do
 done
 install -m644 packaging/vaultplay.desktop "$ROOT/"
 install -m644 packaging/vaultplay.svg "$ROOT/"
+install -m644 packaging/org.vaultplay.room-helper.policy "$ROOT/"
 install -m644 LICENSE README.md CHANGELOG.md "$ROOT/"
+install -m644 "$LICENSES" "$ROOT/THIRD-PARTY-LICENSES.txt"
 cat > "$ROOT/install.sh" <<'EOF'
 #!/bin/sh
 set -eu
@@ -24,6 +36,7 @@ install -m755 bin/vaultplay bin/sandbox bin/vaultplay-room-helper ~/.local/bin/
 install -m644 vaultplay.desktop ~/.local/share/applications/
 install -m644 vaultplay.svg ~/.local/share/icons/hicolor/scalable/apps/
 echo "installed to ~/.local/bin - check prerequisites: sandbox doctor"
+echo "note: the polkit room grant needs a root-owned helper; see README"
 EOF
 chmod +x "$ROOT/install.sh"
 tar -czf "$ROOT.tar.gz" -C target/dist "$(basename "$ROOT")"

@@ -1,14 +1,17 @@
 # Multiplayer, instances and input
 
-Status: the dedicated Multiplayer page is implemented (game
-selection, network/Open to world, instance count, screen-layout
-presets, real device detection and drag-and-drop assignment), and
-so is the EasyTier room runtime: pinned provisioning, sidecar
-supervision with status/logs, host/guest join by invite, close
-room, and the UDP broadcast reflector. Launching extra instances
-together is the next runtime slice; instance 1 already launches
-with its assigned input surface. Remote streaming (instance ceded
-by the host) remains design-only, see docs/remote-multiplayer.md.
+Status: Game Servers (host/join/peers) and the per-game
+Multiplayer popup (network/Open to world, instance count,
+screen-layout presets, real device detection and drag-and-drop
+assignment) are implemented, and so is the EasyTier room
+runtime: pinned provisioning, sidecar supervision with
+status/logs, host/guest join by invite, close room, and the UDP
+broadcast reflector. Instance 1 launches with its assigned input
+surface; launching extra instances together is the next runtime
+slice. Remote streaming (instance ceded by the host) remains
+design-only, see docs/remote-multiplayer.md. The Windows room
+companion is implemented as a console program; see
+docs/windows.md.
 
 ## Network modes
 
@@ -163,12 +166,20 @@ one-time grant. There is no no-TUN SOCKS5/port-forward
 fallback; an unauthenticated SOCKS5 listener into the room
 network is exactly the surface that was removed.
 
-Relay choice: community shared EasyTier nodes by default
-(the old official public.easytier.cn/top nodes stopped resolving
-in late 2026), peer-to-peer when NAT allows. `--relay`/`--no-relay`
-(CLI) replace them, e.g. for a self-hosted shared node or a
-LAN-only room. Room traffic is encrypted by EasyTier; a shared
-node sees ciphertext and peer addresses, not game traffic.
+Relay choice: the default relay list, in order, is the project
+relay fallback (Oracle, sa-saopaulo-1, `tcp://147.15.1.242:11010`
+and `udp://147.15.1.242:11010`; it relays only `vaultplay-*`
+rooms, so it cannot be abused as a public relay), then the
+community shared nodes `easytier.weiai.org.cn:11010` (tcp+udp)
+and `225284.xyz:11010` (tcp) / `us01.225284.xyz:11010` (udp).
+The old official public.easytier.cn/top nodes stopped resolving
+in late 2026 and are not used. This list is `DEFAULT_RELAYS` in
+`crates/vaultplay-core/src/room.rs`, mirrored in the Windows
+companion; rooms still go peer-to-peer when NAT allows, and
+`--relay`/`--no-relay` (CLI) replace the list, e.g. for a
+self-hosted shared node or a LAN-only room. Room traffic is
+encrypted by EasyTier; a relay sees ciphertext and peer
+addresses, not game traffic.
 
 Known limits: discovery reinjection targets loopback, so the
 game must listen on 0.0.0.0 (the normal case); multicast
@@ -189,7 +200,8 @@ joins at `127.0.0.1` in LAN mode.
 
 ## Input mapping per instance
 
-The Multiplayer page is a Nucleus-Coop-style configuration screen:
+The Multiplayer popup on each game's page is a Nucleus-Coop-style
+configuration screen:
 instance slots are arranged in the chosen screen layout (auto,
 side-by-side, stacked or grid presets), and the input pool lists
 devices detected from the kernel input table
@@ -225,9 +237,11 @@ instance. There is no free-text device field.
 Design only: the host runs every instance, streams each remote
 slot as video/audio, and receives that guest's input back into
 their isolated instance. See `docs/remote-multiplayer.md` for the
-architecture, security rules and implementation gates. The
-Multiplayer page shows this as a disabled future capability until
-it exists.
+architecture, security rules and implementation gates. Ceding an
+instance to a remote player can be configured in the Multiplayer
+popup (it clears and refuses local input for that slot), but
+joining as that remote player is refused with a named
+not-implemented message until the streaming runtime exists.
 
 ## Exit-code-5 class of launch failures
 

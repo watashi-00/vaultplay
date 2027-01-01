@@ -262,6 +262,14 @@ fn verify_bundled_easytier(dir: &Path) -> Result<VerifiedEasytier, String> {
     }
     for (name, expected) in PINNED_EASYTIER_FILES {
         let path = dir.join(name);
+        // Packet.dll (Npcap) is not redistributed (its license
+        // forbids it), so its absence is fine -- direct-IP join
+        // is the supported path. A copy dropped beside the
+        // sidecar, however, would load into the elevated
+        // sidecar, so it must match the pin like the rest.
+        if name == "Packet.dll" && !path.exists() {
+            continue;
+        }
         let actual = sha256_file(&path)
             .map_err(|e| format!("cannot read bundled {name} at {}: {e}", path.display()))?;
         if actual != expected {

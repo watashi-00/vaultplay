@@ -4,8 +4,14 @@ on:
   push:
   pull_request:
 
+# Least privilege: CI never writes to the repo.
+permissions:
+  contents: read
+
 # Linux and Windows only. No macOS: VaultPlay isolation is
 # bubblewrap/systemd and the Windows build is a room companion.
+# Actions are pinned by commit SHA; the Rust toolchain is pinned
+# in rust-toolchain.toml and must match the toolchain input below.
 jobs:
   linux:
     strategy:
@@ -14,22 +20,44 @@ jobs:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev \
-            libwayland-dev libx11-dev libgl1-mesa-dev bubblewrap
-      - uses: dtolnay/rust-toolchain@stable
+            libwayland-dev libx11-dev libgl1-mesa-dev libdbus-1-dev bubblewrap \
+            rpm libarchive-tools zstd
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: "1.101.0"
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: linux-${{ matrix.runner }}
+      - name: Toolchain and version pins agree
+        run: |
+          grep -q 'channel = "1.101.0"' rust-toolchain.toml
+          packaging/check-version.sh "v$(packaging/check-version.sh --print)"
+          if packaging/check-version.sh v0.0.0; then
+            echo "error: tag/version mismatch was not rejected" >&2
+            exit 1
+          fi
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
-      - run: cargo build --workspace --release
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo build --workspace --release --locked
+      - name: Packaging smoke (deb/rpm/Arch/tarball/AppImage)
+        run: |
+          VERSION="$(packaging/check-version.sh --print)"
+          packaging/build-deb.sh "$VERSION"
+          packaging/build-rpm.sh "$VERSION"
+          packaging/build-arch.sh "$VERSION"
+          packaging/build-tar.sh "$VERSION"
+          APPIMAGETOOL="$(packaging/fetch-appimagetool.sh)"
+          APPIMAGETOOL="$APPIMAGETOOL" packaging/build-appimage.sh "$VERSION"
+          packaging/smoke-test.sh "$VERSION"
 
   windows:
     strategy:
@@ -42,21 +70,40 @@ jobs:
             arch: arm64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.101.0"
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: windows-${{ matrix.arch }}
       - run: cargo fmt -p vaultplay-windows -- --check
-      - run: cargo clippy -p vaultplay-windows --all-targets -- -D warnings
-      - run: cargo test -p vaultplay-windows
-      - run: cargo build -p vaultplay-windows --release
-      - name: Package portable zip
+      - run: cargo clippy -p vaultplay-windows --all-targets --locked -- -D warnings
+      - run: cargo test -p vaultplay-windows --locked
+      - run: cargo build -p vaultplay-windows --release --locked
+      - name: Package portable zip and NSIS installer
         shell: bash
         run: packaging/windows/build-portable.sh target/release/vaultplay-windows.exe ${{ matrix.arch }}
-      - uses: actions/upload-artifact@v4
+      - name: Build NSIS installer (pinned)
+        shell: pwsh
+        run: |
+          choco install nsis --version=3.11.0 -y --no-progress
+          $version = (Select-String -Path crates/vaultplay-windows/Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+          & "$env:ProgramFiles (x86)\NSIS\makensis.exe" "/DVERSION=$version" "/DARCH=${{ matrix.arch }}" packaging/windows/installer.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Packaging smoke (zip contents, licenses, static CRT)
+        shell: bash
+        run: |
+          python packaging/windows/smoke-test.py \
+            target/dist/VaultPlay-Windows-*-${{ matrix.arch }}.zip \
+            target/dist/VaultPlay-Windows-*-${{ matrix.arch }}-setup.exe
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: vaultplay-windows-${{ matrix.arch }}
-          path: target/dist/VaultPlay-Windows-*.zip
+          if-no-files-found: error
+          path: |
+            target/dist/VaultPlay-Windows-*.zip
+            target/dist/VaultPlay-Windows-*-setup.exe

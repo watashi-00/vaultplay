@@ -1,0 +1,16 @@
+WinDivert is dual-licensed under your choice of the GNU Lesser
+General Public License (LGPL) Version 3 or the GNU General Public
+License (GPL) Version 2.
+
+WinDivert was written by basil. The homepage for WinDivert is:
+https://reqrypt.org/windivert.html
+The source code for WinDivert is hosted by GitHub at:
+https://github.com/basil00/Divert
+
+VaultPlay ships the unmodified WinDivert driver file
+(WinDivert64.sys / WinDivert32.sys) exactly as it appears in the
+official EasyTier 2.6.4 Windows release, as a separate,
+replaceable component loaded by easytier-core. The full texts of
+the LGPL Version 3, the GPL Version 3 (which the LGPL
+incorporates) and the GPL Version 2 are in this licenses folder
+(EasyTier-LGPL-3.0.txt, GPL-3.0.txt and GPL-2.0.txt).

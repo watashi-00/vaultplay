@@ -47,8 +47,16 @@ Contents
 --------
 vaultplay-windows.exe   companion (MIT, see licenses/)
 easytier/               EasyTier 2.6.4 official build, unmodified
-                        (LGPL-3.0, see licenses/), Wintun and
-                        WinDivert components as shipped upstream
+                        (LGPL-3.0, see licenses/), plus Wintun and
+                        WinDivert as shipped upstream. Packet.dll
+                        (Npcap) is not bundled: its license does
+                        not permit redistribution. If broadcast
+                        discovery needs it, install Npcap yourself
+                        from https://npcap.com; direct-IP join is
+                        the supported path either way.
+licenses/               MIT, EasyTier LGPL-3.0 + GPL-3.0, Wintun
+                        Prebuilt Binaries License, WinDivert
+                        LGPL-3.0/GPL-2.0 notices
 SHA256SUMS.txt          hashes of every file in this zip
 
 Source: https://github.com/watashi-00/vaultplay

@@ -1,11 +1,11 @@
 #!/bin/sh
 # Install VaultPlay release binaries for the current user.
-# Build first: cargo build --workspace --release
+# Build first: cargo build --workspace --release --locked
 set -eu
 cd "$(dirname "$0")"
 for bin in vaultplay sandbox vaultplay-room-helper; do
   if [ ! -x "target/release/$bin" ]; then
-    echo "missing target/release/$bin — run: cargo build --workspace --release" >&2
+    echo "missing target/release/$bin - run: cargo build --workspace --release --locked" >&2
     exit 1
   fi
 done

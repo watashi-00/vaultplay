@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Generate the third-party license bundle shipped in every package.
+
+Usage:
+  packaging/generate-licenses.py --target <triple> \
+      --packages vaultplay-ui,vaultplay-cli,vaultplay-exec \
+      --output target/dist/THIRD-PARTY-LICENSES.txt
+
+The crate set is the exact normal+build dependency closure for the
+target (`cargo tree --locked`), not the whole lockfile: what is in
+the bundle is what was compiled into the shipped binaries. For each
+crate the index records name, version, license expression, authors
+and repository; every LICENSE/COPYING/NOTICE file from the crate
+sources follows verbatim, deduplicated by content hash with the
+crates sharing it named. Crates that ship no license file are listed
+explicitly with their expression and authors, and the canonical
+MIT/Apache-2.0 texts they reference are present in the bundle from
+other crates (asserted, not assumed).
+
+Fails loudly (non-zero, no partial output) if cargo metadata/tree
+cannot run, a crate is missing from metadata, or a license
+expression is empty. Run `cargo fetch --locked` first on a fresh
+checkout so the registry cache is populated.
+"""
+import argparse
+import hashlib
+import json
+import pathlib
+import re
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+LICENSE_FILE = re.compile(r"(?i)^(license|licence|copying|notice)([._-].*)?$")
+
+
+def run(cmd):
+    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    if proc.returncode != 0:
+        sys.stderr.write(f"error: {' '.join(cmd)} failed:\n{proc.stderr}")
+        sys.exit(1)
+    return proc.stdout
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--target", required=True)
+    ap.add_argument("--packages", required=True,
+                    help="comma-separated workspace package names")
+    ap.add_argument("--output", required=True)
+    args = ap.parse_args()
+    packages = [p for p in args.packages.split(",") if p]
+
+    meta = json.loads(run(["cargo", "metadata", "--locked", "--offline",
+                           "--format-version", "1"]))
+    workspace = {p["name"] for p in meta["packages"]
+                 if p["id"] in set(meta["workspace_members"])}
+    by_name_version = {}
+    for pkg in meta["packages"]:
+        by_name_version.setdefault((pkg["name"], pkg["version"]), pkg)
+
+    tree_cmd = ["cargo", "tree", "--locked", "--offline",
+                "--target", args.target, "-e", "normal,build",
+                "--prefix", "none", "--format", "{p}"]
+    for pkg in packages:
+        tree_cmd += ["-p", pkg]
+    crates = set()
+    for line in run(tree_cmd).splitlines():
+        match = re.match(r"^(\S+) v(\S+?)(?: \(\*\))?$", line.strip())
+        if match:
+            crates.add(match.groups())
+    external = sorted((n, v) for n, v in crates if n not in workspace)
+    if not external:
+        sys.stderr.write("error: empty dependency closure; refusing to "
+                         "emit an empty license bundle\n")
+        return 1
+
+    index = []
+    texts = {}  # sha256 -> {"text": str, "crates": [label]}
+    missing_files = []
+    for name, version in external:
+        pkg = by_name_version.get((name, version))
+        if pkg is None:
+            sys.stderr.write(f"error: {name} {version} in cargo tree but "
+                             "not in cargo metadata\n")
+            return 1
+        license_expr = (pkg.get("license") or "").strip()
+        if not license_expr:
+            sys.stderr.write(f"error: {name} {version} has no license "
+                             "expression in metadata\n")
+            return 1
+        authors = ", ".join(pkg.get("authors") or []) or "(none listed)"
+        repo = pkg.get("repository") or pkg.get("homepage") or ""
+        index.append(f"{name} {version}\n  license: {license_expr}\n"
+                     f"  authors: {authors}\n  source: {repo}")
+        crate_dir = pathlib.Path(pkg["manifest_path"]).parent
+        files = sorted(p for p in crate_dir.iterdir()
+                       if p.is_file() and LICENSE_FILE.match(p.name))
+        if not files:
+            missing_files.append((name, version, license_expr, authors))
+        for path in files:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            digest = hashlib.sha256(text.encode()).hexdigest()
+            entry = texts.setdefault(digest, {"text": text, "crates": []})
+            entry["crates"].append(f"{name} {version} ({path.name})")
+
+    joined = "\n".join(e["text"] for e in texts.values())
+    for needle in ("MIT License", "Apache License"):
+        if needle not in joined:
+            sys.stderr.write(f"error: canonical {needle} text not found in "
+                             "any crate license file; bundle would be "
+                             "incomplete for crates without one\n")
+            return 1
+
+    out = []
+    out.append("Third-party licenses for VaultPlay\n"
+               "==================================\n\n"
+               f"Generated by packaging/generate-licenses.py for target "
+               f"{args.target} from the exact dependency closure of "
+               f"{', '.join(packages)} ({len(external)} crates). "
+               "VaultPlay itself is MIT; see LICENSE. The user "
+               "interface is built with Slint (https://slint.dev) "
+               "under the Slint royalty-free license for desktop "
+               "applications; Slint is a trademark of SixtyFPS GmbH. "
+               "That is the Slint license option VaultPlay uses; the "
+               "GPL-3.0-only alternative in the Slint crates' license "
+               "expression is not the option taken.\n")
+    out.append("Crate index\n-----------\n\n" + "\n\n".join(index) + "\n")
+    if missing_files:
+        lines = ["Crates shipping no license file in their source "
+                 "package. Their license expression and copyright "
+                 "holders (authors) are in the index above; the "
+                 "canonical MIT and Apache-2.0 texts those "
+                 "expressions reference are reproduced in full "
+                 "below from other crates in this bundle. Slint "
+                 "crates are covered by the royalty-free attribution "
+                 "in the header.\n"]
+        for name, version, expr, authors in missing_files:
+            lines.append(f"- {name} {version}: {expr} "
+                         f"(authors: {authors})")
+        out.append("\n".join(lines) + "\n")
+    out.append("License texts (deduplicated; crates sharing each text "
+               "are named)\n"
+               "----------------------------------------------------"
+               "---------\n")
+    for digest in sorted(texts):
+        entry = texts[digest]
+        out.append(f"\n### Applies to: {'; '.join(sorted(entry['crates']))}"
+                   f"\n\n{entry['text'].rstrip()}\n")
+
+    output = pathlib.Path(args.output)
+    if not output.is_absolute():
+        output = ROOT / output
+    output.parent.mkdir(parents=True, exist_ok=True)
+    tmp = output.with_suffix(output.suffix + ".tmp")
+    tmp.write_text("\n".join(out), encoding="utf-8")
+    tmp.replace(output)
+    print(f"{output}: {len(external)} crates, {len(texts)} unique "
+          f"license texts, {len(missing_files)} crates without a "
+          "license file (listed)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

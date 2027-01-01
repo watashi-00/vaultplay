@@ -1,0 +1,7 @@
+# Pinned toolchain: CI and release use exactly this version (the
+# workflow toolchain input must match; packaging/smoke-test.sh
+# checks). Bump deliberately, with Cargo.lock, in one commit.
+[toolchain]
+channel = "1.101.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

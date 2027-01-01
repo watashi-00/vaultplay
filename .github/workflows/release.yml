@@ -1,19 +1,56 @@
 name: Release
 
-# CD for every Linux distribution format and Windows. No macOS.
-# Push a tag v<version> (matching Cargo.toml) to publish a GitHub
-# Release with all artifacts and SHA256SUMS. workflow_dispatch
-# builds everything and uploads artifacts without publishing.
+# CD for every Linux distribution format and Windows. No macOS, no
+# Flatpak (withdrawn until it can actually run the engine; see
+# README). Push a tag v<version> matching the Cargo workspace
+# version to publish a GitHub Release with all artifacts and
+# SHA256SUMS. workflow_dispatch builds and smoke-tests everything
+# and uploads artifacts without publishing. A tag/version mismatch
+# fails the validate job before anything builds. Publishing goes
+# through a draft: assets are verified complete, uploaded, the
+# uploaded set is verified again, and only then is the draft
+# published. Any partial failure leaves an unpublished draft and a
+# red job, never a half-published release.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
 
+# Least privilege: only the publish job may write, and only to
+# create the release.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      windows-version: ${{ steps.version.outputs.windows-version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Tag must match Cargo version
+        id: version
+        run: |
+          set -eu
+          grep -q 'channel = "1.101.0"' rust-toolchain.toml
+          VERSION="$(packaging/check-version.sh --print)"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            packaging/check-version.sh "$GITHUB_REF_NAME"
+          fi
+          # Dry-run proof: a mismatched tag is rejected.
+          if packaging/check-version.sh v0.0.0; then
+            echo "error: tag/version mismatch was not rejected" >&2
+            exit 1
+          fi
+          WIN_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/vaultplay-windows/Cargo.toml | head -1)"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "windows-version=$WIN_VERSION" >> "$GITHUB_OUTPUT"
+
   linux:
+    needs: validate
     strategy:
       fail-fast: false
       matrix:
@@ -24,41 +61,41 @@ jobs:
             arch: aarch64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev \
-            libwayland-dev libx11-dev libgl1-mesa-dev bubblewrap \
+            libwayland-dev libx11-dev libgl1-mesa-dev libdbus-1-dev bubblewrap \
             rpm libarchive-tools zstd
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.101.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: linux-ubuntu-24.04${{ matrix.arch == 'aarch64' && '-arm' || '' }}
-      - name: Test and build
+      - name: Test and build (locked)
         run: |
-          cargo test --workspace
-          cargo build --workspace --release
-      - name: Package deb / rpm / arch / tar
+          cargo test --workspace --locked
+          cargo build --workspace --release --locked
+      - name: Package deb / rpm / Arch / tarball / AppImage
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          case "$VERSION" in [0-9]*) ;; *) VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" ;; esac
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          mkdir -p target/dist
+          set -eu
           packaging/build-deb.sh "$VERSION"
-          cp target/*.deb target/dist/
           packaging/build-rpm.sh "$VERSION"
           packaging/build-arch.sh "$VERSION"
           packaging/build-tar.sh "$VERSION" "${{ matrix.arch }}"
-      - name: Package AppImage
-        run: |
-          curl -L --fail -o /tmp/appimagetool \
-            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${{ matrix.arch }}.AppImage"
-          chmod +x /tmp/appimagetool
-          APPIMAGETOOL=/tmp/appimagetool packaging/build-appimage.sh "$VERSION"
-      - uses: actions/upload-artifact@v4
+          APPIMAGETOOL="$(packaging/fetch-appimagetool.sh)"
+          APPIMAGETOOL="$APPIMAGETOOL" packaging/build-appimage.sh "$VERSION"
+          packaging/smoke-test.sh "$VERSION" "${{ matrix.arch }}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: vaultplay-linux-${{ matrix.arch }}
+          if-no-files-found: error
           path: |
             target/dist/*.deb
             target/dist/*.rpm
@@ -66,40 +103,8 @@ jobs:
             target/dist/*.tar.gz
             target/dist/*.AppImage
 
-  flatpak:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev \
-            libwayland-dev libx11-dev libgl1-mesa-dev flatpak flatpak-builder
-          flatpak remote-add --user --if-not-exists flathub \
-            https://flathub.org/repo/flathub.flatpakrepo
-          flatpak install --user -y flathub \
-            org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: linux-ubuntu-24.04
-      - run: cargo build --workspace --release
-      - name: Build Flatpak bundle
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          case "$VERSION" in [0-9]*) ;; *) VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" ;; esac
-          mkdir -p target/dist
-          flatpak-builder --user --force-clean --repo=target/flatpak-repo \
-            target/flatpak-build packaging/flatpak/io.github.watashi00.VaultPlay.yml
-          flatpak build-bundle target/flatpak-repo \
-            "target/dist/VaultPlay-${VERSION}-x86_64.flatpak" \
-            io.github.watashi00.VaultPlay
-      - uses: actions/upload-artifact@v4
-        with:
-          name: vaultplay-flatpak-x86_64
-          path: target/dist/*.flatpak
-
   windows:
+    needs: validate
     strategy:
       fail-fast: false
       matrix:
@@ -110,50 +115,99 @@ jobs:
             arch: arm64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.101.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: windows-${{ matrix.arch }}
-      - name: Test and build companion
+      - name: Test and build companion (locked, static CRT)
         run: |
-          cargo test -p vaultplay-windows
-          cargo build -p vaultplay-windows --release
+          cargo test -p vaultplay-windows --locked
+          cargo build -p vaultplay-windows --release --locked
       - name: Package portable zip
         shell: bash
         run: packaging/windows/build-portable.sh target/release/vaultplay-windows.exe ${{ matrix.arch }}
-      - name: Build NSIS installer
+      - name: Build NSIS installer (pinned)
         shell: pwsh
         run: |
-          choco install nsis -y --no-progress
+          choco install nsis --version=3.11.0 -y --no-progress
           $version = (Select-String -Path crates/vaultplay-windows/Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
           & "$env:ProgramFiles (x86)\NSIS\makensis.exe" "/DVERSION=$version" "/DARCH=${{ matrix.arch }}" packaging/windows/installer.nsi
-      - uses: actions/upload-artifact@v4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Packaging smoke (zip contents, licenses, static CRT)
+        shell: bash
+        run: |
+          python packaging/windows/smoke-test.py \
+            target/dist/VaultPlay-Windows-*-${{ matrix.arch }}.zip \
+            target/dist/VaultPlay-Windows-*-${{ matrix.arch }}-setup.exe
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: vaultplay-windows-${{ matrix.arch }}
+          if-no-files-found: error
           path: |
             target/dist/VaultPlay-Windows-*.zip
             target/dist/VaultPlay-Windows-*-setup.exe
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, flatpak, windows]
+    needs: [validate, linux, windows]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: artifacts
           merge-multiple: true
-      - name: Checksums and release
+      - name: Verify complete asset set, publish via draft
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          WIN_VERSION: ${{ needs.validate.outputs.windows-version }}
         run: |
+          set -euo pipefail
+          packaging/check-version.sh "$GITHUB_REF_NAME"
+          packaging/verify-release-assets.sh artifacts "$VERSION" "$WIN_VERSION"
           cd artifacts
-          sha256sum * > SHA256SUMS
+          ls -1 | sort > ../asset-list.txt
+          sha256sum $(cat ../asset-list.txt) > SHA256SUMS
           cat SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "VaultPlay $GITHUB_REF_NAME" \
-            --generate-notes \
-            ./* || gh release upload "$GITHUB_REF_NAME" \
-            --repo "$GITHUB_REPOSITORY" --clobber ./*
+          cd ..
+          # Draft first: a partial upload stays unpublished and
+          # this job fails loudly instead of clobbering a live
+          # release with half the assets.
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            is_draft="$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"
+            if [ "$is_draft" != "true" ]; then
+              echo "error: release $GITHUB_REF_NAME already published; refusing to modify it" >&2
+              exit 1
+            fi
+            echo "resuming existing draft release $GITHUB_REF_NAME"
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "VaultPlay $GITHUB_REF_NAME" \
+              --generate-notes \
+              --draft
+          fi
+          gh release upload "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" --clobber artifacts/*
+          # The uploaded set must be exactly the verified set plus
+          # SHA256SUMS before the draft goes live.
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --json assets --jq '.assets[].name' | sort > uploaded-list.txt
+          { cat asset-list.txt; echo SHA256SUMS; } | sort > expected-list.txt
+          if ! diff -u expected-list.txt uploaded-list.txt; then
+            echo "error: uploaded asset set does not match the verified set; draft left unpublished" >&2
+            exit 1
+          fi
+          gh release edit "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" --draft=false
+          echo "published VaultPlay $GITHUB_REF_NAME"

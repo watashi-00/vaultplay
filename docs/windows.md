@@ -1,16 +1,24 @@
 # VaultPlay on Windows: room companion first, isolation later
 
-Status: design only for Windows. The Linux room runtime it joins
-(pinned EasyTier provisioning, supervision, invite, broadcast
-reflector) is implemented; see docs/multiplayer.md. The old
-official public.easytier.cn/top shared nodes stopped resolving in
-late 2026, so the commands below use a community shared node,
-matching the Linux defaults.
+Status: the room companion is implemented
+(`crates/vaultplay-windows`, console program, portable zip + NSIS
+installer for x86_64 and arm64) and joins the implemented Linux
+room runtime (pinned EasyTier provisioning, supervision, invite,
+broadcast reflector; see docs/multiplayer.md). Real Windows
+isolation remains design only, below. The default relay list
+matches Linux: the project relay fallback (Oracle,
+sa-saopaulo-1, `tcp://147.15.1.242:11010` +
+`udp://147.15.1.242:11010`, `vaultplay-*` rooms only), then
+`easytier.weiai.org.cn:11010` (tcp+udp) and
+`225284.xyz:11010` (tcp) / `us01.225284.xyz:11010` (udp). The
+old official public.easytier.cn/top nodes stopped resolving in
+late 2026 and are not used.
 
-Immediate goal: a friend on Windows, with their own installed copy of
-the same old game, joins the EasyTier room created on Linux and the
-two play together, each running their own instance. Releases and
-real isolation come after that test works.
+Goal, as shipped: a friend on Windows, with their own installed
+copy of the same old game, pastes the invite, joins the EasyTier
+room created on Linux, and the two play together, each running
+their own instance. The game runs with the friend's normal
+Windows account; there is no Windows sandbox claim.
 
 ## Decision
 
@@ -22,17 +30,18 @@ real isolation come after that test works.
    (AppContainer/LPAC), edition-gated and disposable (Windows
    Sandbox), or built for headless server workloads (Windows
    containers). Details and sources below.
-2. **Ship a small Windows room companion first**: paste invite, join
-   the room through a bundled `easytier-core` sidecar, pick the
-   already-installed game executable, launch it, see logs, stop
-   everything cleanly. The game runs with the friend's normal
-   Windows account. The UI must say exactly that; it must not use
-   the word "sandbox" for this mode.
-3. **Prove the network path manually before building the companion**
-   (slice 0 below). If direct-IP join between the Linux host and a
-   hand-started Windows EasyTier node does not work, no companion
-   UI will fix it, and the failure will be in NAT, firewall, or the
-   game, not in VaultPlay code.
+2. **Ship a small Windows room companion first** (done): paste
+   invite, join the room through a bundled `easytier-core`
+   sidecar, pick the already-installed game executable, launch
+   it, see logs, stop everything cleanly. The game runs with the
+   friend's normal Windows account. The companion says exactly
+   that on startup; it does not use the word "sandbox" for this
+   mode.
+3. **Prove the network path manually** (slice 0 below, kept as a
+   diagnostic recipe). If direct-IP join between the Linux host
+   and a hand-started Windows EasyTier node does not work, no
+   companion will fix it, and the failure will be in NAT,
+   firewall, or the game, not in VaultPlay code.
 4. **Isolation is a later, per-game opt-in ladder** (restricted
    token, then AppContainer, then a separate user profile, then a
    VM), each rung gated on a compatibility matrix. A rung that
@@ -191,15 +200,23 @@ opening the game to every network.
   which installs/loads a kernel driver and creates the adapter.
   The official Windows release zip also carries packet-capture
   files (`Packet.dll`, `WinDivert64.sys` class components) beside
-  `easytier-core.exe`; they must ship together, unrenamed.
+  `easytier-core.exe`; `WinDivert64.sys` ships with it, unrenamed,
+  while `Packet.dll` is not redistributed (below).
 - UDP broadcast relay is Windows-only in current EasyTier
-  releases (since 2.6.4), off by default, enabled with
-  `--enable-udp-broadcast-relay`, and requires administrator
-  privileges. It forwards broadcast packets from the Windows
-  machine into the virtual network. Where WinDivert is unavailable
-  or blocked by antivirus, newer builds fall back to a raw socket
-  for the relay. WinDivert's driver is also a known antivirus
-  false-positive trigger in installers.
+  releases (since 2.6.4), off by default, and requires
+  administrator privileges. The companion enables it through the
+  `ET_ENABLE_UDP_BROADCAST_RELAY=true` environment variable on
+  the sidecar. It forwards broadcast packets from the Windows
+  machine into the virtual network. WinDivert's driver is a
+  known antivirus false-positive trigger in installers.
+- `Packet.dll` in the upstream zip is Npcap: not open source,
+  and its license does not permit redistribution without special
+  permission from the Nmap Project. VaultPlay therefore does
+  **not** bundle it (see
+  `packaging/windows/licenses/THIRD-PARTY-NOTICES.txt`). If
+  broadcast discovery needs Npcap on a machine, the user
+  installs it themselves from npcap.com; direct-IP join is the
+  supported path either way.
 - Linux now has VaultPlay's own UDP broadcast reflector (see
   `docs/multiplayer.md`), and Windows EasyTier can relay broadcasts
   into the room with `--enable-udp-broadcast-relay`. That makes
@@ -212,9 +229,12 @@ opening the game to every network.
   `easytier_env()` in `room.rs`. Keep it out of argv (visible in
   process listings) and out of files and logs.
 - EasyTier is LGPL-3.0. Bundling the unmodified sidecar as a
-  separate, replaceable process is the clean redistribution shape:
-  ship the license texts, name the exact upstream version, link
-  the corresponding source, and let the user swap the binary.
+  separate, replaceable process is the clean redistribution
+  shape, and that is what ships: the zip carries the LGPL-3.0
+  and GPL-3.0 texts, the Wintun Prebuilt Binaries License, the
+  WinDivert LGPL-3.0/GPL-2.0 notice with both texts, and a
+  third-party notices file naming the exact upstream version
+  (2.6.4) and source. The user can swap the sidecar binary.
 
 ### Signing, SmartScreen, installer vs portable
 
@@ -236,140 +256,146 @@ opening the game to every network.
   elevating a helper to create a Wintun adapter does not fit MSIX
   without a fight. Store distribution is a later decision, not
   the MVP channel.
-- MVP channel: a portable zip from GitHub Releases, extracted to a
-  user-writable folder, with a published SHA-256 and honest
-  instructions for the SmartScreen prompt ("More info" then "Run
-  anyway") plus the exact file hash to verify. Portable also
-  avoids an installer needing admin rights before the user has
-  decided to trust the thing. A per-user installer (and later
-  winget) comes with signed releases.
+- Shipped channel: a portable zip from GitHub Releases,
+  extracted to a user-writable folder, with `SHA256SUMS` in the
+  release and inside the zip, plus honest instructions for the
+  SmartScreen prompt ("More info" then "Run anyway") in
+  `README.txt`. A per-user NSIS installer (no admin to install;
+  admin is asked only to join a room) ships alongside it.
+  Signing remains future work, so SmartScreen reputation still
+  starts from zero each release.
 
-## MVP: Windows room companion
+## Implemented: Windows room companion
 
-One Rust/Slint executable, `x86_64-pc-windows-msvc`, reusing the
-existing UI stack (Slint supports Windows 10/11 x86-64). It is a
+One Rust console executable (`crates/vaultplay-windows`, no
+third-party crate dependencies, no Slint), built for
+`x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` with a
+static CRT (`.cargo/config.toml`), so there is no VC++
+redistributable dependency; the packaging smoke test verifies no
+`vcruntime`/`msvcp`/`ucrtbase` import sneaks back in. It is a
 companion, not the full library: no install flow, no covers, no
 profiles, no instance grid. The friend already has the game
 installed; the companion only joins the room and launches it.
+`vaultplay-windows --version` and `--check <invite>` exist for
+diagnostics.
 
 ### Layout of the portable zip
 
 ```text
-VaultPlay-Windows/
-  vaultplay-windows.exe      companion UI (unelevated)
+VaultPlay-Windows-<version>-<arch>/
+  vaultplay-windows.exe      companion (unelevated console)
   easytier/
     easytier-core.exe        pinned upstream build, unmodified
     easytier-cli.exe         for status/diagnostics
     wintun.dll               from the same upstream zip
-    Packet.dll               as shipped upstream
     WinDivert64.sys          as shipped upstream (see AV note)
-  licenses/                  EasyTier LGPL-3.0 + GPL-3.0, Wintun,
-                             WinDivert notices, Slint attribution
-  README.txt                 hash, SmartScreen note, what admin is for
+  licenses/                  MIT, THIRD-PARTY-NOTICES, EasyTier
+                             LGPL-3.0 + GPL-3.0, Wintun Prebuilt
+                             Binaries License, WinDivert
+                             LGPL-3.0/GPL-2.0 notice + texts
+  README.txt                 SmartScreen note, what admin is for
+  SHA256SUMS.txt             hashes of every file in the zip
 ```
 
-State and logs go to `%LOCALAPPDATA%\VaultPlay\` (never beside the
-exe, which may be extracted somewhere read-only): last game path,
-last invite's network name only (never the secret), session logs.
+`Packet.dll` (Npcap) is deliberately absent; see the EasyTier
+section above. The NSIS installer installs the same tree per-user
+(`%LOCALAPPDATA%\Programs\VaultPlay`, no admin to install).
+State is one file, `%LOCALAPPDATA%\VaultPlay\last-game.txt`
+(never beside the exe, which may be extracted somewhere
+read-only); the invite secret is never stored. Session
+status/stop files live in a per-process temp directory and are
+removed on exit.
 
 ### Process and privilege split
 
 ```text
-vaultplay-windows.exe (medium integrity, the friend's account)
-  |  named pipe, random name, ACL: current user + Administrators
+vaultplay-windows.exe (friend's account, unelevated)
+  |  PowerShell Start-Process -Verb RunAs; secret on stdin into
+  |  the helper's ET_NETWORK_SECRET environment, never argv/file
   v
 vaultplay-windows.exe --helper (elevated, one UAC prompt per join)
   |- easytier-core.exe (elevated; creates Wintun adapter)
-  |- firewall rules (created on join, removed on stop)
-  `- status/log stream back to the UI
-vaultplay-windows.exe -- launches the game itself, unelevated,
-                          inside a Job Object
+  |- firewall rules via netsh (created on join, removed on stop)
+  `- status file (last 200 log lines, secret redacted) polled
+     by the companion; stop file + parent-PID watch for teardown
+vaultplay-windows.exe -- launches the game itself, unelevated
 ```
 
 Rules that do not bend:
 
-- The UI never runs elevated. The game never runs elevated and
-  never inherits the helper's token. If a game demands admin
-  rights, the companion says so and stops; it does not relaunch
-  the game elevated "to make it work".
+- The companion never runs elevated. The game never runs
+  elevated and never inherits the helper's token; the companion
+  does not relaunch a game elevated "to make it work".
 - The helper does exactly three things: supervise the sidecar,
-  manage the named firewall rules, report status. It receives the
-  room config (including the secret) over the pipe, never via
-  argv or a file. It exits when the UI disconnects or says stop,
-  and it kills the sidecar on the way out.
-- One UAC prompt per join, with UI text before the prompt saying
-  why: "Windows needs administrator permission to create the
-  virtual network adapter for the room. The game itself will not
-  run as administrator."
-- If the friend declines UAC, the companion explains that room
-  mode cannot work without the adapter and offers the diagnostics
-  export. No `--no-tun` fallback in the MVP: SOCKS5/port-forward
-  mode cannot do broadcast and complicates direct-IP; revisit
-  only if a real user cannot elevate.
+  manage the named firewall rules, report status. It exits on
+  the stop file, on parent exit, or on sidecar exit, and kills
+  the sidecar and removes the firewall rules on the way out.
+- One UAC prompt per join, with text before the prompt saying
+  why: Windows needs administrator permission to create the
+  virtual network adapter; the game itself will not run as
+  administrator.
+- If the friend declines UAC, the companion says the elevated
+  helper could not start and exits. There is no `--no-tun`
+  fallback: SOCKS5/port-forward mode cannot do broadcast and
+  complicates direct-IP.
+- Leaving the room does not kill a still-running game; the
+  companion says so and closes only the room. (No Job Object
+  yet; that belongs to the hardened-launch slice below.)
 
 ### Join flow
 
-1. Friend pastes the invite (`vaultplay://room/<name>/<secret>`,
-   same format as `room.rs`) or the UI receives it via a
-   `vaultplay://` protocol handler registered per-user later.
-   Paste is the MVP; protocol registration is a release nicety.
-2. UI parses and validates with the same rules as
-   `RoomInvite::parse`. Invalid code: inline error, nothing
-   starts.
-3. Friend picks the game executable (file dialog filtered to
-   `.exe`, remembered afterwards) and optionally extra arguments.
-   The companion shows the folder that will be the working
-   directory. It refuses nothing here except a missing file; this
-   is the friend's own installed game, not an untrusted setup.
-4. **Join room and play** button. Before anything starts, a plain
-   banner is visible: "Room mode only. The game runs with your
-   normal Windows account and can access your files. VaultPlay
-   isolation is Linux-only for now."
+1. Friend pastes the invite (`vaultplay://room/<name>/<secret>`
+   with optional `?host=...&ports=...`, same format as
+   `room.rs`), passes it as an argument, or presses Enter to
+   read it from the clipboard. There is no `vaultplay://`
+   protocol handler.
+2. The companion parses and validates with the same rules as
+   `RoomInvite::parse` (the parser is mirrored in the Windows
+   crate, which must not depend on the Linux-only core/exec
+   crates). Invalid code: named error, nothing starts.
+3. Friend picks the game executable: typed path, `browse` for a
+   file dialog, Enter for the remembered game, or Enter with
+   none remembered to join without launching. Extra game
+   arguments are split on whitespace. A missing file is refused;
+   nothing else is, since this is the friend's own installed
+   game, not an untrusted setup.
+4. Before joining, the companion prints the plain banner:
+   room mode only, the game runs with the normal Windows
+   account and can access files, isolation is Linux-only, and
+   anyone with the invite is on a virtual LAN with this PC.
 5. UAC prompt, helper starts the sidecar:
 
    ```text
    easytier-core.exe
      --network-name <from invite>     (secret via ET_NETWORK_SECRET)
-     --hostname <friend-chosen name, default: Windows user name>
-     --ipv4 10.144.144.2/24
+     --hostname <Windows user name>
+     --ipv4 10.144.144.<random .2-.250>/24
      --dev-name vaultplay0
-     --enable-udp-broadcast-relay
-     --latency-first
      --rpc-portal 127.0.0.1:15888
      --rpc-portal-whitelist 127.0.0.1/32
-     --peers tcp://easytier.weiai.org.cn:11010
-     --peers udp://easytier.weiai.org.cn:11010
+     --relay-network-whitelist ""
+     --latency-first true
+     --console-log-level warn
+     --peers <default relay list, see status header>
+   ET_ENABLE_UDP_BROADCAST_RELAY=true (environment)
    ```
 
-   Static addressing matches the Linux side's plan (host
-   `10.144.144.1`, first guest `.2`) and avoids DHCP renumbering
-   mid-session. MVP limitation, stated in the UI: one guest per
-   room. A second guest needs slot assignment in the invite
-   (invite v2: slot, relays, optional game ports), which is a
-   shared-format change and therefore a separate, coordinated
-   slice, not a Windows-only hack.
-6. Helper creates scoped firewall rules (below), UI polls status
-   through the helper (`easytier-cli` peer list): adapter up, own
-   room IP, host peer visible, path direct or relayed, latency.
-   The UI shows the host address to type in-game
-   (`10.144.144.1`) with a copy button, because direct-IP is the
-   supported join path.
-7. **Launch game** (enabled once the room is up; also allowed
-   before, with a warning, since some games host from the menu):
-   start the exe with cwd = its folder (the Linux side already
-   learned that games loading data relative to cwd die otherwise),
-   inside a Job Object with kill-on-close and no breakaway. No
-   CPU/RAM caps by default on Windows; the friend's machine, the
-   friend's call. Optional caps can reuse the Linux defaults
-   later.
-8. **Stop** ends the game tree via the job, then the sidecar,
-   then removes the firewall rules, in that order, and shows a
-   one-line summary. Closing the UI does the same. A crash of the
-   UI must not orphan the sidecar: the helper watches the pipe
-   and tears down on disconnect; a crash of the helper must not
-   orphan the game silently: the job's kill-on-close covers the
-   game if the UI dies, and the UI reports helper death as an
-   error state with the log tail.
+   The host is `10.144.144.1` (from the invite); guests take a
+   random slot in `.2-.250`, re-rolled by rejoining on the rare
+   collision, matching Linux. DHCP is never used.
+6. Helper creates the scoped firewall rules (below) and polls
+   `easytier-cli -o json peer list` every 2 s; the companion
+   shows the status log until the host is visible or 90 s pass,
+   then prints the host address for direct-IP join, because
+   direct-IP is the supported path and broadcast discovery is a
+   bonus.
+7. On Enter the game starts unelevated with cwd = its folder
+   (games loading data relative to cwd die otherwise). No
+   CPU/RAM caps on Windows; the friend's machine, the friend's
+   call.
+8. Enter again leaves the room: stop file, helper kills the
+   sidecar and removes the firewall rules. A helper/sidecar
+   error surfaces in the status log with the secret redacted.
 
 ### Firewall rules the helper manages
 
@@ -381,8 +407,9 @@ re-validates every argument (`--ip` in the guest range,
 `--game` an absolute `.exe` or empty, `--status`/`--stop` the
 exact session files, `--parent` the companion executable),
 verifies the bundled `easytier-core.exe`, `easytier-cli.exe`,
-`wintun.dll`, `Packet.dll` and `WinDivert64.sys` against pinned
-SHA-256 hashes before spawning anything, scrubs inherited
+`wintun.dll` and `WinDivert64.sys` against pinned
+SHA-256 hashes (`Packet.dll` is not bundled; if a copy is
+present beside the sidecar it must match its pin too) before spawning anything, scrubs inherited
 `ET_*` environment, resolves netsh/tasklist/PowerShell by
 absolute System32 path, and surfaces netsh errors in the status
 log instead of claiming success.
@@ -396,84 +423,63 @@ No `protocol=any` and no any/any inbound rule exists.
 
 Outbound is left at the Windows default. The game rule is the
 important scoping: the game accepts connections from the room,
-not from the friend's whole LAN or the internet. If Windows still
-shows its own firewall prompt for the game (rule creation raced
-the first listen, or policy blocks local rules), the UI tells the
-friend to allow it on Private and Public, and explains the room
-adapter counts as Public; the scoped rule above is what actually
-limits exposure. Group Policy environments that ignore local
-rules are out of scope for the MVP and get a named error, not a
-silent failure.
+not from the friend's whole LAN or the internet. If Windows
+still shows its own firewall prompt for the game, allow it; the
+scoped rule above is what actually limits exposure.
 
 Room exposure, honestly: anyone with the invite is on a virtual
 LAN with both machines and can probe services listening on the
 room addresses. The invite secret is per-room and dies with the
-room; neither side enables subnet proxying (`--proxy-networks`
-stays off), so the friend's home LAN and the Linux LAN are not
-exported into the room. Services bound to all interfaces on
-either machine are reachable at their room IP while the room is
-up; the UI says this in one sentence, and closing the room ends
-it.
+room; neither side enables subnet proxying, so neither home LAN
+is exported into the room. Services bound to all interfaces are
+reachable at their room IP while the room is up; the companion
+says this on startup, and closing the room ends it.
 
 ### Logs and diagnostics
 
-- Live log pane: helper events, sidecar stdout/stderr, firewall
-  rule results, game start/exit code. The secret is redacted
-  everywhere, including error paths.
-- **Copy diagnostics** button: Windows version/edition, companion
-  and EasyTier versions, adapter state, peer list with
-  direct/relayed and latency, firewall rule presence, last 200
-  log lines, secret redacted. This is what the friend pastes back
-  when something fails; design the test around it.
-- Game stdout is usually empty for GUI games; the exit code and
-  runtime are the signal. A game that exits in under a few seconds
-  gets a named hint list (missing DLL, needs admin, already
-  running single-instance, wrong exe) instead of a bare code.
+- The helper status file carries the last 200 lines: helper
+  events, sidecar stdout/stderr, peer visibility. The secret is
+  redacted everywhere, including error paths. The companion
+  prints new lines as they arrive.
+- There is no diagnostics-export button; the status log plus
+  `vaultplay-windows --check <invite>` is what the friend pastes
+  back when something fails.
+- Game exit status is reported when the room is left; game
+  stdout is usually empty for GUI games.
 
 ### Build and release shape
 
-- Build on a Windows runner (GitHub Actions `windows-latest`) with
-  the MSVC toolchain; cross-compiling from Linux with `cargo-xwin`
-  is possible but the first build should be native to keep
-  Slint/winit/femtovg surprises attributable. Static CRT so there
-  is no VC++ redistributable dependency; verify on a clean VM or
-  Windows Sandbox before sending to the friend.
-- The companion is a new crate (working name
-  `crates/vaultplay-windows`) depending on `vaultplay-core` for
-  the invite parser only. It must not depend on `vaultplay-exec`
-  (Linux sandbox engine) or force cfg churn into shared crates
-  beyond `#[cfg(windows)]` gates that the Linux front approves.
-  If `vaultplay-core` does not compile on Windows today (it links
-  `libc`), the MVP copies the 40-line invite parser into the
-  Windows crate with a comment pointing at `room.rs`, and the
-  de-duplication becomes its own coordinated slice. Duplication
-  with a pointer beats blocking the friend test on a refactor.
-- Pin the EasyTier version (>= 2.6.4 for broadcast relay; take
-  the current stable at build time), record its SHA-256 in the
-  release notes, and verify the bundled files against the
-  upstream zip at packaging time.
-- Version the companion independently (`0.1.0` for the friend
-  test) until it merges into the main release train.
+- Built on Windows runners (`windows-latest`, `windows-11-arm`)
+  with the pinned Rust toolchain, `--locked`, static CRT.
+- EasyTier 2.6.4 is pinned with per-arch SHA-256 in
+  `packaging/windows/build-portable.sh` and verified at
+  packaging time; a zip missing any required sidecar file fails
+  the build instead of shipping partial. NSIS is pinned in CI.
+- The companion versions independently (`0.1.0`) from the Linux
+  workspace version; the release tag governs the Linux version
+  only.
 
 ## Slices and gates
 
 ### Slice 0: manual proof, no new code
 
-Before writing the companion, prove the path with stock tools.
+Diagnostic recipe with stock tools, no companion involved.
 Friend (elevated PowerShell, in a folder with the official
 EasyTier Windows zip extracted):
 
 ```powershell
-$env:ET_NETWORK_SECRET = "<secret from invite>"
+$env:ET_NETWORK_SECRET = '<secret from invite>'
+$env:ET_ENABLE_UDP_BROADCAST_RELAY = 'true'
 .\easytier-core.exe --network-name <name from invite> `
   --hostname friend --ipv4 10.144.144.2/24 --dev-name vaultplay0 `
-  --enable-udp-broadcast-relay --latency-first `
-  --peers tcp://easytier.weiai.org.cn:11010 `
-  --peers udp://easytier.weiai.org.cn:11010
+  --latency-first true `
+  --peers tcp://147.15.1.242:11010 udp://147.15.1.242:11010 `
+          tcp://easytier.weiai.org.cn:11010 udp://easytier.weiai.org.cn:11010 `
+          tcp://225284.xyz:11010 udp://us01.225284.xyz:11010
 ```
 
-Linux host opens the room from Game Servers as designed in
-`docs/multiplayer.md`; the implemented sidecar supervision assigns
+Linux host opens the room from Game Servers (see
+`docs/multiplayer.md`); the implemented sidecar supervision assigns
 the host `10.144.144.1/24` and starts the broadcast reflector.
 
 Gate, all four, in order:
@@ -498,15 +504,15 @@ version mismatch, or the game binding to the wrong adapter
 need the room adapter's metric lowered, or a bind-address option)
 before writing UI code.
 
-### Slice 1: companion MVP
+### Slice 1: companion (implemented)
 
-Everything in the MVP section above. Gate: the friend, alone,
-from the zip and the invite, reaches in-game direct-IP play with
-no PowerShell, one UAC prompt, and no unexplained dialogs; stop
-leaves no sidecar, no adapter, no firewall rules, and no game
-process; diagnostics paste contains no secret. Test on Windows 10
-and 11 if available, Home edition included (nothing in the MVP
-needs Pro).
+Everything in the implemented section above. Remaining gate is
+real-machine validation: the friend, alone, from the zip and the
+invite, reaches in-game direct-IP play with no PowerShell, one
+UAC prompt, and no unexplained dialogs; leaving the room leaves
+no sidecar, no adapter and no firewall rules; no log contains
+the secret. Test on Windows 10 and 11 if available, Home
+edition included (nothing in the companion needs Pro).
 
 ### Slice 2: hardened launch (opt-in per game)
 

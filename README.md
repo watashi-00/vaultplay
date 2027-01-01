@@ -79,13 +79,23 @@ cgroup.
 
 ## Downloads
 
-Every release ships, for x86_64 and aarch64/arm64 where the format
-supports it: Linux `.deb` (Debian/Ubuntu), `.rpm`
-(Fedora/RHEL/openSUSE), `.pkg.tar.zst` (Arch), `.flatpak`,
-`.AppImage`, portable `.tar.gz`, and Windows portable `.zip` plus
-NSIS `setup.exe`, with `SHA256SUMS`. There is no macOS build:
-isolation is bubblewrap/systemd and Windows is a room companion.
-CD lives in `.github/workflows/release.yml` (tag `v*` publishes).
+Every release ships, for x86_64 and aarch64/arm64: Linux `.deb`
+(Debian/Ubuntu), `.rpm` (Fedora/RHEL/openSUSE), `.pkg.tar.zst`
+(Arch), `.AppImage`, portable `.tar.gz`, and Windows portable
+`.zip` plus NSIS `setup.exe`, with `SHA256SUMS`. There is no
+macOS build: isolation is bubblewrap/systemd and Windows is a
+room companion. Flatpak is withdrawn: inside a Flatpak the engine
+cannot reach the host bubblewrap/systemd/gamescope/Proton it
+drives, so shipping it would ship a library that cannot run
+games; it returns only if it can run the engine for real. The
+`.deb`/`.rpm`/Arch packages declare the full runtime dependency
+set below; the AppImage bundles the GUI libraries (fontconfig,
+xkbcommon, Wayland client) but not the host tools or driver
+stack, and the portable tarball bundles neither. CD lives in
+`.github/workflows/release.yml`: the tag must match the Cargo
+workspace version or the build fails before anything is packaged,
+and publishing goes through a verified draft, so a partial
+upload never becomes a half-published release.
 
 ## How isolation works
 
@@ -132,14 +142,33 @@ entries added by older versions.
 
 ## Requirements
 
-- Linux with systemd (user scopes + cgroup v2) and bubblewrap (`bwrap`)
+- Linux with systemd (user scopes + cgroup v2, `systemd-run` and
+  `systemctl` in the user session) and bubblewrap (`bwrap`) with
+  unprivileged user namespaces enabled
 - Proton for Windows games (auto-discovered from Steam's
-  `compatibilitytools.d`, or set `--proton-dir` / `$SANDBOX_PROTON_DIR`)
-- Runtime libraries: fontconfig, libxkbcommon, Wayland client, OpenGL
-- `curl` only if you enable the opt-in Steam cover lookup, and
-  `curl` + `unzip` + polkit for Open to world rooms
+  `compatibilitytools.d`, or set `--proton-dir` /
+  `$SANDBOX_PROTON_DIR`; the in-app Proton download additionally
+  uses `curl`, `tar` and `sha512sum` from coreutils)
+- Runtime libraries: fontconfig, libxkbcommon, Wayland client,
+  OpenGL/EGL, X11/XCB/Xcursor and D-Bus client libraries, most
+  of them dlopen'd at runtime (the AppImage bundles
+  fontconfig/xkbcommon/Wayland client/D-Bus; GL/EGL and the X11
+  stack come from the host driver/session stack)
+- `gamescope` + Xwayland for the Contained window mode (the
+  legacy Direct3D preset selects it)
+- `curl` for the opt-in Steam cover lookup and for pinned
+  downloads (EasyTier rooms, native DLL redistributables,
+  Proton), `unzip` for EasyTier/DLL extraction, polkit (`pkexec`)
+  for the one-time room capability grant, and `xdg-utils`
+  (`xdg-open`) for opening links from the UI
 
-`sandbox doctor` checks each prerequisite and names the fix for
+The `.deb`, `.rpm` and Arch packages depend on all of the above
+except Proton itself; the AppImage and tarball need them
+installed on the host.
+
+`sandbox doctor` checks the core prerequisites (bubblewrap,
+systemd user session, cgroup delegation, user namespaces,
+display/audio, gamescope, room sidecars) and names the fix for
 anything missing, without creating profiles or changing state.
 
 ## Install
@@ -150,17 +179,24 @@ From a release `.deb`:
 sudo apt install ./vaultplay_0.3.1_amd64.deb
 ```
 
-From source (Rust stable; build dependencies on Debian/Ubuntu:
-`libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev
-libgl1-mesa-dev`):
+From source (the pinned Rust toolchain in `rust-toolchain.toml`;
+build dependencies on Debian/Ubuntu: `libfontconfig1-dev
+libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev`):
 
 ```bash
-cargo build --workspace --release
+cargo build --workspace --release --locked
 ./install.sh
 sandbox doctor
 ```
 
-Build the `.deb` with `packaging/build-deb.sh` after the release build.
+Build packages with `packaging/build-deb.sh`,
+`packaging/build-rpm.sh`, `packaging/build-arch.sh`,
+`packaging/build-tar.sh` or, after
+`packaging/fetch-appimagetool.sh` (pinned appimagetool + runtime,
+SHA-256 verified), `packaging/build-appimage.sh`. Every package
+carries `THIRD-PARTY-LICENSES.txt`, generated for the exact
+dependency closure of the shipped binaries. Run
+`packaging/smoke-test.sh` to verify the built Linux formats.
 
 ## Usage
 
@@ -283,14 +319,16 @@ a fully corrupt file is moved aside as
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 ```
 
 The isolation integration tests use a throwaway home/profile and skip
 with a named reason when the host has no systemd user bus or bubblewrap.
 Visual fixture: `tests/visual/make-fixture.py <dir> [count]` seeds a
-deterministic library; baselines live in `tests/visual/baseline/`.
+deterministic library for manual visual QA screenshots; there are
+no stored screenshot baselines (they rotted unnoticed and proved
+nothing about the real library).
 Room mode design: `docs/multiplayer.md`,
 `docs/remote-multiplayer.md`, `docs/windows.md`.
 
@@ -298,4 +336,9 @@ Room mode design: `docs/multiplayer.md`,
 
 MIT for VaultPlay code; see [LICENSE](LICENSE). The interface is built
 with Slint under its royalty-free desktop license, with attribution in
-the About dialog.
+the About dialog. Every shipped package includes
+`THIRD-PARTY-LICENSES.txt` covering the crates compiled into the
+binaries; the Windows companion zip additionally carries the
+EasyTier (LGPL-3.0), Wintun and WinDivert license texts for the
+bundled sidecars, and deliberately does not bundle Npcap's
+`Packet.dll`, whose license does not permit redistribution.
