@@ -1,0 +1,41 @@
+name: Bug report
+description: Something in VaultPlay does not work as expected
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Execution log
+      description: Paste the relevant part of the game's execution log. Remove room invite codes and secrets first.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: VaultPlay version
+      placeholder: 0.3.1
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: Distro, GPU, display session (Wayland/X11), Proton build if known.
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Window mode
+      options:
+        - Game window
+        - Virtual desktop
+        - Contained window (gamescope)
+        - Not applicable

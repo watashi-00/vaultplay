@@ -1,0 +1,19 @@
+name: Validation task
+description: Prove an implemented feature on real hardware, titles or systems
+title: "[Validation] "
+labels: ["validation"]
+body:
+  - type: textarea
+    id: scope
+    attributes:
+      label: What needs proving
+      description: The exact flow, title, GPU, desktop or OS combination to exercise.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence to record
+      description: Exit code, log excerpt, screenshot of the real state, and versions used.
+    validations:
+      required: true
