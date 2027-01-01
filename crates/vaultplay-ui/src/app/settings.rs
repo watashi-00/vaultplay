@@ -141,9 +141,7 @@ pub fn sb_legacy_preset(ui: &AppWindow, state: &mut AppState) {
         refresh_detail(ui, state, false);
         return;
     }
-    let has_integrated = vaultplay_core::detect_gpus()
-        .iter()
-        .any(|gpu| !gpu.discrete);
+    let has_integrated = cached_gpus(state).iter().any(|gpu| !gpu.discrete);
     if let Some(entry) = state.lib.get_mut(&entry_id) {
         vaultplay_core::apply_legacy_compatibility(entry, has_integrated);
     }
@@ -576,9 +574,15 @@ pub fn proton_install_clicked(ui: &AppWindow, state: &mut AppState) {
                     Ok(path) => {
                         state.proton_status = format!("Proton installed: {}", path.display());
                         state.lib.settings.proton_onboarding_dismissed = true;
+                        state.proton_cache = None;
                         persist(ui, state);
                         show_info(ui, state, "Proton is ready.");
-                        close_dialog(ui, state);
+                        if util::async_may_close_dialog(
+                            state.dialog.kind.as_i32(),
+                            DialogKind::ProtonSetup.as_i32(),
+                        ) {
+                            close_dialog(ui, state);
+                        }
                         doctor_refresh(ui, state);
                     }
                     Err(e) => {
@@ -607,9 +611,15 @@ pub fn proton_choose_clicked(_ui: &AppWindow, _state: &mut AppState) {
                                 Some(found.to_string_lossy().into_owned());
                             state.lib.settings.proton_onboarding_dismissed = true;
                             state.proton_status = format!("Using Proton: {}", found.display());
+                            state.proton_cache = None;
                             persist(ui, state);
                             show_info(ui, state, "Proton folder saved.");
-                            close_dialog(ui, state);
+                            if util::async_may_close_dialog(
+                                state.dialog.kind.as_i32(),
+                                DialogKind::ProtonSetup.as_i32(),
+                            ) {
+                                close_dialog(ui, state);
+                            }
                             doctor_refresh(ui, state);
                         }
                         Err(e) => set_dialog_error(ui, state, &format!("{e}")),
@@ -623,6 +633,7 @@ pub fn proton_choose_clicked(_ui: &AppWindow, _state: &mut AppState) {
 
 pub fn proton_clear_clicked(ui: &AppWindow, state: &mut AppState) {
     state.lib.settings.proton_dir = None;
+    state.proton_cache = None;
     state.proton_status = "Using automatic Proton discovery.".to_string();
     persist(ui, state);
     refresh_settings(ui, state, false);

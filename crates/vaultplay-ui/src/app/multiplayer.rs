@@ -126,7 +126,7 @@ pub(crate) fn start_room_session(
     state.mp_room_invite = invite.code();
     state.room_status = "Starting room (provisioning EasyTier if needed)…".to_string();
     state.room_last_state.clear();
-    state.room_log_lines = 0;
+    state.room_log_seq = None;
     state.invite_copied_at = None;
     sync_room_ui(ui, state);
     let base = state.base.clone();
@@ -375,17 +375,17 @@ pub fn room_tick(ui: &AppWindow, state: &mut AppState) {
         return;
     };
     let snapshot = session.snapshot();
-    if snapshot.log_tail.len() > state.room_log_lines {
+    // Sequence-based: lines keep arriving after the 300-line tail
+    // cap, where an index into the tail would go stale.
+    let new_lines =
+        vaultplay_exec::room::room_log_new_lines(&snapshot.log_tail, state.room_log_seq);
+    if !new_lines.is_empty() {
         if let Some(entry_id) = state.room_entry_id.clone() {
-            let lines: Vec<String> = snapshot
-                .log_tail
-                .iter()
-                .skip(state.room_log_lines)
-                .cloned()
-                .collect();
-            append_game_log(ui, state, &entry_id, &lines);
+            append_game_log(ui, state, &entry_id, &new_lines);
         }
-        state.room_log_lines = snapshot.log_tail.len();
+    }
+    if let Some((seq, _)) = snapshot.log_tail.last() {
+        state.room_log_seq = Some(*seq);
     }
     let peer_rows: Vec<(String, String)> = snapshot
         .peers
@@ -473,8 +473,16 @@ pub(crate) fn mp_normalized(entry: &Entry) -> Entry {
 }
 
 pub fn refresh_multiplayer(ui: &AppWindow, state: &mut AppState, detect: bool) {
-    if detect || state.mp_devices.is_empty() {
+    // Device probing reads /proc and stats nodes; cache briefly so
+    // page refreshes do not redo it, while an explicit refresh
+    // after plugging a controller still sees it within seconds.
+    let stale = state
+        .devices_detected_at
+        .map(|at| at.elapsed() >= std::time::Duration::from_secs(5))
+        .unwrap_or(true);
+    if (detect && stale) || state.mp_devices.is_empty() && stale {
         state.mp_devices = vaultplay_core::detect_input_devices();
+        state.devices_detected_at = Some(Instant::now());
     }
     let entries = mp_entries(state);
     let names: Vec<slint::SharedString> = entries.iter().map(|e| e.name.clone().into()).collect();

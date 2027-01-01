@@ -5,9 +5,14 @@
 
 use std::io::Read;
 
-use crate::app::{invalidate_cover, persist, refresh_all, show_error, with_app, AppState};
+use crate::app::{
+    cached_local_cover, invalidate_cover, persist, refresh_all, show_error, with_app, AppState,
+};
 
 const STEAM_CONCURRENCY: usize = 2;
+/// Icon extraction reads up to 64 MiB of PE per game; bound the
+/// threads like Steam lookups instead of spawning one per entry.
+const ICON_CONCURRENCY: usize = 2;
 const STEAM_FETCH_CAP: usize = 8 * 1024 * 1024;
 const PE_READ_CAP: u64 = 64 * 1024 * 1024;
 
@@ -18,12 +23,13 @@ pub fn pump_covers(state: &mut AppState) {
     let mut steam_jobs: Vec<(String, String)> = Vec::new(); // (id, name)
     let mut icon_jobs: Vec<(String, std::path::PathBuf)> = Vec::new();
 
-    for entry in &state.lib.entries {
+    for entry in state.lib.entries.clone() {
+        let entry = &entry;
         if state.cover_inflight.contains(&entry.id) {
             continue;
         }
         let has_local =
-            state.lib.local_cover(entry).is_some() && !state.cover_broken.contains(&entry.id);
+            cached_local_cover(state, entry).is_some() && !state.cover_broken.contains(&entry.id);
         if has_local {
             continue;
         }
@@ -38,7 +44,9 @@ pub fn pump_covers(state: &mut AppState) {
             // pre-empt it with the PE icon.
             continue;
         }
-        if !state.icon_attempted.contains(&entry.id) {
+        if !state.icon_attempted.contains(&entry.id)
+            && state.icon_inflight + icon_jobs.len() < ICON_CONCURRENCY
+        {
             icon_jobs.push((
                 entry.id.clone(),
                 std::path::PathBuf::from(&entry.source_exe),
@@ -111,6 +119,7 @@ pub fn pump_covers(state: &mut AppState) {
     for (entry_id, source_exe) in icon_jobs {
         state.icon_attempted.insert(entry_id.clone());
         state.cover_inflight.insert(entry_id.clone());
+        state.icon_inflight += 1;
         std::thread::spawn(move || {
             let icon = std::fs::File::open(&source_exe).ok().and_then(|f| {
                 let mut buf = Vec::new();
@@ -120,17 +129,17 @@ pub fn pump_covers(state: &mut AppState) {
             let _ = slint::invoke_from_event_loop(move || {
                 with_app(move |ui, state| {
                     state.cover_inflight.remove(&entry_id);
+                    state.icon_inflight = state.icon_inflight.saturating_sub(1);
                     if let Some(bytes) = icon {
                         // A real cover may have arrived meanwhile; only
                         // store the icon if there is still nothing.
-                        let still_missing = state
-                            .lib
-                            .get(&entry_id)
-                            .map(|e| {
-                                state.lib.local_cover(e).is_none()
+                        let still_missing = match state.lib.get(&entry_id).cloned() {
+                            Some(entry) => {
+                                cached_local_cover(state, &entry).is_none()
                                     || state.cover_broken.contains(&entry_id)
-                            })
-                            .unwrap_or(false);
+                            }
+                            None => false,
+                        };
                         if still_missing {
                             match state.lib.store_cover(&entry_id, &bytes, "ico") {
                                 Ok(_) => {

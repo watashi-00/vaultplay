@@ -665,6 +665,48 @@ pub fn dialog_must_queue(current_kind: i32) -> bool {
     current_kind != 0
 }
 
+/// In-flight async work that closing the window must account for:
+/// quitting mid-copy/mid-removal would orphan partial state, so
+/// these block the close (with a named reason) until they finish.
+#[derive(Default, Clone, Copy)]
+pub struct InflightWork {
+    pub backup: bool,
+    pub removing: bool,
+    pub redist_download: bool,
+    pub room_busy: bool,
+    pub import_scan: bool,
+    pub proton_install: bool,
+}
+
+pub fn close_blockers(work: InflightWork) -> Vec<&'static str> {
+    let mut blockers = Vec::new();
+    if work.backup {
+        blockers.push("a backup export/import is still running");
+    }
+    if work.removing {
+        blockers.push("a game removal is still running");
+    }
+    if work.redist_download {
+        blockers.push("a redistributable download is still running (cancel it first)");
+    }
+    if work.room_busy {
+        blockers.push("a room is still opening or closing");
+    }
+    if work.import_scan {
+        blockers.push("an import scan is still running");
+    }
+    if work.proton_install {
+        blockers.push("a Proton install is still running");
+    }
+    blockers
+}
+
+/// Whether an async completion may close the currently open dialog:
+/// only the dialog it belongs to, never one the user opened since.
+pub fn async_may_close_dialog(current_kind: i32, owner_kind: i32) -> bool {
+    current_kind != 0 && current_kind == owner_kind
+}
+
 // ---------------------------------------------------------------------
 // Banner queue: one visible banner, FIFO behind it. An error preempts
 // a visible info banner; an info never overwrites a visible error;
@@ -1442,6 +1484,16 @@ mod tests {
         assert_eq!(next_focus_slot(&seq, 99, false), 6);
         assert!(dialog_must_queue(1));
         assert!(!dialog_must_queue(0));
+        assert!(close_blockers(InflightWork::default()).is_empty());
+        let blockers = close_blockers(InflightWork {
+            backup: true,
+            redist_download: true,
+            ..InflightWork::default()
+        });
+        assert_eq!(blockers.len(), 2);
+        assert!(async_may_close_dialog(16, 16));
+        assert!(!async_may_close_dialog(1, 16));
+        assert!(!async_may_close_dialog(0, 16));
     }
 
     #[test]

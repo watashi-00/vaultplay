@@ -18,16 +18,80 @@ use crate::util;
 use crate::AppWindow;
 
 pub fn start_run(ui: &AppWindow, state: &mut AppState, entry_id: &str, kind: RunKind) {
+    if state.backup_busy {
+        show_execution_error(
+            ui,
+            state,
+            entry_id,
+            "a backup export/import is running; wait for it to finish before starting a game",
+        );
+        return;
+    }
     if kind != RunKind::Redist && prescan_dlls(ui, state, entry_id, kind) {
         return;
     }
     start_run_inner(ui, state, entry_id, kind, None)
 }
 
+fn exe_stamp(path: &std::path::Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((meta.len(), mtime))
+}
+
+fn missing_packages(
+    entry: &vaultplay_core::Entry,
+    profile_dir: &std::path::Path,
+    exe: &std::path::Path,
+    imports: &vaultplay_core::PeImports,
+) -> (
+    Vec<vaultplay_core::MissingDll>,
+    Vec<&'static vaultplay_core::DllPackage>,
+) {
+    let game_dir = exe.parent().map(|d| d.to_path_buf());
+    let missing: Vec<vaultplay_core::MissingDll> = imports
+        .dlls
+        .iter()
+        .filter_map(|dll| {
+            let package = vaultplay_core::package_for_dll(dll)?;
+            if entry
+                .dll_packages_installed
+                .iter()
+                .any(|id| id == package.id)
+                || vaultplay_core::dll_present(profile_dir, game_dir.as_deref(), dll)
+            {
+                return None;
+            }
+            Some(vaultplay_core::MissingDll {
+                dll: dll.clone(),
+                package: Some(package),
+            })
+        })
+        .collect();
+    let packages = vaultplay_core::packages_for_missing_arch(&missing, imports.arch)
+        .into_iter()
+        .filter(|package| {
+            !entry
+                .dll_packages_installed
+                .iter()
+                .any(|id| id == package.id)
+        })
+        .collect();
+    (missing, packages)
+}
+
 /// PE import pre-scan: before launching, check the executable's
 /// imported DLLs against the catalog and the prefix. Only catalog
 /// DLLs that are actually absent prompt; unknown imports are left to
-/// the post-crash log scan. Returns true when a prompt was shown.
+/// the post-crash log scan. Returns true when a prompt was shown or
+/// the scan is running off the UI thread (reading up to 256 MiB of
+/// PE must never block the window); results are cached by
+/// path+length+mtime so repeat launches are instant.
 fn prescan_dlls(ui: &AppWindow, state: &mut AppState, entry_id: &str, kind: RunKind) -> bool {
     if state.running.is_some() || state.dll_prescan_prompted.contains(entry_id) {
         return false;
@@ -39,55 +103,74 @@ fn prescan_dlls(ui: &AppWindow, state: &mut AppState, entry_id: &str, kind: RunK
         .lib
         .valid_installed(&entry)
         .unwrap_or_else(|| std::path::PathBuf::from(&entry.source_exe));
-    let Some(imports) = vaultplay_core::pe_imports_file(&exe) else {
-        return false;
-    };
-    let profile_dir = state.lib.profile_dir(&entry);
-    let game_dir = exe.parent().map(|d| d.to_path_buf());
-    let missing: Vec<vaultplay_core::MissingDll> = imports
-        .dlls
-        .iter()
-        .filter_map(|dll| {
-            let package = vaultplay_core::package_for_dll(dll)?;
-            if entry
-                .dll_packages_installed
-                .iter()
-                .any(|id| id == package.id)
-                || vaultplay_core::dll_present(&profile_dir, game_dir.as_deref(), dll)
-            {
-                return None;
+    let cache_key = exe.to_string_lossy().into_owned();
+    if let Some(stamp) = exe_stamp(&exe) {
+        if let Some((len, mtime, imports)) = state.prescan_cache.get(&cache_key) {
+            if (*len, *mtime) == stamp {
+                let Some(imports) = imports.clone() else {
+                    return false;
+                };
+                let profile_dir = state.lib.profile_dir(&entry);
+                let (missing, packages) = missing_packages(&entry, &profile_dir, &exe, &imports);
+                if packages.is_empty() {
+                    return false;
+                }
+                state.dll_prescan_prompted.insert(entry_id.to_string());
+                prompt_dll_packages(
+                    ui,
+                    state,
+                    entry_id,
+                    &missing,
+                    packages,
+                    Some(kind),
+                    "before launch",
+                );
+                return true;
             }
-            Some(vaultplay_core::MissingDll {
-                dll: dll.clone(),
-                package: Some(package),
-            })
-        })
-        .collect();
-    if missing.is_empty() {
-        return false;
+        }
     }
-    let packages = vaultplay_core::packages_for_missing_arch(&missing, imports.arch)
-        .into_iter()
-        .filter(|package| {
-            !entry
-                .dll_packages_installed
-                .iter()
-                .any(|id| id == package.id)
-        })
-        .collect::<Vec<_>>();
-    if packages.is_empty() {
-        return false;
+    if !state.prescan_inflight.insert(entry_id.to_string()) {
+        return true; // already scanning; ignore repeat clicks
     }
-    state.dll_prescan_prompted.insert(entry_id.to_string());
-    prompt_dll_packages(
-        ui,
-        state,
-        entry_id,
-        &missing,
-        packages,
-        Some(kind),
-        "before launch",
-    );
+    let profile_dir = state.lib.profile_dir(&entry);
+    let entry_id_owned = entry_id.to_string();
+    std::thread::spawn(move || {
+        let stamp = exe_stamp(&exe);
+        let imports = vaultplay_core::pe_imports_file(&exe);
+        let (missing, packages) = match &imports {
+            Some(imports) => missing_packages(&entry, &profile_dir, &exe, imports),
+            None => (Vec::new(), Vec::new()),
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(move |ui, state| {
+                state.prescan_inflight.remove(&entry_id_owned);
+                if let Some((len, mtime)) = stamp {
+                    state.prescan_cache.insert(cache_key, (len, mtime, imports));
+                }
+                // The world may have moved on while scanning.
+                if state.running.is_some()
+                    || state.backup_busy
+                    || state.lib.get(&entry_id_owned).is_none()
+                {
+                    return;
+                }
+                if packages.is_empty() {
+                    start_run_inner(ui, state, &entry_id_owned, kind, None);
+                } else {
+                    state.dll_prescan_prompted.insert(entry_id_owned.clone());
+                    prompt_dll_packages(
+                        ui,
+                        state,
+                        &entry_id_owned,
+                        &missing,
+                        packages,
+                        Some(kind),
+                        "before launch",
+                    );
+                }
+            });
+        });
+    });
     true
 }
 
@@ -891,26 +974,63 @@ fn finish_run(
         return;
     }
     if was_stopped {
+        // Stopping a redist install must leave no orphan DLL state:
+        // queue/current/return are cleared and any DirectX
+        // extraction is cleaned, exactly like a failed install.
+        if kind == RunKind::Redist {
+            if let Some((package, _)) = state.dll_current.take() {
+                if package.id == "directx-jun2010" {
+                    if let Some(dir) = state
+                        .lib
+                        .get(entry_id)
+                        .map(|entry| state.lib.profile_dir(entry))
+                    {
+                        vaultplay_core::cleanup_directx_extraction(&dir);
+                    }
+                }
+                if let Some(entry) = state.lib.get_mut(entry_id) {
+                    if !entry
+                        .dll_packages_attempted
+                        .iter()
+                        .any(|id| id == package.id)
+                    {
+                        entry.dll_packages_attempted.push(package.id.to_string());
+                    }
+                }
+                let _ = state.lib.save();
+            }
+            state.dll_queue.clear();
+            state.dll_entry_id = None;
+            state.dll_return_kind = None;
+            state.dll_missing.clear();
+        }
         show_info(ui, state, "Stopped.");
         refresh_all(ui, state);
         return;
     }
 
     if kind != RunKind::Redist {
-        let log_text = state
+        // Borrow the log text; cloning up to 20k lines just to scan
+        // for missing-DLL markers is pure waste.
+        let missing = state
             .logs
             .get(entry_id)
-            .map(|log| log.text().to_string())
+            .map(|log| vaultplay_core::detect_missing_dlls(log.text()))
             .unwrap_or_default();
-        let missing = vaultplay_core::detect_missing_dlls(&log_text);
         if !missing.is_empty() {
             let entry = state.lib.get(entry_id).cloned();
+            // Architecture from the pre-scan cache only: re-reading
+            // the PE on the UI thread here would stall the window.
             let arch = entry.as_ref().and_then(|entry| {
                 let exe = state
                     .lib
                     .valid_installed(entry)
                     .unwrap_or_else(|| std::path::PathBuf::from(&entry.source_exe));
-                vaultplay_core::pe_imports_file(&exe).and_then(|imports| imports.arch)
+                state
+                    .prescan_cache
+                    .get(&exe.to_string_lossy().into_owned())
+                    .and_then(|(_, _, imports)| imports.as_ref())
+                    .and_then(|imports| imports.arch)
             });
             let packages: Vec<&'static vaultplay_core::DllPackage> =
                 vaultplay_core::packages_for_missing_arch(&missing, arch)
@@ -1384,7 +1504,36 @@ pub fn timer_tick(ui: &AppWindow, state: &mut AppState) {
 
 pub fn request_close(ui: &AppWindow, state: &mut AppState) -> bool {
     // Returns true when the window may close now.
-    if state.running.is_none() || state.close_confirmed {
+    if state.close_confirmed {
+        state.room_generation = state.room_generation.wrapping_add(1);
+        if let Some(cancel) = state.room_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(session) = state.room_session.take() {
+            session.stop();
+        }
+        return true;
+    }
+    if state.running.is_none() {
+        // In-flight async work (backup copy, removal, redist
+        // download, room, import scan, Proton install) blocks the
+        // close instead of being orphaned mid-write.
+        let blockers = util::close_blockers(util::InflightWork {
+            backup: state.backup_busy,
+            removing: state.removing_id.is_some(),
+            redist_download: state.dll_download_cancel.is_some(),
+            room_busy: state.room_busy,
+            import_scan: state.import_loading,
+            proton_install: state.proton_loading,
+        });
+        if !blockers.is_empty() {
+            show_error(
+                ui,
+                state,
+                &format!("cannot close yet: {}", blockers.join("; ")),
+            );
+            return false;
+        }
         state.room_generation = state.room_generation.wrapping_add(1);
         if let Some(cancel) = state.room_cancel.take() {
             cancel.cancel();

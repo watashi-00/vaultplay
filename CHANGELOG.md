@@ -38,6 +38,23 @@
   that are ancestors of the sandbox base (exposing every profile)
   are refused.
 
+- Harden **backup/import, async UI state and performance** (review
+  phase 3): backup parse/repair problems are surfaced as warnings,
+  a failed import rolls back everything it created, orphan covers
+  are never overwritten, symlink destinations and exporting inside
+  the library folder are refused, and copies are bounded by
+  file/byte/depth caps. Backup/import can no longer race a running
+  game or edits, reloads never discard unsaved changes, async
+  dialogs queue instead of replacing or closing each other,
+  closing accounts for in-flight work, stopping a redistributable
+  install clears its DLL state, room logs keep flowing past the
+  300-line tail, and a fully skipped import does not save. The PE
+  pre-scan runs off the UI thread with caching, covers/GPU/Proton/
+  devices are cached, icon extraction threads are bounded, and
+  full log clones are avoided. Proton downloads can no longer
+  deadlock on piped curl stderr, and the tarball/checksum asset
+  pair is selected by exact name.
+
 - Add **backup/export and restore** (Settings → Backup, per-game
   Export saves, `sandbox backup export|import`): a backup folder
   holds the library snapshot, covers and per-game saves/settings

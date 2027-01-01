@@ -33,7 +33,9 @@ pub(crate) fn open_import_preview(
         return;
     }
     let selected: HashSet<usize> = (0..candidates.len()).collect();
-    open_dialog(
+    // Async result: queue behind a dialog being edited instead of
+    // replacing it and discarding the user's input.
+    open_dialog_queued(
         ui,
         state,
         DialogState {
@@ -140,6 +142,9 @@ pub(crate) fn confirm_import(ui: &AppWindow, state: &mut AppState) {
         match state.lib.add(&candidate.exe, options) {
             Ok(entry) => {
                 if let Err(e) = vaultplay_exec::ensure_profile(&state.base, &entry.profile) {
+                    // Roll the entry back out: a skipped import must
+                    // not leave (or save) a half-added game.
+                    state.lib.entries.retain(|e| e.id != entry.id);
                     skipped.push(format!("{}: {e}", candidate.name));
                 } else {
                     added += 1;
@@ -148,7 +153,10 @@ pub(crate) fn confirm_import(ui: &AppWindow, state: &mut AppState) {
             Err(e) => skipped.push(format!("{}: {e}", candidate.name)),
         }
     }
-    persist(ui, state);
+    // Nothing added (all skipped): do not save at all.
+    if added > 0 {
+        persist(ui, state);
+    }
     close_dialog(ui, state);
     refresh_library(ui, state);
     if added > 0 {
@@ -278,6 +286,10 @@ pub(crate) fn confirm_dll_prompt(ui: &AppWindow, state: &mut AppState) {
                     }
                     Err(e) if e.contains("cancelled") => {
                         state.dll_return_kind = None;
+                        state.dll_missing.clear();
+                        state.dll_queue.clear();
+                        state.dll_entry_id = None;
+                        state.dll_current = None;
                         append_game_log(
                             ui,
                             state,
@@ -290,6 +302,10 @@ pub(crate) fn confirm_dll_prompt(ui: &AppWindow, state: &mut AppState) {
                     }
                     Err(e) => {
                         state.dll_return_kind = None;
+                        state.dll_missing.clear();
+                        state.dll_queue.clear();
+                        state.dll_entry_id = None;
+                        state.dll_current = None;
                         show_execution_error(
                             ui,
                             state,
@@ -315,6 +331,23 @@ pub fn dll_download_cancel_clicked(ui: &AppWindow, state: &mut AppState) {
 // ---------------------------------------------------------------------
 
 pub fn dialog_confirm(ui: &AppWindow, state: &mut AppState) {
+    if state.backup_busy
+        && !matches!(
+            state.dialog.kind,
+            DialogKind::Message
+                | DialogKind::About
+                | DialogKind::ProfileMenu
+                | DialogKind::None
+                | DialogKind::CloseRunning
+        )
+    {
+        show_error(
+            ui,
+            state,
+            "a backup export/import is running; wait for it to finish before editing",
+        );
+        return;
+    }
     match state.dialog.kind {
         DialogKind::Add => confirm_add(ui, state),
         DialogKind::NewProfile

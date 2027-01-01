@@ -1140,14 +1140,18 @@ fn cmd_room(args: &[String]) -> i32 {
                 snapshot.own_ipv4,
                 snapshot.host_ipv4
             );
-            let mut printed_logs = 0usize;
+            let mut printed_log_seq: Option<u64> = None;
             let mut last_state = String::new();
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 let snapshot = session.snapshot();
-                for line in snapshot.log_tail.iter().skip(printed_logs) {
+                for line in
+                    vaultplay_exec::room::room_log_new_lines(&snapshot.log_tail, printed_log_seq)
+                {
                     println!("{line}");
                 }
-                printed_logs = snapshot.log_tail.len();
+                if let Some((seq, _)) = snapshot.log_tail.last() {
+                    printed_log_seq = Some(*seq);
+                }
                 let peers: Vec<String> = snapshot
                     .peers
                     .iter()
@@ -1229,6 +1233,9 @@ fn cmd_backup(args: &[String]) -> i32 {
                         report.files,
                         report.bytes
                     );
+                    for warning in &report.warnings {
+                        eprintln!("warning: {warning}");
+                    }
                     0
                 }
                 Err(e) => die(&e.to_string()),
@@ -1243,6 +1250,9 @@ fn cmd_backup(args: &[String]) -> i32 {
                         "backup imported: {} game(s) added, {} already in the library and left untouched",
                         report.entries, report.skipped_entries
                     );
+                    for warning in &report.warnings {
+                        eprintln!("warning: {warning}");
+                    }
                     0
                 }
                 Err(e) => die(&e.to_string()),

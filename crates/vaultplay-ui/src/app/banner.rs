@@ -80,7 +80,7 @@ pub fn append_game_log(ui: &AppWindow, state: &mut AppState, entry_id: &str, lin
     let log = state.logs.entry(entry_id.to_string()).or_default();
     log.push_batch(lines);
     if state.detail_id.as_deref() == Some(entry_id) {
-        ui.set_log_text(log.text().to_string().into());
+        ui.set_log_text(log.text().into());
         ui.set_log_count(log.line_count() as i32);
         if !state.log_user_toggled {
             ui.set_log_expanded(true);
@@ -117,11 +117,30 @@ pub fn set_dialog_error(ui: &AppWindow, state: &mut AppState, message: &str) {
 /// Save the library; on failure show the error and reload from disk so
 /// memory never silently diverges from what is stored.
 pub fn persist(ui: &AppWindow, state: &mut AppState) -> bool {
+    if state.backup_busy {
+        // Editing during a backup copy would race the snapshot the
+        // worker thread opened; refuse the save (without reloading,
+        // which would discard the edit) and say why.
+        show_error(
+            ui,
+            state,
+            "a backup export/import is running; wait for it to finish before editing",
+        );
+        return false;
+    }
     match state.lib.save() {
         Ok(()) => true,
         Err(e) => {
             show_error(ui, state, &format!("could not save the library: {e}"));
-            if let Err(re) = state.lib.reload() {
+            // Never reload over unsaved edits: that would silently
+            // discard the change that just failed to save.
+            if state.lib.has_unsaved_changes() {
+                show_error(
+                    ui,
+                    state,
+                    "your change was kept in memory but is not saved yet; fix the problem and save again",
+                );
+            } else if let Err(re) = state.lib.reload() {
                 show_error(ui, state, &format!("could not reload the library: {re}"));
             }
             refresh_all(ui, state);
@@ -154,8 +173,29 @@ pub(crate) fn entry_in_profile(entry: &Entry, profile_id: &str, profile_name: &s
 /// Cover image for an entry: local cover file if it decodes, otherwise
 /// the gear placeholder. Broken covers are remembered so the cover
 /// pipeline can replace them instead of being blocked forever.
+/// Resolved local cover path, cached per entry for a few seconds:
+/// resolution stats/reads dozens of candidates, and refreshes run
+/// on every tick-driven update.
+pub fn cached_local_cover(state: &mut AppState, entry: &Entry) -> Option<PathBuf> {
+    let sig = format!(
+        "{}|{}",
+        entry.cover.as_deref().unwrap_or_default(),
+        entry.source_exe
+    );
+    if let Some((cached_sig, at, path)) = state.cover_path_cache.get(&entry.id) {
+        if *cached_sig == sig && at.elapsed() < std::time::Duration::from_secs(5) {
+            return path.clone();
+        }
+    }
+    let path = state.lib.local_cover(entry);
+    state
+        .cover_path_cache
+        .insert(entry.id.clone(), (sig, Instant::now(), path.clone()));
+    path
+}
+
 pub fn cover_image(state: &mut AppState, entry: &Entry) -> (Image, bool) {
-    if let Some(path) = state.lib.local_cover(entry) {
+    if let Some(path) = cached_local_cover(state, entry) {
         let mtime = std::fs::metadata(&path)
             .and_then(|m| m.modified())
             .ok()
@@ -207,6 +247,7 @@ pub(crate) fn load_cover_image(path: &std::path::Path) -> Result<Image, String> 
 }
 
 pub fn invalidate_cover(state: &mut AppState, entry_id: &str) {
+    state.cover_path_cache.remove(entry_id);
     let prefix = format!("{entry_id}|");
     state.cover_cache.retain(|k, _| !k.starts_with(&prefix));
     state.cover_broken.remove(entry_id);

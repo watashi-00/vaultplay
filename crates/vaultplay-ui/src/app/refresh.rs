@@ -2,6 +2,34 @@
 
 use super::*;
 
+/// GPU list, cached: sysfs probing on every detail refresh is
+/// wasted work; hardware does not change minute to minute.
+pub fn cached_gpus(state: &mut AppState) -> Vec<vaultplay_core::GpuInfo> {
+    if let Some((at, gpus)) = &state.gpu_cache {
+        if at.elapsed() < std::time::Duration::from_secs(60) {
+            return gpus.clone();
+        }
+    }
+    let gpus = vaultplay_core::detect_gpus();
+    state.gpu_cache = Some((Instant::now(), gpus.clone()));
+    gpus
+}
+
+/// Installed Proton builds, cached for the same reason (directory
+/// scans of several Steam bases per refresh). Invalidated when a
+/// Proton install/choice changes.
+pub fn cached_proton_dirs(state: &mut AppState) -> Vec<PathBuf> {
+    if let Some((at, dirs)) = &state.proton_cache {
+        if at.elapsed() < std::time::Duration::from_secs(30) {
+            return dirs.clone();
+        }
+    }
+    let home = vaultplay_exec::HostEnv::from_env().home;
+    let dirs = vaultplay_exec::discover_proton_builds(&home, Some(&state.base));
+    state.proton_cache = Some((Instant::now(), dirs.clone()));
+    dirs
+}
+
 pub fn refresh_all(ui: &AppWindow, state: &mut AppState) {
     ui.set_page(state.page);
     refresh_library(ui, state);
@@ -192,9 +220,7 @@ pub fn refresh_library(ui: &AppWindow, state: &mut AppState) {
     let cover_paths: Vec<String> = entries
         .iter()
         .map(|e| {
-            state
-                .lib
-                .local_cover(e)
+            cached_local_cover(state, e)
                 .map(|p| p.display().to_string())
                 .unwrap_or_default()
         })
@@ -253,9 +279,7 @@ pub fn refresh_my_games(state: &mut AppState) {
     let cover_paths: Vec<String> = entries
         .iter()
         .map(|e| {
-            state
-                .lib
-                .local_cover(e)
+            cached_local_cover(state, e)
                 .map(|p| p.display().to_string())
                 .unwrap_or_default()
         })
@@ -427,8 +451,9 @@ pub fn refresh_detail(ui: &AppWindow, state: &mut AppState, force_fields: bool) 
         vaultplay_core::WINDOW_CONTAINED => 2,
         _ => 0,
     });
+    let gpu_labels = vaultplay_core::gpu_dropdown_labels(&cached_gpus(state));
     state.sb_gpu_names_model.set_vec(
-        vaultplay_core::gpu_dropdown_labels(&vaultplay_core::detect_gpus())
+        gpu_labels
             .into_iter()
             .map(slint::SharedString::from)
             .collect::<Vec<_>>(),
@@ -439,8 +464,7 @@ pub fn refresh_detail(ui: &AppWindow, state: &mut AppState, force_fields: bool) 
         _ => 0,
     });
     {
-        let home = vaultplay_exec::HostEnv::from_env().home;
-        let mut dirs = vaultplay_exec::discover_proton_builds(&home, Some(&state.base));
+        let mut dirs = cached_proton_dirs(state);
         // A saved override that is no longer installed stays visible
         // and selected; launching then fails explicitly naming it,
         // instead of silently running a different Proton.
@@ -496,12 +520,28 @@ pub fn refresh_detail(ui: &AppWindow, state: &mut AppState, force_fields: bool) 
     }
     // Log is per game: only this entry's own output is shown, and the
     // user's Hide/Show choice is never overridden by a refresh.
-    let (log_text, log_count) = state
+    // Only push the (potentially 20k-line) log text into Slint when
+    // it actually changed; refreshes happen far more often.
+    let (log_sig, log_count) = state
         .logs
         .get(&entry.id)
-        .map(|l| (l.text().to_string(), l.line_count()))
+        .map(|l| {
+            (
+                format!("{}:{}:{}", entry.id, l.line_count(), l.text().len()),
+                l.line_count(),
+            )
+        })
         .unwrap_or_default();
-    ui.set_log_text(log_text.into());
+    if log_sig != state.log_shown_sig {
+        state.log_shown_sig = log_sig;
+        let empty = String::new();
+        let log_text = state
+            .logs
+            .get(&entry.id)
+            .map(|l| l.text())
+            .unwrap_or(&empty);
+        ui.set_log_text(log_text.into());
+    }
     ui.set_log_count(log_count as i32);
     ui.set_log_title(format!("Execution log — {}", entry.name).into());
 }

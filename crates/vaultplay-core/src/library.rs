@@ -560,25 +560,7 @@ impl Library {
         Ok(())
     }
 
-    /// Persist atomically under an exclusive lock. If the file changed on
-    /// disk since load (another process saved), refuse to overwrite it:
-    /// the caller must reload instead of silently losing the other write.
-    pub fn save(&mut self) -> Result<()> {
-        if let Some(reason) = &self.save_blocked {
-            return Err(Error::msg(reason.clone()));
-        }
-        self.validate_state()?;
-        ensure_dir_0700(&self.base)?;
-        let _lock = acquire_lock(&self.base.join(".library.lock"))?;
-        let file = self.file();
-        let on_disk = match read_regular_capped(&file, LIBRARY_FILE_CAP) {
-            Ok(bytes) => Some(fingerprint(&bytes)),
-            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
-        if on_disk != self.disk_fingerprint {
-            return Err(Error::msg("library changed on disk; reload required"));
-        }
+    fn serialized(&self) -> Result<Vec<u8>> {
         let mut root = self.root_extra.clone();
         root.insert(
             "schema_version".to_string(),
@@ -599,6 +581,38 @@ impl Library {
         );
         let mut bytes = serde_json::to_vec_pretty(&Value::Object(root))?;
         bytes.push(b'\n');
+        Ok(bytes)
+    }
+
+    /// True when in-memory state differs from the library.json this
+    /// instance loaded/last saved, so a reload would discard edits.
+    pub fn has_unsaved_changes(&self) -> bool {
+        match self.serialized() {
+            Ok(bytes) => Some(fingerprint(&bytes)) != self.disk_fingerprint,
+            Err(_) => true,
+        }
+    }
+
+    /// Persist atomically under an exclusive lock. If the file changed on
+    /// disk since load (another process saved), refuse to overwrite it:
+    /// the caller must reload instead of silently losing the other write.
+    pub fn save(&mut self) -> Result<()> {
+        if let Some(reason) = &self.save_blocked {
+            return Err(Error::msg(reason.clone()));
+        }
+        self.validate_state()?;
+        ensure_dir_0700(&self.base)?;
+        let _lock = acquire_lock(&self.base.join(".library.lock"))?;
+        let file = self.file();
+        let on_disk = match read_regular_capped(&file, LIBRARY_FILE_CAP) {
+            Ok(bytes) => Some(fingerprint(&bytes)),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if on_disk != self.disk_fingerprint {
+            return Err(Error::msg("library changed on disk; reload required"));
+        }
+        let bytes = self.serialized()?;
         // write_atomic treats the rename as the commit point, so an Ok
         // here means disk really holds `bytes` and the fingerprint
         // must advance with it.

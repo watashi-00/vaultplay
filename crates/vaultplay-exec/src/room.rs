@@ -322,7 +322,9 @@ fn extract_zip_entry(zip: &Path, entry: &str, dest: &Path) -> Result<()> {
         .arg(entry)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        // Not piped: stdout is drained here, stderr is not, and a
+        // chatty unzip would deadlock on a full stderr pipe.
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| ExecError::Message(format!("cannot run unzip: {e} (install unzip)")))?;
     let mut stdout = child.stdout.take().expect("piped stdout");
@@ -579,14 +581,19 @@ pub struct RoomSnapshot {
     pub transport: RoomTransport,
     pub peers: Vec<RoomPeer>,
     pub reflector_stats: String,
-    pub log_tail: Vec<String>,
+    /// Last [`LOG_CAP`] log lines, each with its monotonic sequence
+    /// number. Consumers track the last sequence they printed, so
+    /// lines keep flowing after the tail reaches the cap instead of
+    /// an index into a capped vec going stale.
+    pub log_tail: Vec<(u64, String)>,
 }
 
 struct SessionInner {
     state: RoomState,
     peers: Vec<RoomPeer>,
     reflector_stats: String,
-    logs: VecDeque<String>,
+    logs: VecDeque<(u64, String)>,
+    next_log_seq: u64,
 }
 
 pub struct RoomSession {
@@ -606,11 +613,25 @@ const LOG_CAP: usize = 300;
 
 fn push_log(inner: &Arc<Mutex<SessionInner>>, secret: &str, line: String) {
     if let Ok(mut inner) = inner.lock() {
-        inner.logs.push_back(redact_room_secret(&line, secret));
+        let seq = inner.next_log_seq;
+        inner.next_log_seq = inner.next_log_seq.wrapping_add(1);
+        inner
+            .logs
+            .push_back((seq, redact_room_secret(&line, secret)));
         while inner.logs.len() > LOG_CAP {
             inner.logs.pop_front();
         }
     }
+}
+
+/// Lines in `tail` newer than `after_seq` (the last sequence a
+/// consumer already showed). Works across the cap: evicted lines
+/// are simply absent, new lines always carry higher sequences.
+pub fn room_log_new_lines(tail: &[(u64, String)], after_seq: Option<u64>) -> Vec<String> {
+    tail.iter()
+        .filter(|(seq, _)| after_seq.is_none_or(|after| *seq > after))
+        .map(|(_, line)| line.clone())
+        .collect()
 }
 
 fn free_loopback_port() -> u16 {
@@ -997,6 +1018,7 @@ pub fn start_room(config: RoomConfig, progress: &mut dyn FnMut(&str)) -> Result<
         peers: Vec::new(),
         reflector_stats: String::new(),
         logs: VecDeque::new(),
+        next_log_seq: 0,
     }));
     let stop = Arc::new(AtomicBool::new(false));
     let secret = config.invite.network_secret.clone();
@@ -1685,5 +1707,32 @@ mod tests {
         let _ = foreign.kill();
         let _ = foreign.wait();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod log_seq_tests {
+    use super::*;
+
+    #[test]
+    fn room_log_new_lines_flow_past_cap() {
+        let inner = Arc::new(Mutex::new(SessionInner {
+            state: RoomState::Starting,
+            peers: Vec::new(),
+            reflector_stats: String::new(),
+            logs: VecDeque::new(),
+            next_log_seq: 0,
+        }));
+        for i in 0..(LOG_CAP + 50) {
+            push_log(&inner, "secret", format!("line {i}"));
+        }
+        let tail: Vec<(u64, String)> = inner.lock().unwrap().logs.iter().cloned().collect();
+        assert_eq!(tail.len(), LOG_CAP);
+        // Consumer that already saw up to seq LOG_CAP+40 still gets
+        // the newest lines even though the tail length never grows.
+        let new = room_log_new_lines(&tail, Some((LOG_CAP + 40) as u64));
+        assert_eq!(new.len(), 9);
+        assert_eq!(new.last().unwrap(), &format!("line {}", LOG_CAP + 49));
+        assert_eq!(room_log_new_lines(&tail, None).len(), LOG_CAP);
     }
 }

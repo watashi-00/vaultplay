@@ -201,7 +201,7 @@ pub struct AppState {
     pub room_cancel: Option<vaultplay_exec::room::RoomCancelToken>,
     pub room_status: String,
     pub room_last_state: String,
-    pub room_log_lines: usize,
+    pub room_log_seq: Option<u64>,
     /// Kept alive so Linux selection ownership keeps serving the
     /// copied invite until another app takes the clipboard.
     pub clipboard: Option<arboard::Clipboard>,
@@ -252,6 +252,24 @@ pub struct AppState {
     pub proton_loading: bool,
     pub proton_status: String,
     pub import_loading: bool,
+    /// Backup export/import in flight (picker + copy). While set,
+    /// starting a game, editing the library and closing are blocked
+    /// so the async copy cannot race a running game or edits, and
+    /// its completion reload cannot discard changes.
+    pub backup_busy: bool,
+    /// PE pre-scan in flight per entry, and its result cache keyed
+    /// by executable path (validated by length + mtime).
+    pub prescan_inflight: HashSet<String>,
+    pub prescan_cache: HashMap<String, (u64, u128, Option<vaultplay_core::PeImports>)>,
+    pub icon_inflight: usize,
+    pub gpu_cache: Option<(Instant, Vec<vaultplay_core::GpuInfo>)>,
+    pub proton_cache: Option<(Instant, Vec<PathBuf>)>,
+    pub devices_detected_at: Option<Instant>,
+    /// Resolved local cover path per entry id, with the signature it
+    /// was resolved for and when; revalidated after a short TTL so
+    /// refreshes do not stat/read dozens of candidates per entry.
+    pub cover_path_cache: HashMap<String, (String, Instant, Option<PathBuf>)>,
+    pub log_shown_sig: String,
     pub dll_queue: VecDeque<(&'static DllPackage, usize)>,
     pub dll_entry_id: Option<String>,
     pub dll_missing: Vec<String>,
@@ -332,7 +350,7 @@ impl AppState {
             room_cancel: None,
             room_status: String::new(),
             room_last_state: String::new(),
-            room_log_lines: 0,
+            room_log_seq: None,
             clipboard: None,
             invite_copied_at: None,
             mp_popup_open: false,
@@ -374,6 +392,15 @@ impl AppState {
             proton_loading: false,
             proton_status: String::new(),
             import_loading: false,
+            backup_busy: false,
+            prescan_inflight: HashSet::new(),
+            prescan_cache: HashMap::new(),
+            icon_inflight: 0,
+            gpu_cache: None,
+            proton_cache: None,
+            devices_detected_at: None,
+            cover_path_cache: HashMap::new(),
+            log_shown_sig: String::new(),
             dll_queue: VecDeque::new(),
             dll_entry_id: None,
             dll_missing: Vec::new(),

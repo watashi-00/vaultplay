@@ -159,7 +159,7 @@ pub(crate) fn download_https(url: &str, dest: &Path, max_bytes: u64) -> Result<(
     }
     let status = Command::new("curl")
         .args([
-            "-fL",
+            "-fsSL",
             "--proto",
             "=https",
             "--proto-redir",
@@ -174,7 +174,10 @@ pub(crate) fn download_https(url: &str, dest: &Path, max_bytes: u64) -> Result<(
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        // Never piped: nobody drains it while status() waits, and
+        // curl's progress meter would fill the pipe and deadlock
+        // the download. -sS keeps real errors on our stderr.
+        .stderr(Stdio::null())
         .status()
         .map_err(|e| ExecError::Message(format!("cannot run curl for Proton download: {e}")))?;
     if !status.success() {
@@ -236,33 +239,30 @@ pub fn install_managed_proton(base: &Path, progress: &mut dyn FnMut(&str)) -> Re
             .get("assets")
             .and_then(|v| v.as_array())
             .ok_or_else(|| ExecError::Message("Proton release has no assets".to_string()))?;
-        let asset = |suffix: &str| {
-            assets.iter().find_map(|a| {
-                let name = a.get("name")?.as_str()?;
-                let url = a.get("browser_download_url")?.as_str()?;
-                (name.starts_with("UMU-Proton-") && name.ends_with(suffix))
-                    .then(|| (name.to_string(), url.to_string()))
-            })
-        };
-        let (tar_name, tar_url) = asset(".tar.gz").ok_or_else(|| {
-            ExecError::Message("Proton release has no UMU-Proton tarball".to_string())
-        })?;
-        let (_, sum_url) = asset(".sha512sum").ok_or_else(|| {
-            ExecError::Message(
-                "Proton release has no SHA-512 checksum; refusing unverified download".to_string(),
-            )
-        })?;
+        let (tar_name, tar_url, sum_url) = select_proton_assets(assets)?;
         progress(&format!("Downloading {tar_name}…"));
         let tar_path = work.join(&tar_name);
         download_https(&tar_url, &tar_path, 2 * 1024 * 1024 * 1024)?;
         let sum_path = work.join("checksum.sha512sum");
         download_https(&sum_url, &sum_path, 64 * 1024)?;
-        let expected = fs::read_to_string(&sum_path)
-            .unwrap_or_default()
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+        let sum_text = fs::read_to_string(&sum_path).unwrap_or_default();
+        let mut sum_fields = sum_text.split_whitespace();
+        let expected = sum_fields.next().unwrap_or_default().to_ascii_lowercase();
+        // sha512sum format: "<hash>  <filename>". When a filename is
+        // present it must name the tarball we downloaded, so a
+        // checksum for a different build can never verify this one.
+        if let Some(named) = sum_fields.next() {
+            let named = named.trim_start_matches('*');
+            let named_base = Path::new(named)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if named_base != tar_name {
+                return err(format!(
+                    "Proton checksum names {named_base}, not {tar_name}; refusing install"
+                ));
+            }
+        }
         if expected.len() != 128 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
             return err("Proton release checksum is malformed; refusing install");
         }
@@ -370,4 +370,87 @@ pub fn install_managed_proton(base: &Path, progress: &mut dyn FnMut(&str)) -> Re
     })();
     let _ = fs::remove_dir_all(&work);
     result
+}
+
+/// Pick the UMU-Proton tarball and *its* checksum asset as a pair:
+/// the checksum asset must be named `<tarball>.sha512sum`, never an
+/// independently chosen first `.sha512sum` (a release carrying
+/// several builds would otherwise verify one build against
+/// another's hash, or fail spuriously). The tarball name must be a
+/// single safe path component, since it becomes a local filename.
+pub(crate) fn select_proton_assets(
+    assets: &[serde_json::Value],
+) -> Result<(String, String, String)> {
+    let named = |asset: &serde_json::Value| -> Option<(String, String)> {
+        Some((
+            asset.get("name")?.as_str()?.to_string(),
+            asset.get("browser_download_url")?.as_str()?.to_string(),
+        ))
+    };
+    let (tar_name, tar_url) = assets
+        .iter()
+        .filter_map(named)
+        .find(|(name, _)| {
+            name.starts_with("UMU-Proton-")
+                && name.ends_with(".tar.gz")
+                && Path::new(name)
+                    .file_name()
+                    .is_some_and(|f| f == name.as_str())
+                && !name.contains(['/', '\\'])
+        })
+        .ok_or_else(|| {
+            ExecError::Message("Proton release has no UMU-Proton tarball".to_string())
+        })?;
+    let sum_name = format!("{tar_name}.sha512sum");
+    let (_, sum_url) = assets
+        .iter()
+        .filter_map(named)
+        .find(|(name, _)| name == &sum_name)
+        .ok_or_else(|| {
+            ExecError::Message(format!(
+                "Proton release has no SHA-512 checksum for {tar_name}; refusing unverified download"
+            ))
+        })?;
+    Ok((tar_name, tar_url, sum_url))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asset(name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "browser_download_url": format!("https://example.invalid/{name}"),
+        })
+    }
+
+    #[test]
+    fn proton_asset_and_checksum_stay_paired() {
+        // Checksum of another build listed first must not be picked.
+        let assets = vec![
+            asset("UMU-Proton-9.0-arm64.tar.gz.sha512sum"),
+            asset("UMU-Proton-9.0-x86_64.tar.gz"),
+            asset("UMU-Proton-9.0-x86_64.tar.gz.sha512sum"),
+            asset("UMU-Proton-9.0-arm64.tar.gz"),
+        ];
+        let (tar, _tar_url, sum_url) = select_proton_assets(&assets).unwrap();
+        assert_eq!(tar, "UMU-Proton-9.0-x86_64.tar.gz");
+        assert!(sum_url.ends_with("UMU-Proton-9.0-x86_64.tar.gz.sha512sum"));
+
+        // Tarball without its own checksum: refuse, even though a
+        // different build's checksum exists.
+        let assets = vec![
+            asset("UMU-Proton-9.0-x86_64.tar.gz"),
+            asset("UMU-Proton-9.0-arm64.tar.gz.sha512sum"),
+        ];
+        assert!(select_proton_assets(&assets).is_err());
+
+        // Traversal in the asset name is never a local filename.
+        let assets = vec![
+            asset("UMU-Proton-../../evil.tar.gz"),
+            asset("UMU-Proton-../../evil.tar.gz.sha512sum"),
+        ];
+        assert!(select_proton_assets(&assets).is_err());
+    }
 }

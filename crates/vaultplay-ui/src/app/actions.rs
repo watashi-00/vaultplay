@@ -425,7 +425,9 @@ pub fn apply_installed(ui: &AppWindow, state: &mut AppState, entry_id: &str, ins
                 entry_id,
                 &format!("could not save the executable: {e}"),
             );
-            let _ = state.lib.reload();
+            if !state.lib.has_unsaved_changes() {
+                let _ = state.lib.reload();
+            }
             refresh_all(ui, state);
         }
     }
@@ -456,9 +458,13 @@ pub fn browse_exe(_ui: &AppWindow, state: &mut AppState) {
         if let Some(path) = picked {
             let _ = slint::invoke_from_event_loop(move || {
                 with_app(move |ui, state| {
-                    let was_chooser = state.dialog.kind == DialogKind::Chooser;
                     apply_installed(ui, state, &entry_id, path);
-                    if was_chooser {
+                    // Close only the chooser this picker belonged
+                    // to, never a dialog opened in the meantime.
+                    if util::async_may_close_dialog(
+                        state.dialog.kind.as_i32(),
+                        DialogKind::Chooser.as_i32(),
+                    ) {
                         close_dialog(ui, state);
                     }
                 });
@@ -629,7 +635,9 @@ pub(crate) fn confirm_remove(ui: &AppWindow, state: &mut AppState) {
                                 "isolated profile deleted, but the library entry could not be removed: {e}"
                             ),
                         );
-                            let _ = state.lib.reload();
+                            if !state.lib.has_unsaved_changes() {
+                                let _ = state.lib.reload();
+                            }
                             refresh_all(ui, state);
                         }
                     },
@@ -708,6 +716,10 @@ pub fn export_game_backup_clicked(ui: &AppWindow, state: &mut AppState) {
 }
 
 fn export_backup_flow(ui: &AppWindow, state: &mut AppState, only: Option<String>) {
+    if state.backup_busy {
+        show_error(ui, state, "a backup export/import is already running");
+        return;
+    }
     if state.running.is_some() {
         show_error(
             ui,
@@ -719,43 +731,55 @@ fn export_backup_flow(ui: &AppWindow, state: &mut AppState, only: Option<String>
     if !persist(ui, state) {
         return;
     }
+    state.backup_busy = true;
+    show_info(ui, state, "Preparing backup…");
     let base = state.base.clone();
     std::thread::spawn(move || {
         let picked = rfd::FileDialog::new()
             .set_title("Choose where to create the backup folder")
             .pick_folder();
-        let Some(folder) = picked else {
-            return;
-        };
-        let name = match &only {
-            Some(id) => format!("vaultplay-{id}-backup-{}", backup_stamp()),
-            None => format!("vaultplay-backup-{}", backup_stamp()),
-        };
-        let dest = folder.join(name);
-        let result = Library::open(base)
-            .and_then(|lib| lib.export_backup(&dest, only.as_deref()))
-            .map_err(|e| format!("{e}"));
+        let result = picked.map(|folder| {
+            let name = match &only {
+                Some(id) => format!("vaultplay-{id}-backup-{}", backup_stamp()),
+                None => format!("vaultplay-backup-{}", backup_stamp()),
+            };
+            let dest = folder.join(name);
+            Library::open(base)
+                .and_then(|lib| lib.export_backup(&dest, only.as_deref()))
+                .map_err(|e| format!("{e}"))
+        });
         let _ = slint::invoke_from_event_loop(move || {
             with_app(move |ui, state| {
+                state.backup_busy = false;
                 match result {
-                Ok(report) => show_info(
-                    ui,
-                    state,
-                    &format!(
-                        "Backup exported to {} ({} game(s), {} file(s)). The installed game itself is not copied; it reinstalls from its source.",
-                        report.path.display(),
-                        report.entries,
-                        report.files
-                    ),
-                ),
-                Err(e) => show_error(ui, state, &format!("could not export backup: {e}")),
-            }
+                    Some(Ok(report)) => {
+                        show_info(
+                            ui,
+                            state,
+                            &format!(
+                                "Backup exported to {} ({} game(s), {} file(s)). The installed game itself is not copied; it reinstalls from its source.",
+                                report.path.display(),
+                                report.entries,
+                                report.files
+                            ),
+                        );
+                        for warning in &report.warnings {
+                            show_error(ui, state, &format!("backup warning: {warning}"));
+                        }
+                    }
+                    Some(Err(e)) => show_error(ui, state, &format!("could not export backup: {e}")),
+                    None => {}
+                }
             });
         });
     });
 }
 
 pub fn import_backup_clicked(ui: &AppWindow, state: &mut AppState) {
+    if state.backup_busy {
+        show_error(ui, state, "a backup export/import is already running");
+        return;
+    }
     if state.running.is_some() {
         show_error(ui, state, "stop the running game before importing a backup");
         return;
@@ -763,32 +787,57 @@ pub fn import_backup_clicked(ui: &AppWindow, state: &mut AppState) {
     if !persist(ui, state) {
         return;
     }
+    state.backup_busy = true;
+    show_info(ui, state, "Preparing backup import…");
     let base = state.base.clone();
     std::thread::spawn(move || {
         let picked = rfd::FileDialog::new()
             .set_title("Choose a VaultPlay backup folder")
             .pick_folder();
-        let Some(folder) = picked else {
-            return;
-        };
-        let result = Library::open(base)
-            .and_then(|mut lib| lib.import_backup(&folder))
-            .map_err(|e| format!("{e}"));
+        let result = picked.map(|folder| {
+            Library::open(base)
+                .and_then(|mut lib| lib.import_backup(&folder))
+                .map_err(|e| format!("{e}"))
+        });
         let _ = slint::invoke_from_event_loop(move || {
-            with_app(move |ui, state| match result {
-                Ok(report) => {
-                    let _ = state.lib.reload();
-                    refresh_all(ui, state);
-                    show_info(
-                        ui,
-                        state,
-                        &format!(
-                            "Backup imported: {} game(s) added, {} already in the library and left untouched.",
-                            report.entries, report.skipped_entries
-                        ),
-                    );
+            with_app(move |ui, state| {
+                state.backup_busy = false;
+                match result {
+                    Some(Ok(report)) => {
+                        // Reload only when it cannot discard edits;
+                        // backup_busy already blocked editing, so
+                        // this is the belt-and-braces check.
+                        if state.lib.has_unsaved_changes() {
+                            show_error(
+                                ui,
+                                state,
+                                "backup imported, but unsaved changes were kept instead of reloading; save and reopen to see the imported games",
+                            );
+                        } else if let Err(e) = state.lib.reload() {
+                            show_error(
+                                ui,
+                                state,
+                                &format!(
+                                    "backup imported, but the library could not be reloaded: {e}"
+                                ),
+                            );
+                        }
+                        refresh_all(ui, state);
+                        show_info(
+                            ui,
+                            state,
+                            &format!(
+                                "Backup imported: {} game(s) added, {} already in the library and left untouched.",
+                                report.entries, report.skipped_entries
+                            ),
+                        );
+                        for warning in &report.warnings {
+                            show_error(ui, state, &format!("backup warning: {warning}"));
+                        }
+                    }
+                    Some(Err(e)) => show_error(ui, state, &format!("could not import backup: {e}")),
+                    None => {}
                 }
-                Err(e) => show_error(ui, state, &format!("could not import backup: {e}")),
             });
         });
     });
