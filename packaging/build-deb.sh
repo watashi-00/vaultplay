@@ -13,6 +13,8 @@ mkdir -p "$ROOT/DEBIAN" "$ROOT/usr/bin" \
 install -Dm755 target/release/vaultplay "$ROOT/usr/bin/vaultplay"
 install -Dm755 target/release/sandbox "$ROOT/usr/bin/sandbox"
 install -Dm755 target/release/vaultplay-room-helper "$ROOT/usr/bin/vaultplay-room-helper"
+install -Dm644 packaging/org.vaultplay.room-helper.policy \
+  "$ROOT/usr/share/polkit-1/actions/org.vaultplay.room-helper.policy"
 install -Dm644 packaging/vaultplay.desktop \
   "$ROOT/usr/share/applications/vaultplay.desktop"
 install -Dm644 packaging/vaultplay.svg \

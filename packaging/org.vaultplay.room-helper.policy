@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>VaultPlay</vendor>
+  <vendor_url>https://github.com/watashi-00/vaultplay</vendor_url>
+  <action id="org.vaultplay.room-helper.grant">
+    <description>Grant network capabilities to the VaultPlay room sidecars</description>
+    <message>Authentication is required to grant CAP_NET_ADMIN to easytier-core and CAP_NET_RAW to the VaultPlay room helper</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/vaultplay-room-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">grant</annotate>
+  </action>
+</policyconfig>

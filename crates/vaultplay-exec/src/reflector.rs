@@ -788,46 +788,180 @@ fn bind_capture_loop(shared: &Arc<Shared>, control: &Arc<UdpSocket>, port: u16) 
     }
 }
 
+/// Open a grant target without following symlinks and validate the
+/// opened file itself (fstat), so the file that was checked is the
+/// file that later receives the capability through the same fd.
+/// There is no check-then-set window for a symlink swap.
+fn open_grant_target(path: &std::path::Path, uid: u32) -> Result<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    if !path.is_absolute() {
+        return err(format!("grant path must be absolute: {}", path.display()));
+    }
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| crate::ExecError::Message("path contains NUL".to_string()))?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return err(format!(
+            "cannot open grant target {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file
+        .metadata()
+        .map_err(|e| crate::ExecError::Message(format!("{}: {e}", path.display())))?;
+    if !meta.is_file() {
+        return err(format!(
+            "grant target is not a regular file: {}",
+            path.display()
+        ));
+    }
+    // The invoking user's own provisioned binary, or a root-owned
+    // package binary. A root-owned target must not be writable by
+    // group/other, or the capability would be handed to whoever can
+    // replace its contents.
+    if meta.uid() == uid {
+        // User-owned: the designed case for the provisioned
+        // easytier-core.
+    } else if meta.uid() == 0 {
+        if meta.mode() & 0o022 != 0 {
+            return err(format!(
+                "grant target {} is root-owned but group/other-writable",
+                path.display()
+            ));
+        }
+    } else {
+        return err(format!(
+            "grant target {} is owned by uid {}, not the invoking user or root",
+            path.display(),
+            meta.uid()
+        ));
+    }
+    if meta.mode() & 0o111 == 0 {
+        return err(format!("grant target {} is not executable", path.display()));
+    }
+    Ok(file)
+}
+
+/// Is this helper binary safe to run as root through pkexec and to
+/// carry a file capability? It must be root-owned, not
+/// group/other-writable, and live in a root-owned directory that is
+/// not group/other-writable, so an unprivileged process cannot
+/// replace the binary (or swap it through its directory) between
+/// the polkit prompt and execution. A helper in `~/.local/bin`
+/// fails this on purpose: pkexec must never execute a
+/// user-writable binary as root.
+pub fn helper_is_privileged(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(canonical) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    let Ok(meta) = std::fs::metadata(&canonical) else {
+        return false;
+    };
+    if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+        return false;
+    }
+    let Some(parent) = canonical.parent() else {
+        return false;
+    };
+    match std::fs::metadata(parent) {
+        Ok(dir) => dir.uid() == 0 && dir.mode() & 0o022 == 0,
+        Err(_) => false,
+    }
+}
+
 /// Grant-mode entry for the helper binary (run through pkexec as
 /// root): set exactly one file capability on each of the two
-/// binaries, after validating they belong to the invoking user.
-/// This is the whole privilege surface of room mode: easytier-core
-/// gets CAP_NET_ADMIN (create the TUN), the reflector helper gets
-/// CAP_NET_RAW (capture broadcast, spoof reinject source). The
-/// game and the VaultPlay UI never get capabilities.
+/// binaries. This is the whole privilege surface of room mode:
+/// easytier-core gets CAP_NET_ADMIN (create the TUN), the reflector
+/// helper gets CAP_NET_RAW (capture broadcast, spoof reinject
+/// source). The game and the VaultPlay UI never get capabilities.
+///
+/// Hardening, because this runs as root on paths named by an
+/// unprivileged caller:
+/// - The helper itself must be root-owned and not replaceable by
+///   the invoking user (`helper_is_privileged` on `/proc/self/exe`);
+///   pkexec executing a user-writable binary would be a root code
+///   execution hole behind a plausible-looking prompt.
+/// - The helper target must be this very executable (same device
+///   and inode), and the EasyTier target must be named
+///   `easytier-core`; no arbitrary paths.
+/// - Both targets are opened with `O_NOFOLLOW` and validated with
+///   `fstat` on the open fd before anything is granted, and the
+///   capability is set with `fsetxattr` on that fd, so there is no
+///   symlink-swap window between check and set and no partial
+///   grant when validation fails. If the second set fails, the
+///   first is rolled back.
 pub fn grant_capabilities(easytier_core: &std::path::Path, helper: &std::path::Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd;
     if unsafe { libc::geteuid() } != 0 {
         return err("grant must run as root through pkexec");
     }
     let uid: u32 = std::env::var("PKEXEC_UID")
         .ok()
         .and_then(|v| v.parse().ok())
+        .filter(|uid| *uid != 0)
         .ok_or_else(|| crate::ExecError::Message("PKEXEC_UID missing".to_string()))?;
-    for (path, cap, name) in [
-        (easytier_core, libc::CAP_NET_ADMIN, "CAP_NET_ADMIN"),
-        (helper, libc::CAP_NET_RAW, "CAP_NET_RAW"),
-    ] {
-        if !path.is_absolute() {
-            return err(format!("grant path must be absolute: {}", path.display()));
-        }
-        let meta = std::fs::symlink_metadata(path)
-            .map_err(|e| crate::ExecError::Message(format!("{}: {e}", path.display())))?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return err(format!(
-                "grant target is not a regular file: {}",
-                path.display()
-            ));
-        }
-        if meta.uid() != uid {
-            return err(format!(
-                "grant target {} is not owned by the invoking user",
-                path.display()
-            ));
-        }
-        set_file_capability(path, cap)?;
-        println!("granted {name} to {}", path.display());
+    let self_exe = std::fs::canonicalize("/proc/self/exe")
+        .map_err(|e| crate::ExecError::Message(format!("cannot resolve own executable: {e}")))?;
+    if !helper_is_privileged(&self_exe) {
+        return err(format!(
+            "refusing to run grant from {}: the privileged helper must be \
+             root-owned and not user-writable (install it to /usr/bin or \
+             /usr/local/libexec/vaultplay, or grant manually with setcap)",
+            self_exe.display()
+        ));
     }
+    if easytier_core
+        .file_name()
+        .map(|n| n != "easytier-core")
+        .unwrap_or(true)
+    {
+        return err(format!(
+            "grant target {} is not named easytier-core",
+            easytier_core.display()
+        ));
+    }
+    // Validate everything before granting anything.
+    let core_file = open_grant_target(easytier_core, uid)?;
+    let helper_file = open_grant_target(helper, uid)?;
+    let self_meta = std::fs::metadata(&self_exe)
+        .map_err(|e| crate::ExecError::Message(format!("{}: {e}", self_exe.display())))?;
+    let helper_meta = helper_file
+        .metadata()
+        .map_err(|e| crate::ExecError::Message(format!("{}: {e}", helper.display())))?;
+    if helper_meta.dev() != self_meta.dev() || helper_meta.ino() != self_meta.ino() {
+        return err(format!(
+            "grant helper target {} is not this executable ({})",
+            helper.display(),
+            self_exe.display()
+        ));
+    }
+    set_file_capability_fd(helper_file.as_raw_fd(), libc::CAP_NET_RAW).map_err(|e| {
+        crate::ExecError::Message(format!(
+            "cannot grant CAP_NET_RAW to {}: {e}",
+            helper.display()
+        ))
+    })?;
+    if let Err(e) = set_file_capability_fd(core_file.as_raw_fd(), libc::CAP_NET_ADMIN) {
+        // Roll back so a failed grant never leaves half of it behind.
+        remove_file_capability_fd(helper_file.as_raw_fd());
+        return err(format!(
+            "cannot grant CAP_NET_ADMIN to {}: {e}",
+            easytier_core.display()
+        ));
+    }
+    println!("granted CAP_NET_RAW to {}", helper.display());
+    println!("granted CAP_NET_ADMIN to {}", easytier_core.display());
     Ok(())
 }
 
@@ -844,15 +978,12 @@ fn capability_xattr(cap: i32) -> [u8; 20] {
     data
 }
 
-fn set_file_capability(path: &std::path::Path, cap: i32) -> Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| crate::ExecError::Message("path contains NUL".to_string()))?;
+fn set_file_capability_fd(fd: RawFd, cap: i32) -> std::io::Result<()> {
     let name = std::ffi::CString::new("security.capability").expect("static");
     let data = capability_xattr(cap);
     let rc = unsafe {
-        libc::setxattr(
-            c_path.as_ptr(),
+        libc::fsetxattr(
+            fd,
             name.as_ptr(),
             data.as_ptr() as *const libc::c_void,
             data.len(),
@@ -860,13 +991,14 @@ fn set_file_capability(path: &std::path::Path, cap: i32) -> Result<()> {
         )
     };
     if rc != 0 {
-        return err(format!(
-            "cannot set capability on {}: {}",
-            path.display(),
-            std::io::Error::last_os_error()
-        ));
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+fn remove_file_capability_fd(fd: RawFd) {
+    let name = std::ffi::CString::new("security.capability").expect("static");
+    unsafe { libc::fremovexattr(fd, name.as_ptr()) };
 }
 
 /// Does this file carry the given file capability? Used for
@@ -935,6 +1067,43 @@ mod tests {
         assert_eq!(parsed.src.port(), 51000);
         assert!(parse_udp_frame(b"junk").is_none());
         assert!(parse_udp_frame(&frame[..20]).is_none());
+    }
+
+    #[test]
+    fn grant_target_rejects_symlink_and_wrong_owner() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("vaultplay-grant-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("easytier-core");
+        std::fs::write(&target, b"bin").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let uid = std::fs::metadata(&target).unwrap().uid();
+        assert!(open_grant_target(&target, uid).is_ok());
+        // Wrong invoking uid and not root-owned: refused.
+        if uid != 0 {
+            assert!(open_grant_target(&target, uid + 4242).is_err());
+        }
+        // Symlink to a valid file: O_NOFOLLOW refuses it.
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(open_grant_target(&link, uid).is_err());
+        // Relative path: refused.
+        assert!(open_grant_target(std::path::Path::new("easytier-core"), uid).is_err());
+        // Non-executable: refused.
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(open_grant_target(&target, uid).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_writable_helper_is_not_privileged() {
+        // The test binary itself lives in a user-writable tree.
+        let exe = std::env::current_exe().unwrap();
+        assert!(!helper_is_privileged(&exe));
+        assert!(!helper_is_privileged(std::path::Path::new(
+            "/nonexistent/helper"
+        )));
     }
 
     #[test]

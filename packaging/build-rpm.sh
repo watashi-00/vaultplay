@@ -20,11 +20,13 @@ Each game runs in its own bubblewrap namespace and cgroup scope,
 network off and real home invisible by default.
 %install
 mkdir -p %{buildroot}%{_bindir} %{buildroot}%{_datadir}/applications \\
+  %{buildroot}%{_datadir}/polkit-1/actions \\
   %{buildroot}%{_datadir}/icons/hicolor/scalable/apps \\
   %{buildroot}%{_docdir}/vaultplay
 install -m755 $PWD/target/release/vaultplay %{buildroot}%{_bindir}/
 install -m755 $PWD/target/release/sandbox %{buildroot}%{_bindir}/
 install -m755 $PWD/target/release/vaultplay-room-helper %{buildroot}%{_bindir}/
+install -m644 $PWD/packaging/org.vaultplay.room-helper.policy %{buildroot}%{_datadir}/polkit-1/actions/
 install -m644 $PWD/packaging/vaultplay.desktop %{buildroot}%{_datadir}/applications/
 install -m644 $PWD/packaging/vaultplay.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/
 install -m644 $PWD/LICENSE $PWD/README.md %{buildroot}%{_docdir}/vaultplay/
@@ -32,6 +34,7 @@ install -m644 $PWD/LICENSE $PWD/README.md %{buildroot}%{_docdir}/vaultplay/
 %{_bindir}/vaultplay
 %{_bindir}/sandbox
 %{_bindir}/vaultplay-room-helper
+%{_datadir}/polkit-1/actions/org.vaultplay.room-helper.policy
 %{_datadir}/applications/vaultplay.desktop
 %{_datadir}/icons/hicolor/scalable/apps/vaultplay.svg
 %{_docdir}/vaultplay/

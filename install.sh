@@ -17,4 +17,35 @@ install -Dm644 packaging/vaultplay.desktop \
 install -Dm644 packaging/vaultplay.svg \
   ~/.local/share/icons/hicolor/scalable/apps/vaultplay.svg
 echo "installed: ~/.local/bin/vaultplay ~/.local/bin/sandbox ~/.local/bin/vaultplay-room-helper"
+
+# The room privilege grant runs vaultplay-room-helper as root
+# through pkexec, which must never execute a user-writable binary.
+# Offer a root-owned libexec copy for that one step; everything
+# else stays in ~/.local/bin. Skip with VAULTPLAY_NO_SUDO_HELPER=1.
+HELPER_DEST=/usr/local/libexec/vaultplay/vaultplay-room-helper
+if [ "${VAULTPLAY_NO_SUDO_HELPER:-}" = "1" ]; then
+  echo "skipping root-owned helper install (VAULTPLAY_NO_SUDO_HELPER=1);"
+  echo "the room grant will print a manual setcap command instead"
+elif [ -t 0 ] && command -v sudo >/dev/null 2>&1; then
+  printf 'Install the room helper root-owned at %s for the polkit grant? [Y/n] ' "$HELPER_DEST"
+  read -r answer
+  case "$answer" in
+    n|N|no|No|NO)
+      echo "skipped; the room grant will print a manual setcap command instead"
+      if [ -e "$HELPER_DEST" ]; then
+        echo "warning: an older root-owned helper remains at $HELPER_DEST and"
+        echo "will be preferred over ~/.local/bin; remove it if it is stale"
+      fi
+      ;;
+    *)
+      sudo install -Dm755 -o root -g root \
+        target/release/vaultplay-room-helper "$HELPER_DEST"
+      echo "installed root-owned helper: $HELPER_DEST"
+      ;;
+  esac
+else
+  echo "non-interactive install: skipping root-owned helper at $HELPER_DEST;"
+  echo "run: sudo install -Dm755 target/release/vaultplay-room-helper $HELPER_DEST"
+  echo "or the room grant will print a manual setcap command instead"
+fi
 echo "check prerequisites: sandbox doctor"

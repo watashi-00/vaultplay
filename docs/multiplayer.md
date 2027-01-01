@@ -91,8 +91,15 @@ Privilege is one-time and minimal. Creating the TUN needs
 `CAP_NET_ADMIN` and AF_PACKET capture needs `CAP_NET_RAW`; the
 **Grant permission** button (or `sandbox room grant`) runs one
 polkit prompt that sets exactly those file capabilities on the
-managed `easytier-core` and on `vaultplay-room-helper`, after
-validating both belong to the invoking user. Everything then runs
+managed `easytier-core` and on `vaultplay-room-helper`. The grant
+only runs from a root-owned helper (the `/usr/bin` copy from a
+package, or the `/usr/local/libexec/vaultplay` copy `install.sh`
+offers): pkexec never executes a user-writable binary as root.
+Inside the grant, both targets are opened with `O_NOFOLLOW`,
+validated on the open file descriptor, and granted with
+`fsetxattr` on that descriptor, so a symlink swap between check
+and set cannot redirect a capability; the helper target must be
+the grant executable itself. Everything then runs
 as the user; the game and the VaultPlay UI never get
 capabilities, and stopping the room needs no privilege. Manual
 equivalent:

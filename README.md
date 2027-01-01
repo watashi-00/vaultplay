@@ -226,8 +226,8 @@ The isolation integration tests use a throwaway home/profile and skip
 with a named reason when the host has no systemd user bus or bubblewrap.
 Visual fixture: `tests/visual/make-fixture.py <dir> [count]` seeds a
 deterministic library; baselines live in `tests/visual/baseline/`.
-Design and audit history: `docs/rust-rewrite-spec.md`,
-`docs/quality-audit-2026-12-31.md`, `docs/audit-disposition.md`.
+Room mode design: `docs/multiplayer.md`,
+`docs/remote-multiplayer.md`, `docs/windows.md`.
 
 ## License
 

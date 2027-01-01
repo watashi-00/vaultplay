@@ -30,7 +30,7 @@ use vaultplay_core::{
     ROOM_GUEST_MAX, ROOM_GUEST_MIN, ROOM_HOST_IP,
 };
 
-use crate::reflector::has_file_capability;
+use crate::reflector::{has_file_capability, helper_is_privileged};
 use crate::{err, ExecError, Result};
 
 /// Pinned official EasyTier release. Bump deliberately: update the
@@ -123,14 +123,24 @@ pub fn find_easytier(base: &Path) -> Option<EasytierBinaries> {
     None
 }
 
-/// Locate the reflector helper: `$VAULTPLAY_ROOM_HELPER`, next to
-/// the running binary (install layout and cargo target dir), then
-/// `PATH`.
+/// Locate the reflector helper: `$VAULTPLAY_ROOM_HELPER`, a
+/// root-owned libexec install (the only layout the polkit grant
+/// will run as root), next to the running binary (install layout
+/// and cargo target dir), then `PATH`.
 pub fn find_room_helper() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("VAULTPLAY_ROOM_HELPER") {
         let path = PathBuf::from(path);
         if executable(&path) {
             return Some(path);
+        }
+    }
+    for candidate in [
+        "/usr/local/libexec/vaultplay/vaultplay-room-helper",
+        "/usr/libexec/vaultplay/vaultplay-room-helper",
+    ] {
+        let candidate = PathBuf::from(candidate);
+        if executable(&candidate) && helper_is_privileged(&candidate) {
+            return Some(candidate);
         }
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -339,6 +349,18 @@ pub fn grant_room_capabilities(base: &Path) -> Result<()> {
         easytier.core.display(),
         helper.display()
     );
+    if !helper_is_privileged(&helper) {
+        // pkexec must never execute a user-writable binary as root:
+        // any process of this user could replace it behind a
+        // plausible-looking polkit prompt. Package installs put the
+        // helper in /usr/bin (root-owned) and install.sh offers a
+        // root-owned libexec copy; anything else grants manually.
+        return err(format!(
+            "the room helper at {} is not root-owned, so it cannot be run              through pkexec safely; reinstall from a package or install the              helper root-owned (sudo install -Dm755 {}              /usr/local/libexec/vaultplay/vaultplay-room-helper), or grant              manually: {manual}",
+            helper.display(),
+            helper.display()
+        ));
+    }
     let status = Command::new("pkexec")
         .arg(&helper)
         .arg("grant")

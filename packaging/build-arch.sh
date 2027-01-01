@@ -15,6 +15,8 @@ mkdir -p "$ROOT/usr/bin" "$ROOT/usr/share/applications" \
 for bin in vaultplay sandbox vaultplay-room-helper; do
   install -m755 "target/release/$bin" "$ROOT/usr/bin/$bin"
 done
+mkdir -p "$ROOT/usr/share/polkit-1/actions"
+install -m644 packaging/org.vaultplay.room-helper.policy "$ROOT/usr/share/polkit-1/actions/"
 install -m644 packaging/vaultplay.desktop "$ROOT/usr/share/applications/"
 install -m644 packaging/vaultplay.svg "$ROOT/usr/share/icons/hicolor/scalable/apps/"
 install -m644 LICENSE "$ROOT/usr/share/licenses/vaultplay/"
