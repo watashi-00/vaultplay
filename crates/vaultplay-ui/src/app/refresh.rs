@@ -224,7 +224,56 @@ pub fn refresh_library(ui: &AppWindow, state: &mut AppState) {
     ui.set_result_count(cards.len() as i32);
     ui.set_searching(searching);
 
+    refresh_my_games(state);
     crate::covers::pump_covers(state);
+}
+
+/// Sidebar "My games": every library entry (not just the active
+/// profile or search result), most recently played first, with its
+/// cover icon. Clicking a row opens that game (see
+/// `on_my_game_clicked` in main). Rebuilt only when the signature
+/// changes so sidebar focus survives unrelated refreshes.
+pub fn refresh_my_games(state: &mut AppState) {
+    let mut refs: Vec<&Entry> = state.lib.entries.iter().collect();
+    vaultplay_core::sort_entries(&mut refs, "recent");
+    let entries: Vec<Entry> = refs.into_iter().cloned().collect();
+    let running_id = state.running.as_ref().map(|r| r.entry_id.clone());
+    let mut items: Vec<SidebarGameItem> = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let (cover, has_cover) = cover_image(state, entry);
+        items.push(SidebarGameItem {
+            id: entry.id.clone().into(),
+            name: entry.name.clone().into(),
+            cover,
+            has_cover,
+            running: running_id.as_deref() == Some(entry.id.as_str()),
+            selected: state.page == 1 && state.detail_id.as_deref() == Some(entry.id.as_str()),
+        });
+    }
+    let cover_paths: Vec<String> = entries
+        .iter()
+        .map(|e| {
+            state
+                .lib
+                .local_cover(e)
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        })
+        .collect();
+    let sig = format!(
+        "{:?}|{cover_paths:?}",
+        items
+            .iter()
+            .map(|i| format!(
+                "{}:{}:{}:{}:{}",
+                i.id, i.name, i.has_cover, i.running, i.selected
+            ))
+            .collect::<Vec<_>>()
+    );
+    if sig != state.my_games_sig {
+        state.my_games_sig = sig;
+        state.my_games_model.set_vec(items);
+    }
 }
 
 pub fn refresh_detail(ui: &AppWindow, state: &mut AppState, force_fields: bool) {

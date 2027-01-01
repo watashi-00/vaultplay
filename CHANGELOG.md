@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add a **My games** section to the sidebar below Settings: every
+  library game with its cover icon and name, most recently played
+  first, running indicator included; clicking a game opens it.
+
 - Harden the room capability grant: it only runs from a
   root-owned helper (package /usr/bin or the root-owned libexec
   copy install.sh offers), so pkexec never executes a

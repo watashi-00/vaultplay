@@ -50,6 +50,16 @@ export struct CardRow {
     cards: [CardItem],
 }
 
+// Sidebar "My games" entry: icon (cover) + name, click opens the game.
+export struct SidebarGameItem {
+    id: string,
+    name: string,
+    cover: image,
+    has-cover: bool,
+    running: bool,
+    selected: bool,
+}
+
 export struct DoctorItem {
     name: string,
     ok: bool,
@@ -942,6 +952,99 @@ component NavItem inherits FocusScope {
     }
 }
 
+
+// One "My games" sidebar row: cover icon + name. Click (or
+// Enter/Space when focused) opens the game.
+component SidebarGameRow inherits FocusScope {
+    in property <SidebarGameItem> item;
+    callback clicked(string);
+
+    height: 38px;
+    accessible-role: button;
+    accessible-label: "Open " + root.item.name;
+    accessible-checkable: true;
+    accessible-checked: root.item.selected;
+
+    key-pressed(event) => {
+        if (event.text == Key.Return) {
+            root.clicked(root.item.id);
+            return accept;
+        }
+        if (event.text == " ") {
+            return accept;
+        }
+        return reject;
+    }
+    key-released(event) => {
+        if (event.text == " ") {
+            root.clicked(root.item.id);
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        border-radius: 8px;
+        border-width: root.has-focus ? 2px : 0px;
+        border-color: #ffffff;
+        background: root.item.selected ? Theme.surface-3
+            : (touch.has-hover ? Theme.surface-2 : transparent);
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            spacing: 9px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 26px;
+                    height: 26px;
+                    border-radius: 5px;
+                    clip: true;
+                    background: Theme.surface-3;
+                    if root.item.has-cover: Image {
+                        source: root.item.cover;
+                        width: 26px;
+                        height: 26px;
+                        image-fit: cover;
+                    }
+                    if !root.item.has-cover: Image {
+                        source: @image-url("../assets/gamepad.svg");
+                        width: 16px;
+                        height: 16px;
+                        x: 5px;
+                        y: 5px;
+                        colorize: Theme.muted;
+                    }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Text {
+                    text: root.item.name;
+                    color: root.item.selected ? Theme.text : Theme.muted;
+                    font-size: 13px;
+                    font-weight: root.item.selected ? 700 : 500;
+                    overflow: elide;
+                }
+            }
+            if root.item.running: VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: Theme.ok;
+                }
+            }
+        }
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.clicked(root.item.id); }
+        }
+    }
+}
+
 component MetaRow inherits HorizontalLayout {
     in property <string> label;
     in property <string> value;
@@ -1001,6 +1104,7 @@ export component AppWindow inherits Window {
     in-out property <bool> view-list: false;
     in-out property <string> search-text: "";
     in property <[CardRow]> rows;
+    in property <[SidebarGameItem]> my-games;
     in property <int> empty-kind: 0; // 0 none, 1 empty library, 2 no matches
     in property <int> result-count: 0;
     in property <bool> searching: false;
@@ -1153,6 +1257,7 @@ export component AppWindow inherits Window {
     callback sort-changed(int);
     callback view-changed(bool);
     callback card-clicked(string);
+    callback my-game-clicked(string);
     callback grid-move(int, int);
     callback grid-activate();
     callback library-resized(float);
@@ -1343,7 +1448,34 @@ export component AppWindow inherits Window {
                         focus-token: root.restore-focus-token;
                         clicked => { root.nav(2); }
                     }
-                    Rectangle { vertical-stretch: 1; }
+                    Rectangle {
+                        height: 1px;
+                        background: Theme.border;
+                    }
+                    Text {
+                        text: "My games";
+                        color: Theme.faint;
+                        font-size: 12px;
+                        font-weight: 700;
+                        accessible-role: text;
+                        accessible-label: "My games";
+                    }
+                    if root.my-games.length == 0: Text {
+                        text: "No games yet";
+                        color: Theme.faint;
+                        font-size: 13px;
+                    }
+                    ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            spacing: 2px;
+                            alignment: start;
+                            for game in root.my-games: SidebarGameRow {
+                                item: game;
+                                clicked(id) => { root.my-game-clicked(id); }
+                            }
+                        }
+                    }
                     if root.busy: VerticalLayout {
                         spacing: 8px;
                         Text {

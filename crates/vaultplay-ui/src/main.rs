@@ -176,6 +176,7 @@ fn main() -> std::process::ExitCode {
         ui.set_profile_rows(ModelRc::from(st.profile_rows_model.clone()));
         ui.set_categories(ModelRc::from(st.categories_model.clone()));
         ui.set_rows(ModelRc::from(st.rows_model.clone()));
+        ui.set_my_games(ModelRc::from(st.my_games_model.clone()));
         ui.set_profile_names(ModelRc::from(st.profile_names_model.clone()));
         ui.set_category_names(ModelRc::from(st.category_names_model.clone()));
         ui.set_doctor(ModelRc::from(st.doctor_model.clone()));
@@ -394,6 +395,10 @@ fn wire_callbacks(ui: &AppWindow) {
         });
     });
     ui.on_card_clicked(|id| {
+        let id = id.to_string();
+        app::with_app(move |ui, st| app::open_detail(ui, st, &id));
+    });
+    ui.on_my_game_clicked(|id| {
         let id = id.to_string();
         app::with_app(move |ui, st| app::open_detail(ui, st, &id));
     });

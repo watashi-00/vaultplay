@@ -18,7 +18,7 @@ use vaultplay_exec::DoctorCheck;
 use crate::util;
 use crate::{
     AppWindow, CandidateItem, CardItem, CardRow, ChangelogBlockItem, DoctorItem, InputDeviceItem,
-    InstanceSlotItem, InstanceSlotRow, LayoutPresetItem, ProfileItem, ProfileRow,
+    InstanceSlotItem, InstanceSlotRow, LayoutPresetItem, ProfileItem, ProfileRow, SidebarGameItem,
 };
 
 mod actions;
@@ -226,6 +226,7 @@ pub struct AppState {
     // focus on chips/cards/combos survives unrelated refreshes.
     pub profile_sig: String,
     pub rows_sig: String,
+    pub my_games_sig: String,
     pub combo_sig: String,
     pub candidates_sig: String,
     pub menu_profile_id: Option<String>,
@@ -256,6 +257,7 @@ pub struct AppState {
     pub profile_rows_model: Rc<VecModel<ProfileRow>>,
     pub categories_model: Rc<VecModel<slint::SharedString>>,
     pub rows_model: Rc<VecModel<CardRow>>,
+    pub my_games_model: Rc<VecModel<SidebarGameItem>>,
     pub profile_names_model: Rc<VecModel<slint::SharedString>>,
     pub category_names_model: Rc<VecModel<slint::SharedString>>,
     pub doctor_model: Rc<VecModel<DoctorItem>>,
@@ -332,6 +334,7 @@ impl AppState {
             last_grid_activate: None,
             profile_sig: String::new(),
             rows_sig: String::new(),
+            my_games_sig: String::new(),
             combo_sig: String::new(),
             candidates_sig: String::new(),
             menu_profile_id: None,
@@ -361,6 +364,7 @@ impl AppState {
             profile_rows_model: Rc::new(VecModel::default()),
             categories_model: Rc::new(VecModel::default()),
             rows_model: Rc::new(VecModel::default()),
+            my_games_model: Rc::new(VecModel::default()),
             profile_names_model: Rc::new(VecModel::default()),
             category_names_model: Rc::new(VecModel::default()),
             doctor_model: Rc::new(VecModel::default()),
