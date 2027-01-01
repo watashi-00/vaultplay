@@ -123,7 +123,9 @@ Adding a game whose folder is a generic location (`~/Downloads`,
 naming the folder that will be exposed to the sandbox, because the
 whole folder is mounted, not just the `.exe`. The filesystem root
 and your home folder itself can never be exposed, confirmation or
-not; the guard is re-checked on every install/play, including for
+not; neither can a folder that contains the VaultPlay profiles
+(an ancestor of the sandbox base would expose every profile).
+The guard is re-checked on every install/play, including for
 entries added by older versions.
 
 ## Requirements

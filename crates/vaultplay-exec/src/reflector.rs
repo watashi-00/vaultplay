@@ -25,9 +25,24 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use vaultplay_core::{
-    decode_reflector_packet, encode_reflector_packet, reflector_dedup_key, ReflectorKind,
-    ReflectorPacket, REFLECTOR_MAX_PAYLOAD,
+    decode_reflector_packet, encode_reflector_packet, is_room_ip, reflector_dedup_key,
+    ReflectorKind, ReflectorPacket, REFLECTOR_MAX_PAYLOAD,
 };
+
+/// Hard caps so a room peer (anyone with the invite) cannot grow
+/// reflector state or thread count without bound. A room subnet
+/// holds at most 249 guests; 64 active reflectors is far above a
+/// real game lobby, and discovery ports are already capped at 16
+/// in the invite.
+pub const MAX_REFLECTOR_PEERS: usize = 64;
+pub const MAX_DISCOVERY_PORTS: usize = 16;
+pub const MAX_REPLY_CATCHERS: usize = 64;
+const MAX_PENDING: usize = 256;
+const MAX_SEEN: usize = 4096;
+/// Peers that stop helloing / being fed by the supervisor expire:
+/// a departed peer must not keep receiving relayed broadcasts.
+pub const PEER_TTL: Duration = Duration::from_secs(30);
+const RATE_LIMIT_PER_SEC: u32 = 300;
 
 use crate::{err, Result};
 
@@ -72,13 +87,14 @@ pub struct ReflectorStats {
     pub dropped_auth: AtomicU64,
     pub dropped_duplicate: AtomicU64,
     pub dropped_rate: AtomicU64,
+    pub dropped_subnet: AtomicU64,
     pub peers: AtomicU64,
 }
 
 impl ReflectorStats {
     pub fn summary(&self) -> String {
         format!(
-            "captured={} relayed={} reinjected={} replies={} peers={} dropped_auth={} dropped_duplicate={} dropped_rate={}",
+            "captured={} relayed={} reinjected={} replies={} peers={} dropped_auth={} dropped_duplicate={} dropped_rate={} dropped_subnet={}",
             self.captured.load(Ordering::Relaxed),
             self.relayed.load(Ordering::Relaxed),
             self.reinjected.load(Ordering::Relaxed),
@@ -87,6 +103,7 @@ impl ReflectorStats {
             self.dropped_auth.load(Ordering::Relaxed),
             self.dropped_duplicate.load(Ordering::Relaxed),
             self.dropped_rate.load(Ordering::Relaxed),
+            self.dropped_subnet.load(Ordering::Relaxed),
         )
     }
 }
@@ -98,8 +115,9 @@ struct Shared {
     log: Logger,
     stats: Arc<ReflectorStats>,
     stop: AtomicBool,
-    /// Control addresses of room peers, keyed by room address.
-    peers: Mutex<HashMap<Ipv4Addr, SocketAddrV4>>,
+    /// Control addresses of room peers, keyed by room address,
+    /// with last-seen time for expiry.
+    peers: Mutex<HashMap<Ipv4Addr, (SocketAddrV4, Instant)>>,
     /// Recently relayed/reinjected packets, for dedup.
     seen: Mutex<HashMap<[u8; 16], Instant>>,
     /// Local game sockets that sent discovery packets, keyed by
@@ -117,25 +135,64 @@ impl Shared {
     }
 
     fn peer_addrs(&self) -> Vec<SocketAddrV4> {
-        self.peers
-            .lock()
-            .map(|peers| peers.values().copied().collect())
-            .unwrap_or_default()
+        self.peer_addrs_at(Instant::now())
     }
 
-    fn learn_peer(&self, room_ip: Ipv4Addr, control: SocketAddrV4) {
-        if room_ip == self.config.own_ipv4 {
-            return;
+    fn peer_addrs_at(&self, now: Instant) -> Vec<SocketAddrV4> {
+        let Ok(mut peers) = self.peers.lock() else {
+            return Vec::new();
+        };
+        peers.retain(|_, (_, seen)| now.duration_since(*seen) < PEER_TTL);
+        self.stats
+            .peers
+            .store(peers.len() as u64, Ordering::Relaxed);
+        peers.values().map(|(control, _)| *control).collect()
+    }
+
+    fn learn_peer(&self, room_ip: Ipv4Addr, control: SocketAddrV4) -> bool {
+        self.learn_peer_at(room_ip, control, Instant::now())
+    }
+
+    /// Learn/refresh a peer. Only room-subnet origins count, and
+    /// the control address must be that same room address (the
+    /// production shape) or loopback (same-machine tests): a peer
+    /// must not be able to point relayed traffic at an arbitrary
+    /// LAN/internet victim. New peers past the cap are refused;
+    /// refreshing a known peer always works.
+    fn learn_peer_at(&self, room_ip: Ipv4Addr, control: SocketAddrV4, now: Instant) -> bool {
+        if room_ip == self.config.own_ipv4
+            || !is_room_ip(room_ip)
+            || control.port() == 0
+            || (*control.ip() != room_ip && !control.ip().is_loopback())
+        {
+            self.stats.dropped_subnet.fetch_add(1, Ordering::Relaxed);
+            return false;
         }
-        if let Ok(mut peers) = self.peers.lock() {
-            let is_new = peers.insert(room_ip, control).is_none();
+        let Ok(mut peers) = self.peers.lock() else {
+            return false;
+        };
+        peers.retain(|_, (_, seen)| now.duration_since(*seen) < PEER_TTL);
+        if !peers.contains_key(&room_ip) && peers.len() >= MAX_REFLECTOR_PEERS {
             self.stats
                 .peers
                 .store(peers.len() as u64, Ordering::Relaxed);
-            if is_new {
-                self.log(format!("reflector: peer {room_ip} reachable at {control}"));
-            }
+            return false;
         }
+        let is_new = peers.insert(room_ip, (control, now)).is_none();
+        self.stats
+            .peers
+            .store(peers.len() as u64, Ordering::Relaxed);
+        if is_new {
+            self.log(format!("reflector: peer {room_ip} reachable at {control}"));
+        }
+        true
+    }
+
+    fn peer_control(&self, room_ip: Ipv4Addr) -> Option<SocketAddrV4> {
+        let now = Instant::now();
+        let mut peers = self.peers.lock().ok()?;
+        peers.retain(|_, (_, seen)| now.duration_since(*seen) < PEER_TTL);
+        peers.get(&room_ip).map(|(control, _)| *control)
     }
 
     /// True if this packet was already handled recently.
@@ -146,21 +203,30 @@ impl Shared {
             if seen.contains_key(&key) {
                 return true;
             }
+            if seen.len() >= MAX_SEEN {
+                // Bounded memory under a unique-payload flood:
+                // drop rather than grow.
+                return true;
+            }
             seen.insert(key, now);
         }
         false
     }
 
     fn rate_ok(&self) -> bool {
-        // Discovery is bursty but small; cap relay at 300 pkt/s so
-        // a broadcast storm cannot amplify across the room.
-        let now = Instant::now();
+        self.rate_ok_at(Instant::now())
+    }
+
+    /// One shared budget for capture relay, reinjection and reply
+    /// relay: discovery is bursty but small, and a broadcast storm
+    /// on any path must not amplify across the room.
+    fn rate_ok_at(&self, now: Instant) -> bool {
         if let Ok(mut rate) = self.rate.lock() {
             if now.duration_since(rate.0) >= Duration::from_secs(1) {
                 *rate = (now, 0);
             }
             rate.1 += 1;
-            return rate.1 <= 300;
+            return rate.1 <= RATE_LIMIT_PER_SEC;
         }
         true
     }
@@ -227,10 +293,28 @@ pub fn udp_socket_reuse(bind: SocketAddrV4) -> std::io::Result<UdpSocket> {
     }
 }
 
+/// Dedupe/cap discovery ports: bind capture spawns a thread per
+/// port, so the port list is a thread-count input. Port 0 and the
+/// control port itself are never discovery ports.
+fn sanitize_discovery_ports(ports: &[u16], control_port: u16) -> Vec<u16> {
+    let mut clean: Vec<u16> = Vec::new();
+    for port in ports {
+        if *port != 0 && *port != control_port && !clean.contains(port) {
+            clean.push(*port);
+            if clean.len() >= MAX_DISCOVERY_PORTS {
+                break;
+            }
+        }
+    }
+    clean
+}
+
 /// Start the reflector engine. Fails only when the control socket
 /// cannot bind; capture problems are logged and reflected in stats
 /// so direct-IP play still works without discovery relay.
-pub fn start_reflector(config: ReflectorConfig, log: Logger) -> Result<ReflectorHandle> {
+pub fn start_reflector(mut config: ReflectorConfig, log: Logger) -> Result<ReflectorHandle> {
+    config.discovery_ports = sanitize_discovery_ports(&config.discovery_ports, config.control_port);
+    config.initial_peers.truncate(MAX_REFLECTOR_PEERS);
     let control = udp_socket_reuse(SocketAddrV4::new(config.control_bind, config.control_port))
         .map_err(|e| {
             crate::ExecError::Message(format!(
@@ -351,11 +435,31 @@ fn control_loop(shared: &Arc<Shared>, control: &Arc<UdpSocket>) {
             std::net::SocketAddr::V4(addr) => addr,
             _ => continue,
         };
+        // Origin must be a room-subnet peer other than ourselves:
+        // reinjection spoofs this address as source, so accepting
+        // an arbitrary origin would let any invite holder spoof
+        // any IP into local games. The sender address is learned
+        // only through the same validation (room address itself,
+        // or loopback in same-machine tests).
+        if packet.origin_ipv4 == shared.config.own_ipv4 || !is_room_ip(packet.origin_ipv4) {
+            shared.stats.dropped_subnet.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         shared.learn_peer(packet.origin_ipv4, from_v4);
         match packet.kind {
             ReflectorKind::Hello => {}
-            ReflectorKind::Broadcast => reinject(shared, control, &packet),
-            ReflectorKind::Reply => deliver_reply(shared, &packet),
+            ReflectorKind::Broadcast | ReflectorKind::Reply => {
+                // Relay path shares the capture rate budget.
+                if !shared.rate_ok() {
+                    shared.stats.dropped_rate.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                if packet.kind == ReflectorKind::Broadcast {
+                    reinject(shared, control, &packet);
+                } else {
+                    deliver_reply(shared, &packet);
+                }
+            }
         }
     }
 }
@@ -386,7 +490,9 @@ fn relay_captured(
     shared.stats.captured.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut pending) = shared.pending.lock() {
         pending.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(30));
-        pending.insert((discovery_port, src.port()), (src, Instant::now()));
+        if pending.len() < MAX_PENDING || pending.contains_key(&(discovery_port, src.port())) {
+            pending.insert((discovery_port, src.port()), (src, Instant::now()));
+        }
     }
     let packet = ReflectorPacket {
         kind: ReflectorKind::Broadcast,
@@ -411,6 +517,7 @@ fn reinject(shared: &Arc<Shared>, control: &Arc<UdpSocket>, packet: &ReflectorPa
         .config
         .discovery_ports
         .contains(&packet.discovery_port)
+        || packet.origin_port == 0
     {
         return;
     }
@@ -472,7 +579,9 @@ fn start_reply_catcher(shared: &Arc<Shared>, control: &Arc<UdpSocket>, packet: &
             Err(_) => return,
         };
         catchers.retain(|_, at| at.elapsed() < Duration::from_secs(15));
-        if catchers.contains_key(&packet.origin_port) {
+        if catchers.contains_key(&packet.origin_port) || catchers.len() >= MAX_REPLY_CATCHERS {
+            // One thread per catcher: cap them like every other
+            // reflector resource a peer can trigger.
             return;
         }
         catchers.insert(packet.origin_port, Instant::now());
@@ -485,6 +594,7 @@ fn start_reply_catcher(shared: &Arc<Shared>, control: &Arc<UdpSocket>, packet: &
     let shared = shared.clone();
     let control = control.clone();
     let origin = packet.origin_ipv4;
+    let origin_port = packet.origin_port;
     let discovery_port = packet.discovery_port;
     std::thread::spawn(move || {
         let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
@@ -493,6 +603,10 @@ fn start_reply_catcher(shared: &Arc<Shared>, control: &Arc<UdpSocket>, packet: &
         while Instant::now() < deadline && !shared.stop.load(Ordering::Relaxed) {
             match socket.recv_from(&mut buffer) {
                 Ok((len, from)) => {
+                    if !shared.rate_ok() {
+                        shared.stats.dropped_rate.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     let from_port = from.port();
                     let reply = ReflectorPacket {
                         kind: ReflectorKind::Reply,
@@ -501,12 +615,7 @@ fn start_reply_catcher(shared: &Arc<Shared>, control: &Arc<UdpSocket>, packet: &
                         discovery_port,
                         payload: buffer[..len].to_vec(),
                     };
-                    if let Some(peer) = shared
-                        .peers
-                        .lock()
-                        .ok()
-                        .and_then(|peers| peers.get(&origin).copied())
-                    {
+                    if let Some(peer) = shared.peer_control(origin) {
                         send_packet(&shared, &control, peer, &reply);
                         shared.stats.replies.fetch_add(1, Ordering::Relaxed);
                     }
@@ -517,15 +626,28 @@ fn start_reply_catcher(shared: &Arc<Shared>, control: &Arc<UdpSocket>, packet: &
                 Err(_) => break,
             }
         }
+        if let Ok(mut catchers) = shared.catchers.lock() {
+            catchers.remove(&origin_port);
+        }
     });
 }
 
 /// Deliver a relayed reply to the local game socket that asked.
 fn deliver_reply(shared: &Arc<Shared>, packet: &ReflectorPacket) {
+    if !shared
+        .config
+        .discovery_ports
+        .contains(&packet.discovery_port)
+        || packet.origin_port == 0
+    {
+        return;
+    }
     let target = shared.pending.lock().ok().and_then(|pending| {
         pending
             .iter()
-            .find(|((port, _), _)| *port == packet.discovery_port)
+            .find(|((port, _), (_, at))| {
+                *port == packet.discovery_port && at.elapsed() < Duration::from_secs(30)
+            })
             .map(|(_, (addr, _))| *addr)
     });
     let Some(target) = target else {
@@ -1113,5 +1235,110 @@ mod tests {
         let permitted = u32::from_ne_bytes(data[4..8].try_into().unwrap());
         assert_eq!(magic, 0x0200_0001);
         assert_eq!(permitted, 1 << 12);
+    }
+    fn test_shared() -> Shared {
+        Shared {
+            config: ReflectorConfig {
+                secret: "s".into(),
+                own_ipv4: Ipv4Addr::new(10, 144, 144, 1),
+                control_bind: Ipv4Addr::LOCALHOST,
+                control_port: 41414,
+                discovery_ports: vec![9999],
+                initial_peers: Vec::new(),
+                capture: CaptureMode::Off,
+                reinject_bind: Ipv4Addr::LOCALHOST,
+            },
+            log: Arc::new(|_| {}),
+            stats: Arc::new(ReflectorStats::default()),
+            stop: AtomicBool::new(false),
+            peers: Mutex::new(HashMap::new()),
+            seen: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+            catchers: Mutex::new(HashMap::new()),
+            rate: Mutex::new((Instant::now(), 0)),
+        }
+    }
+
+    #[test]
+    fn peer_learning_validates_subnet_and_control() {
+        let shared = test_shared();
+        let room = |n: u8| Ipv4Addr::new(10, 144, 144, n);
+        // Valid: room origin, control on its room address or loopback.
+        assert!(shared.learn_peer(room(2), SocketAddrV4::new(room(2), 41414)));
+        assert!(shared.learn_peer(room(3), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40000)));
+        // Foreign origin, own address, broadcast/network addresses.
+        assert!(!shared.learn_peer(
+            Ipv4Addr::new(8, 8, 8, 8),
+            SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 41414)
+        ));
+        assert!(!shared.learn_peer(room(1), SocketAddrV4::new(room(1), 41414)));
+        assert!(!shared.learn_peer(room(255), SocketAddrV4::new(room(255), 41414)));
+        assert!(!shared.learn_peer(room(0), SocketAddrV4::new(room(0), 41414)));
+        // Control pointing at a third party (relay amplification).
+        assert!(!shared.learn_peer(
+            room(4),
+            SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 50), 53)
+        ));
+        assert!(!shared.learn_peer(room(4), SocketAddrV4::new(room(5), 41414)));
+        assert_eq!(shared.peer_addrs().len(), 2);
+        assert!(shared.stats.dropped_subnet.load(Ordering::Relaxed) >= 5);
+    }
+
+    #[test]
+    fn peers_expire_and_are_capped() {
+        let shared = test_shared();
+        let room = |n: u8| Ipv4Addr::new(10, 144, 144, n);
+        let t0 = Instant::now();
+        assert!(shared.learn_peer_at(room(2), SocketAddrV4::new(room(2), 41414), t0));
+        assert_eq!(
+            shared
+                .peer_addrs_at(t0 + PEER_TTL - Duration::from_secs(1))
+                .len(),
+            1
+        );
+        assert_eq!(
+            shared
+                .peer_addrs_at(t0 + PEER_TTL + Duration::from_secs(1))
+                .len(),
+            0
+        );
+        // Refresh extends life.
+        assert!(shared.learn_peer_at(room(2), SocketAddrV4::new(room(2), 41414), t0 + PEER_TTL));
+        assert_eq!(
+            shared
+                .peer_addrs_at(t0 + PEER_TTL + Duration::from_secs(5))
+                .len(),
+            1
+        );
+        // Cap: fill to MAX, one more new peer refused, refresh ok.
+        let shared = test_shared();
+        for n in 2..(2 + MAX_REFLECTOR_PEERS as u8) {
+            assert!(
+                shared.learn_peer_at(room(n), SocketAddrV4::new(room(n), 41414), t0),
+                "{n}"
+            );
+        }
+        let extra = room(2 + MAX_REFLECTOR_PEERS as u8);
+        assert!(!shared.learn_peer_at(extra, SocketAddrV4::new(extra, 41414), t0));
+        assert!(shared.learn_peer_at(room(2), SocketAddrV4::new(room(2), 41414), t0));
+        assert_eq!(shared.peer_addrs_at(t0).len(), MAX_REFLECTOR_PEERS);
+    }
+
+    #[test]
+    fn discovery_ports_sanitized_and_rate_limited() {
+        let mut ports: Vec<u16> = (0..100u16).map(|i| 10000 + i).collect();
+        ports.push(10000);
+        ports.push(0);
+        ports.push(41414);
+        let clean = sanitize_discovery_ports(&ports, 41414);
+        assert_eq!(clean.len(), MAX_DISCOVERY_PORTS);
+        assert!(!clean.contains(&0) && !clean.contains(&41414));
+        let shared = test_shared();
+        let t0 = Instant::now();
+        for _ in 0..RATE_LIMIT_PER_SEC {
+            assert!(shared.rate_ok_at(t0));
+        }
+        assert!(!shared.rate_ok_at(t0));
+        assert!(shared.rate_ok_at(t0 + Duration::from_secs(1)));
     }
 }

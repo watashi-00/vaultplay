@@ -17,10 +17,13 @@ pub struct RunRequest {
     pub mem: String,
     pub pids: u32,
     pub net: bool,
-    /// "off" | "lan" | "room". LAN is the default for new entries:
-    /// the host network namespace is shared, so localhost and LAN
-    /// broadcast game discovery work. "room" additionally requires
-    /// the EasyTier room sidecar (see docs/multiplayer.md).
+    /// "off" | "lan" | "room". Off is the default for new entries:
+    /// no connectivity unless the user opts in. "lan" shares the
+    /// host network namespace (localhost + LAN broadcast); "room"
+    /// additionally requires the EasyTier room sidecar (see
+    /// docs/multiplayer.md). Must agree with `net`
+    /// (`net == (network_mode != "off")`); contradictory requests
+    /// are rejected by the executor.
     pub network_mode: String,
     pub proton: bool,
     pub binds: Vec<Bind>,
@@ -59,7 +62,19 @@ pub const NETWORK_LAN: &str = "lan";
 pub const NETWORK_ROOM: &str = "room";
 
 pub fn default_network_mode() -> String {
-    NETWORK_LAN.to_string()
+    NETWORK_OFF.to_string()
+}
+
+/// Is `mode` a known network mode?
+pub fn valid_network_mode(mode: &str) -> bool {
+    matches!(mode, NETWORK_OFF | NETWORK_LAN | NETWORK_ROOM)
+}
+
+/// Do the legacy `net` boolean and `network_mode` agree?
+/// An empty mode is the legacy form and agrees with either boolean
+/// (the mode is derived from it); a present mode must match.
+pub fn network_fields_agree(net: bool, mode: &str) -> bool {
+    mode.is_empty() || (valid_network_mode(mode) && net == (mode != NETWORK_OFF))
 }
 
 pub const GRAPHICS_AUTO: &str = "auto";
@@ -278,7 +293,9 @@ pub fn effective_network_mode(entry: &Entry) -> &'static str {
         NETWORK_OFF => NETWORK_OFF,
         NETWORK_ROOM => NETWORK_ROOM,
         NETWORK_LAN => NETWORK_LAN,
-        _ if entry.net => NETWORK_LAN,
+        "" if entry.net => NETWORK_LAN,
+        // Unknown modes fail closed: a hand-edited mode must never
+        // turn into shared networking via the legacy boolean.
         _ => NETWORK_OFF,
     }
 }

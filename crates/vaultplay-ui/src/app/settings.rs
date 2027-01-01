@@ -317,7 +317,10 @@ pub fn set_net_toggled(ui: &AppWindow, state: &mut AppState, on: bool) {
         refresh_settings(ui, state, false);
         return;
     }
-    state.lib.settings.net = on;
+    state
+        .lib
+        .settings
+        .set_network_default(if on { "lan" } else { "off" });
     persist(ui, state);
     refresh_settings(ui, state, false);
 }

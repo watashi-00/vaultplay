@@ -404,6 +404,17 @@ impl Library {
 
     pub(crate) fn validate_state(&self) -> Result<()> {
         validate_limits(&self.settings.cpu, &self.settings.mem)?;
+        if !matches!(
+            self.settings.network_mode.as_str(),
+            NETWORK_OFF | NETWORK_LAN
+        ) || !network_fields_agree(self.settings.net, &self.settings.network_mode)
+            || self.settings.network_mode.is_empty()
+        {
+            return Err(Error::msg(format!(
+                "settings have contradictory net={} and network_mode={:?}",
+                self.settings.net, self.settings.network_mode
+            )));
+        }
         for key in self.settings.extra.keys() {
             if SETTINGS_RESERVED_KEYS.contains(&key.as_str()) {
                 return Err(Error::msg(format!(
@@ -471,6 +482,12 @@ impl Library {
                 )));
             }
             validate_limits(&entry.cpu, &entry.mem)?;
+            if !network_fields_agree(entry.net, &entry.network_mode) {
+                return Err(Error::msg(format!(
+                    "entry '{}' has contradictory net={} and network_mode={:?}",
+                    entry.id, entry.net, entry.network_mode
+                )));
+            }
             {
                 let mut instances = entry.instances;
                 let mut inputs = entry.instance_inputs.clone();

@@ -325,16 +325,14 @@ pub fn dialog_confirm(ui: &AppWindow, state: &mut AppState) {
         DialogKind::NetworkOn => {
             if let Some(entry_id) = state.dialog.target_id.clone() {
                 if let Some(entry) = state.lib.get_mut(&entry_id) {
-                    entry.net = true;
-                    entry.network_mode = "lan".to_string();
+                    entry.set_network_mode("lan");
                 }
                 persist(ui, state);
                 refresh_multiplayer_target(ui, state);
                 close_dialog(ui, state);
             } else {
                 // Settings default (no target entry).
-                state.lib.settings.net = true;
-                state.lib.settings.network_mode = "lan".to_string();
+                state.lib.settings.set_network_default("lan");
                 persist(ui, state);
                 refresh_settings(ui, state, false);
                 close_dialog(ui, state);

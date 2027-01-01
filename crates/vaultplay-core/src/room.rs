@@ -1,6 +1,7 @@
 //! Multiplayer rooms ("Open to world").
 //!
-//! Default play is LAN: the sandbox shares the host network
+//! Default play is network-off: a new game gets no connectivity
+//! until the user opts in. LAN mode shares the host network
 //! namespace, so localhost servers and LAN broadcast discovery work
 //! with no setup. Opening a game to the world starts an EasyTier
 //! room: every participant joins the same virtual LAN through a

@@ -418,6 +418,41 @@ pub(crate) fn parse_entry(
             }
         }
     }
+    // Network is a security boundary, not a cosmetic preference:
+    // `net` and `network_mode` must agree, and an unknown mode is
+    // rejected (quarantined) rather than repaired into a guess.
+    // A missing field is derived from the present one; both
+    // missing defaults to off.
+    {
+        let net = match cleaned.get("net") {
+            None => None,
+            Some(Value::Bool(v)) => Some(*v),
+            Some(_) => return Err(format!("entry '{id}' net is not a boolean")),
+        };
+        let mode = match cleaned.get("network_mode") {
+            None => None,
+            Some(Value::String(v)) if v.is_empty() => None,
+            Some(Value::String(v)) if valid_network_mode(v) => Some(v.clone()),
+            Some(other) => return Err(format!("entry '{id}' has invalid network_mode {other:?}")),
+        };
+        let (net, mode) = match (net, mode) {
+            (Some(net), Some(mode)) => {
+                if net != (mode != NETWORK_OFF) {
+                    return Err(format!(
+                        "entry '{id}' has contradictory net={net} and \
+                         network_mode={mode:?}; refusing to guess whether \
+                         the network is on"
+                    ));
+                }
+                (net, mode)
+            }
+            (Some(net), None) => (net, if net { NETWORK_LAN } else { NETWORK_OFF }.to_string()),
+            (None, Some(mode)) => (mode != NETWORK_OFF, mode),
+            (None, None) => (false, NETWORK_OFF.to_string()),
+        };
+        cleaned.insert("net".into(), Value::Bool(net));
+        cleaned.insert("network_mode".into(), Value::String(mode));
+    }
     if let Some(confirmed) = cleaned.get(GENERIC_PARENT_CONFIRMED_KEY).cloned() {
         let ok = confirmed
             .as_str()
@@ -438,11 +473,27 @@ pub(crate) fn parse_entry(
 /// default with a notice (the string "false" never becomes `true`).
 pub(crate) fn parse_settings(map: &Map<String, Value>, notices: &mut Vec<String>) -> Settings {
     let mut settings = Settings::default();
+    // Raw network fields, resolved together after the loop so a
+    // contradictory pair is rejected (reset to off) instead of
+    // whichever field happened to be applied last winning.
+    let mut raw_net: Option<bool> = None;
+    let mut raw_mode: Option<String> = None;
+    let mut network_invalid = false;
     for (key, value) in map {
         match key.as_str() {
             "net" => match value.as_bool() {
-                Some(v) => settings.net = v,
-                None => notices.push("Setting 'net' had a wrong type; reset to off.".to_string()),
+                Some(v) => raw_net = Some(v),
+                None => {
+                    network_invalid = true;
+                    notices.push("Setting 'net' had a wrong type; reset to off.".to_string());
+                }
+            },
+            "network_mode" => match value.as_str() {
+                Some(mode @ (NETWORK_OFF | NETWORK_LAN)) => raw_mode = Some(mode.to_string()),
+                _ => {
+                    network_invalid = true;
+                    notices.push("Setting 'network_mode' was invalid; reset to off.".to_string());
+                }
             },
             "steam_covers" => match value.as_bool() {
                 Some(v) => settings.steam_covers = v,
@@ -479,6 +530,22 @@ pub(crate) fn parse_settings(map: &Map<String, Value>, notices: &mut Vec<String>
             _ => {
                 settings.extra.insert(key.clone(), value.clone());
             }
+        }
+    }
+    if network_invalid {
+        settings.set_network_default(NETWORK_OFF);
+    } else {
+        match (raw_net, raw_mode.as_deref()) {
+            (Some(net), Some(mode)) if net != (mode != NETWORK_OFF) => {
+                notices.push(format!(
+                    "Settings had contradictory net={net} and \
+                     network_mode={mode:?}; reset to off."
+                ));
+                settings.set_network_default(NETWORK_OFF);
+            }
+            (_, Some(mode)) => settings.set_network_default(mode),
+            (Some(true), None) => settings.set_network_default(NETWORK_LAN),
+            (Some(false), None) | (None, None) => settings.set_network_default(NETWORK_OFF),
         }
     }
     let cpu = map.get("cpu").and_then(|v| v.as_str());

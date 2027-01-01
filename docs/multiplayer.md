@@ -12,22 +12,26 @@ by the host) remains design-only, see docs/remote-multiplayer.md.
 
 ## Network modes
 
-Every game has a network mode. New games default to **LAN**.
+Every game has a network mode. New games default to **off**.
 
 | Mode | Meaning | Localhost | LAN broadcast | Internet |
 | --- | --- | --- | --- | --- |
-| `off` | Own network namespace, no connectivity | sandbox only | no | no |
-| `lan` (default) | Host network namespace shared | shared, controlled by the toggle | yes | yes, as the host |
+| `off` (default) | Own network namespace, no connectivity | sandbox only | no | no |
+| `lan` | Host network namespace shared | shared, controlled by the toggle | yes | yes, as the host |
 | `room` | LAN plus an EasyTier room (Open to world) | shared | yes, and relayed inside the room | through the room |
 
-LAN is the default because local multiplayer is the common case:
-a server started by one sandbox is reachable from another sandbox
-and from the host at `127.0.0.1`, and LAN server browsers see each
-other through UDP broadcast. The trade-off is explicit in the UI:
-LAN mode can reach localhost services and the home network, so
-Settings can switch the default for new games to `off`, and every
-game can be switched individually. Existing games keep the mode
-they had; upgrading never silently shares the network.
+Off is the one default everywhere (code, persistence, README):
+a new game gets no connectivity until the user opts in. LAN mode
+is the local-multiplayer opt-in: a server started by one sandbox
+is reachable from another sandbox and from the host at
+`127.0.0.1`, and LAN server browsers see each other through UDP
+broadcast. The trade-off is explicit in the UI: LAN mode can
+reach localhost services and the home network. Settings can
+switch the default for new games to `lan`, and every game can be
+switched individually. Existing games keep the mode they had;
+upgrading never silently shares the network. The persisted
+`net` boolean and `network_mode` must agree; a contradictory
+pair is rejected instead of guessed.
 
 Controlled localhost: sharing is all-or-nothing per game today
 (host namespace). A future slice can put each sandbox in its own
@@ -70,6 +74,15 @@ What happens on Open to world / Join:
    sidecar also runs at WARN). Closing the room (button, CLI
    Ctrl-C, or closing VaultPlay) SIGTERMs both sidecars; the
    secret dies with the session and reopening mints a new code.
+   Closing during startup cancels it (generation + cancellation
+   token across the async start), so sidecars never resurrect
+   after a close. Before starting, preflight closes only stale
+   sidecars carrying this installation's owner/session markers
+   whose owner process is provably dead, revalidating PID
+   identity (pid + start time + exe + cmdline + session) before
+   SIGTERM and again before SIGKILL; another active session's
+   sidecars, another user's, and unmarked legacy sidecars are
+   left untouched.
 4. The broadcast reflector (`vaultplay-room-helper reflect`)
    relays LAN discovery. EasyTier's own UDP broadcast relay is
    Windows-only, so on Linux the helper captures UDP broadcast on
@@ -85,7 +98,13 @@ What happens on Open to world / Join:
    games that reply to the reinjector). Capture deliberately does
    not bind the discovery ports: binding them breaks a game that
    plain-binds the same port, in either start order (verified
-   empirically). Dedup and a 300 pkt/s cap prevent storms.
+   empirically). Dedup and a shared 300 pkt/s budget across
+   capture, reinjection and reply relay prevent storms. Packet
+   origins must be room-subnet addresses (reinjection spoofs the
+   origin as source, so a foreign origin is dropped), peers
+   expire after 30 s without a hello/supervisor update, and
+   peers (64), discovery ports (16), reply-catcher threads (64)
+   and pending/seen state are all capped.
 
 Privilege is one-time and minimal. Creating the TUN needs
 `CAP_NET_ADMIN` and AF_PACKET capture needs `CAP_NET_RAW`; the
@@ -205,7 +224,7 @@ launches and stays up. The generic defects found and fixed:
 
 Game Servers is for sessions: paste an invite, choose entering with
 your own local instance or an instance ceded by the host, or host
-(LAN by default, Open to world for an invite-only room). Instance
+(network off by default, LAN toggle, Open to world for an invite-only room). Instance
 count, screen layout and input assignment live in the Multiplayer
 popup on each game's page. Detected devices are grouped by physical
 hardware (a gaming mouse and its keyboard interface are one set;

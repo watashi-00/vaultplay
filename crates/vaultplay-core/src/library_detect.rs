@@ -595,7 +595,7 @@ impl Library {
     /// Run the setup with its folder bind-mounted read-only.
     pub fn install_request(&self, entry: &Entry) -> Result<RunRequest> {
         let mut request = self.source_bind_request(entry, false)?;
-        // Installers run isolated even when the game defaults to LAN:
+        // Installers run isolated even when the game has LAN/room on:
         // setup does not need localhost or broadcast discovery.
         request.net = false;
         request.network_mode = NETWORK_OFF.to_string();

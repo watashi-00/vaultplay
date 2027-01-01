@@ -54,8 +54,7 @@ pub fn sb_net_toggled(ui: &AppWindow, state: &mut AppState, on: bool) {
         refresh_multiplayer_target(ui, state);
     } else {
         if let Some(entry) = state.lib.get_mut(&entry_id) {
-            entry.net = false;
-            entry.network_mode = "off".to_string();
+            entry.set_network_mode("off");
         }
         persist(ui, state);
         if state.running.is_some() {
@@ -94,8 +93,7 @@ pub fn sb_open_to_world(ui: &AppWindow, state: &mut AppState) {
     }
     let invite = vaultplay_core::RoomInvite::mint(&name, &entropy);
     if let Some(entry) = state.lib.get_mut(&entry_id) {
-        entry.net = true;
-        entry.network_mode = "room".to_string();
+        entry.set_network_mode("room");
     }
     persist(ui, state);
     start_room_session(
@@ -117,6 +115,10 @@ pub(crate) fn start_room_session(
     invite: vaultplay_core::RoomInvite,
     role: vaultplay_exec::room::RoomRole,
 ) {
+    state.room_generation = state.room_generation.wrapping_add(1);
+    let generation = state.room_generation;
+    let cancel = vaultplay_exec::room::RoomCancelToken::new();
+    state.room_cancel = Some(cancel.clone());
     state.room_busy = true;
     state.room_entry_id = Some(entry_id.clone());
     state.room_invite = Some(invite.clone());
@@ -129,13 +131,23 @@ pub(crate) fn start_room_session(
     sync_room_ui(ui, state);
     let base = state.base.clone();
     std::thread::spawn(move || {
-        let config = vaultplay_exec::room::RoomConfig::new(base, invite, role);
+        let mut config = vaultplay_exec::room::RoomConfig::new(base, invite, role);
+        config.cancel = cancel;
         let mut progress = |_message: &str| {};
         let result =
             vaultplay_exec::room::start_room(config, &mut progress).map_err(|e| e.to_string());
         let _ = slint::invoke_from_event_loop(move || {
             with_app(move |ui, state| {
+                if generation != state.room_generation {
+                    // Closed (or superseded) during startup: stop
+                    // anything that still spawned, touch nothing.
+                    if let Ok(session) = result {
+                        session.stop();
+                    }
+                    return;
+                }
                 state.room_busy = false;
+                state.room_cancel = None;
                 match result {
                     Ok(session) => {
                         let snapshot = session.snapshot();
@@ -232,13 +244,21 @@ pub fn snapshot_room_online(ui: &AppWindow, state: &mut AppState) {
 }
 
 pub fn sb_close_room(ui: &AppWindow, state: &mut AppState) {
+    // Invalidate any async startup/grant callback and cancel the
+    // startup in flight, so closing during startup cannot
+    // resurrect sidecars when the worker finishes.
+    state.room_generation = state.room_generation.wrapping_add(1);
+    if let Some(cancel) = state.room_cancel.take() {
+        cancel.cancel();
+    }
+    state.room_busy = false;
     if let Some(session) = state.room_session.take() {
         session.stop();
     }
     if let Some(entry_id) = state.room_entry_id.take() {
         if let Some(entry) = state.lib.get_mut(&entry_id) {
             if entry.network_mode == "room" {
-                entry.network_mode = "lan".to_string();
+                entry.set_network_mode("lan");
             }
         }
         persist(ui, state);
@@ -262,6 +282,8 @@ pub fn sb_room_grant(ui: &AppWindow, state: &mut AppState) {
     if state.room_busy {
         return;
     }
+    state.room_generation = state.room_generation.wrapping_add(1);
+    let generation = state.room_generation;
     state.room_busy = true;
     state.room_status = "Waiting for the system permission prompt…".to_string();
     sync_room_ui(ui, state);
@@ -273,6 +295,11 @@ pub fn sb_room_grant(ui: &AppWindow, state: &mut AppState) {
             .map_err(|e| e.to_string());
         let _ = slint::invoke_from_event_loop(move || {
             with_app(move |ui, state| {
+                if generation != state.room_generation {
+                    // Room closed while the prompt was up: do not
+                    // restart it.
+                    return;
+                }
                 state.room_busy = false;
                 match result {
                     Ok(()) => {
@@ -915,8 +942,7 @@ pub fn gs_join(ui: &AppWindow, state: &mut AppState, invite: &str, mode: i32) {
         return;
     }
     if let Some(entry) = state.lib.get_mut(&entry_id) {
-        entry.net = true;
-        entry.network_mode = "room".to_string();
+        entry.set_network_mode("room");
     }
     persist(ui, state);
     state.gs_join_status = format!(

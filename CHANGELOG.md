@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Network/room hardening (review phase 2): network is **off by
+  default** everywhere (code, persistence and docs agree; the
+  persisted `net`/`network_mode` pair must agree or it is
+  rejected, and an explicit off survives save/reload). Closing a
+  room during startup cancels it instead of resurrecting
+  sidecars. Room preflight only closes stale sidecars identified
+  by owner/session markers with a dead owner, revalidating PID
+  identity before signalling; another active session is never
+  touched. The broadcast reflector validates room-subnet
+  origins, expires peers, caps peers/ports/threads/state, and
+  rate-limits the relay path as well as capture. Bind sources
+  that are ancestors of the sandbox base (exposing every profile)
+  are refused.
+
 - Add **backup/export and restore** (Settings → Backup, per-game
   Export saves, `sandbox backup export|import`): a backup folder
   holds the library snapshot, covers and per-game saves/settings

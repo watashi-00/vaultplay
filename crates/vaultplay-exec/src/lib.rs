@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use vaultplay_core::{validate_limits, RunRequest, GAME_BIND_DST};
+use vaultplay_core::{valid_network_mode, validate_limits, RunRequest, GAME_BIND_DST, NETWORK_OFF};
 
 // Module map: `error` (ExecError), `host` (HostEnv/FsProbe),
 // `host_dlls` (i386/DLL provisioning), `validate` (bind/env/spawn

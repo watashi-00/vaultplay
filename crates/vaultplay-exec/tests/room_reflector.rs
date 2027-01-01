@@ -184,9 +184,11 @@ fn wrong_secret_packets_are_dropped() {
         },
     )
     .expect("encode");
-    attacker
-        .send_to(&forged, (Ipv4Addr::LOCALHOST, control))
-        .expect("send forged");
+    if let Err(e) = attacker.send_to(&forged, (Ipv4Addr::LOCALHOST, control)) {
+        eprintln!("skip: UDP send not permitted on this host: {e}");
+        reflector.stop();
+        return;
+    }
     std::thread::sleep(Duration::from_millis(500));
     let stats = reflector.stats();
     assert_eq!(
@@ -198,6 +200,84 @@ fn wrong_secret_packets_are_dropped() {
     assert_eq!(
         stats.reinjected.load(std::sync::atomic::Ordering::Relaxed),
         0
+    );
+    reflector.stop();
+}
+
+#[test]
+fn foreign_origin_and_relay_flood_are_dropped() {
+    let control = free_udp_port();
+    let reflector = start_reflector(
+        ReflectorConfig {
+            secret: "room-secret".to_string(),
+            own_ipv4: room_ip(1),
+            control_bind: Ipv4Addr::LOCALHOST,
+            control_port: control,
+            discovery_ports: vec![9999],
+            initial_peers: Vec::new(),
+            capture: CaptureMode::Off,
+            reinject_bind: Ipv4Addr::LOCALHOST,
+        },
+        logger(),
+    )
+    .expect("reflector");
+    let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("sender bind");
+    // Correct secret, but origin outside the room subnet: the
+    // reinjector must not spoof 8.8.8.8 into local games.
+    let foreign = vaultplay_core::encode_reflector_packet(
+        "room-secret",
+        &vaultplay_core::ReflectorPacket {
+            kind: vaultplay_core::ReflectorKind::Broadcast,
+            origin_ipv4: Ipv4Addr::new(8, 8, 8, 8),
+            origin_port: 51000,
+            discovery_port: 9999,
+            payload: b"spoof".to_vec(),
+        },
+    )
+    .expect("encode");
+    if let Err(e) = sender.send_to(&foreign, (Ipv4Addr::LOCALHOST, control)) {
+        eprintln!("skip: UDP send not permitted on this host: {e}");
+        reflector.stop();
+        return;
+    }
+    // Relay-path flood from a valid room origin: past the shared
+    // rate budget, packets drop instead of reinjecting unbounded.
+    for i in 0..400u32 {
+        let packet = vaultplay_core::encode_reflector_packet(
+            "room-secret",
+            &vaultplay_core::ReflectorPacket {
+                kind: vaultplay_core::ReflectorKind::Broadcast,
+                origin_ipv4: room_ip(9),
+                origin_port: 51000,
+                discovery_port: 9999,
+                payload: format!("query-{i}").into_bytes(),
+            },
+        )
+        .expect("encode");
+        let _ = sender.send_to(&packet, (Ipv4Addr::LOCALHOST, control));
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    let stats = reflector.stats();
+    assert_eq!(
+        stats
+            .dropped_subnet
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "{}",
+        stats.summary()
+    );
+    assert!(
+        stats
+            .dropped_rate
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0,
+        "relay flood must hit the rate limit: {}",
+        stats.summary()
+    );
+    assert!(
+        stats.reinjected.load(std::sync::atomic::Ordering::Relaxed) <= 300,
+        "{}",
+        stats.summary()
     );
     reflector.stop();
 }

@@ -34,6 +34,31 @@ pub(crate) const GENERIC_HOME_DIRS: &[&str] = &[
     "snap",
 ];
 
+/// Canonicalize as much of `path` as exists: the sandbox base may
+/// not be created yet when a command is built (`--print-cmd`), but
+/// a symlinked ancestor of it must still resolve so ancestor /
+/// profile checks compare real locations.
+pub(crate) fn canonicalize_lenient(path: &Path) -> PathBuf {
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(canon) = fs::canonicalize(current) {
+            let mut resolved = canon;
+            for part in suffix.iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        match (current.parent(), current.file_name()) {
+            (Some(parent), Some(name)) => {
+                suffix.push(name.to_os_string());
+                current = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
 pub(crate) fn is_steam_library_game(home: &Path, src: &Path) -> bool {
     // <steam base>/steamapps/common/<game>[/...] under the known bases.
     let bases = [
@@ -105,7 +130,7 @@ pub(crate) fn validate_bind_src(
     // trees (already the sandbox's own mounts), compared canonically so
     // a symlink into another profile still resolves outside and is
     // refused below. The profile root itself stays unbindable.
-    let canonical_base = fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+    let canonical_base = canonicalize_lenient(base);
     let own_profile = canonical_base.join("profiles").join(profile);
     if let Ok(own_profile) = fs::canonicalize(&own_profile) {
         if path_within(src, &own_profile.join("home"))
@@ -128,11 +153,21 @@ pub(crate) fn validate_bind_src(
         return Ok(warnings);
     }
     // Other profiles (and the base itself) are never bindable: that would
-    // cross the per-profile isolation boundary.
+    // cross the per-profile isolation boundary. Ancestors of the
+    // base/profiles tree are refused too: binding the folder that
+    // *contains* the base exposes every profile under it just as
+    // surely as binding `profiles/` itself (the own-profile
+    // home/work allowance above is a descendant, never an ancestor).
     let profiles = canonical_base.join("profiles");
     if src == canonical_base || path_within(src, &profiles) {
         return err(format!(
             "bind source {shown} is inside the sandbox base {}; profiles              are isolated from each other",
+            base.display()
+        ));
+    }
+    if canonical_base.starts_with(src) || profiles.starts_with(src) {
+        return err(format!(
+            "bind source {shown} is an ancestor of the sandbox base {};              it would expose every profile under it; bind the specific              game folder instead",
             base.display()
         ));
     }
@@ -215,9 +250,12 @@ pub(crate) fn validate_proton_dir(dir: &Path, base: &Path, host: &HostEnv) -> Re
             "proton directory {shown} is the real home directory (or a              parent of it); point --proton-dir at the Proton build folder"
         ));
     }
-    if path_within(&canonical, &base.join("profiles")) {
+    let canonical_base = canonicalize_lenient(base);
+    if path_within(&canonical, &canonical_base.join("profiles"))
+        || canonical_base.starts_with(&canonical)
+    {
         return err(format!(
-            "proton directory {shown} is inside a sandbox profile;              Proton must live outside the profiles it serves"
+            "proton directory {shown} is inside (or an ancestor of) the              sandbox profiles; Proton must live outside the profiles it serves"
         ));
     }
     if path_within(&canonical, &host.runtime_dir) {

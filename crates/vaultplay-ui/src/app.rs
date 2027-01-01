@@ -192,6 +192,13 @@ pub struct AppState {
     pub room_role: Option<vaultplay_exec::room::RoomRole>,
     pub room_entry_id: Option<String>,
     pub room_busy: bool,
+    /// Generation of the current room operation. Async startup /
+    /// grant callbacks capture it; closing (or starting another
+    /// room) increments it, so a stale callback can never
+    /// resurrect a closed room or clear a newer room's busy flag.
+    pub room_generation: u64,
+    /// Cancellation token for the room startup in flight.
+    pub room_cancel: Option<vaultplay_exec::room::RoomCancelToken>,
     pub room_status: String,
     pub room_last_state: String,
     pub room_log_lines: usize,
@@ -321,6 +328,8 @@ impl AppState {
             room_role: None,
             room_entry_id: None,
             room_busy: false,
+            room_generation: 0,
+            room_cancel: None,
             room_status: String::new(),
             room_last_state: String::new(),
             room_log_lines: 0,

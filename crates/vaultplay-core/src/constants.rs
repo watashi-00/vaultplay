@@ -63,4 +63,5 @@ pub(crate) const SETTINGS_RESERVED_KEYS: &[&str] = &[
     "proton_dir",
     "last_seen_version",
     "proton_onboarding_dismissed",
+    "network_mode",
 ];

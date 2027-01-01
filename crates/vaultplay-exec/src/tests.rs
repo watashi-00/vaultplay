@@ -938,6 +938,7 @@ fn etc_selective_refilter_and_resolv_order() {
     probe.resolv_target = Some(PathBuf::from("/run/systemd/resolve/stub-resolv.conf"));
     let mut r = req();
     r.net = true;
+    r.network_mode = "lan".to_string();
     let built = build_command(&base, &r, &ExecOptions::default(), &host(), &probe).expect("build");
     assert!(
         !argv_contains(&built.argv, "/etc/shadow"),
@@ -1354,4 +1355,112 @@ fn steam_bridge_binds_only_steamclient_and_sets_app_id() {
     assert!(build_command(&base, &r, &opts, &h2, &probe_with_etc()).is_err());
     let _ = fs::remove_dir_all(&base);
     let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn contradictory_network_request_rejected() {
+    let base = temp_base("netcontra");
+    fs::create_dir_all(&base).expect("mkdir base");
+    for (net, mode) in [
+        (true, "off"),
+        (false, "lan"),
+        (false, "room"),
+        (true, "banana"),
+        (false, ""),
+        (true, ""),
+    ] {
+        let mut r = req();
+        r.net = net;
+        r.network_mode = mode.to_string();
+        assert!(
+            build_command(
+                &base,
+                &r,
+                &ExecOptions::default(),
+                &host(),
+                &probe_with_etc()
+            )
+            .is_err(),
+            "net={net} mode={mode:?} must be rejected"
+        );
+    }
+    for (net, mode) in [(false, "off"), (true, "lan"), (true, "room")] {
+        let mut r = req();
+        r.net = net;
+        r.network_mode = mode.to_string();
+        assert!(
+            build_command(
+                &base,
+                &r,
+                &ExecOptions::default(),
+                &host(),
+                &probe_with_etc()
+            )
+            .is_ok(),
+            "net={net} mode={mode:?} must build"
+        );
+    }
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn bind_ancestor_of_profiles_rejected() {
+    // Base nested inside a would-be game folder: binding that
+    // folder (or any ancestor of the base) would expose every
+    // profile, even though the source is not *inside* profiles/.
+    let outer = temp_base("bindancestor");
+    let base = outer.join("vaultplay-data");
+    fs::create_dir_all(base.join("profiles/other/work")).expect("mkdir profiles");
+    fs::create_dir_all(outer.join("game")).expect("mkdir game");
+    let build_with = |src: PathBuf| {
+        let mut r = req();
+        r.binds = vec![Bind {
+            src,
+            dst: "/work/game".to_string(),
+            writable: false,
+        }];
+        build_command(
+            &base,
+            &r,
+            &ExecOptions::default(),
+            &host(),
+            &probe_with_etc(),
+        )
+    };
+    let outer_canon = fs::canonicalize(&outer).expect("canon outer");
+    for bad in [
+        outer_canon.clone(),
+        outer_canon.parent().unwrap().to_path_buf(),
+        fs::canonicalize(&base).unwrap(),
+    ] {
+        assert!(
+            build_with(bad.clone()).is_err(),
+            "ancestor bind {} must be refused",
+            bad.display()
+        );
+    }
+    // A sibling game folder stays allowed.
+    assert!(build_with(outer.join("game")).is_ok());
+    // Base not created yet, reached through a symlinked parent:
+    // the ancestor check still compares real locations.
+    std::os::unix::fs::symlink(&outer_canon, outer.join("link")).expect("symlink parent");
+    let future_base = outer.join("link/future-data");
+    let mut r = req();
+    r.binds = vec![Bind {
+        src: outer_canon.clone(),
+        dst: "/work/game".to_string(),
+        writable: false,
+    }];
+    assert!(
+        build_command(
+            &future_base,
+            &r,
+            &ExecOptions::default(),
+            &host(),
+            &probe_with_etc()
+        )
+        .is_err(),
+        "ancestor of a not-yet-created base must be refused"
+    );
+    let _ = fs::remove_dir_all(&outer);
 }

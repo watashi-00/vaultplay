@@ -76,7 +76,9 @@ pub struct Entry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub install_args: Vec<String>,
     /// "off" | "lan" | "room"; empty = legacy, derive from `net`.
-    /// New entries default to LAN (see Settings).
+    /// New entries default to "off" (see Settings). When present it
+    /// must agree with `net`; contradictory pairs are rejected on
+    /// load and on save.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub network_mode: String,
     /// How many instances of this game may run at once. Instance 1
@@ -186,7 +188,7 @@ impl Default for Entry {
             cover: None,
             launch_args: Vec::new(),
             install_args: Vec::new(),
-            network_mode: String::new(),
+            network_mode: NETWORK_OFF.to_string(),
             instances: 1,
             input_device: None,
             instance_inputs: Vec::new(),
@@ -228,9 +230,11 @@ pub struct Settings {
     pub last_seen_version: Option<String>,
     #[serde(default)]
     pub proton_onboarding_dismissed: bool,
-    /// Network mode for newly added games. LAN by default so local
-    /// multiplayer and localhost servers work out of the box; the
-    /// add flow shows it and Settings can switch it to "off".
+    /// Network mode for newly added games: "off" by default, so a
+    /// new game gets no connectivity until the user opts in (per
+    /// game, or by switching this default to "lan" in Settings).
+    /// Only "off"/"lan" are valid defaults; "room" is per-session.
+    /// Must agree with `net`.
     #[serde(default = "default_network_mode")]
     pub network_mode: String,
     #[serde(flatten)]
@@ -251,6 +255,36 @@ impl Default for Settings {
             network_mode: default_network_mode(),
             extra: Map::new(),
         }
+    }
+}
+
+impl Entry {
+    /// Set the network mode and the legacy `net` boolean together,
+    /// so the persisted pair can never contradict itself. Unknown
+    /// modes fail closed to "off".
+    pub fn set_network_mode(&mut self, mode: &str) {
+        let mode = if valid_network_mode(mode) {
+            mode
+        } else {
+            NETWORK_OFF
+        };
+        self.network_mode = mode.to_string();
+        self.net = mode != NETWORK_OFF;
+    }
+}
+
+impl Settings {
+    /// Set the default network mode for newly added games and the
+    /// legacy `net` boolean together. Only "off"/"lan" are valid
+    /// defaults; anything else (including "room") fails closed.
+    pub fn set_network_default(&mut self, mode: &str) {
+        let mode = if mode == NETWORK_LAN {
+            NETWORK_LAN
+        } else {
+            NETWORK_OFF
+        };
+        self.network_mode = mode.to_string();
+        self.net = mode != NETWORK_OFF;
     }
 }
 

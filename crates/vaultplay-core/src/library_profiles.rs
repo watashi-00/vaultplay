@@ -559,7 +559,7 @@ impl Library {
             installed_exe: None,
             cpu,
             mem,
-            net: self.settings.network_mode != NETWORK_OFF,
+            net: self.settings.net,
             write_game_dir: false,
             exe_snapshot: BTreeMap::new(),
             created: now_secs(),

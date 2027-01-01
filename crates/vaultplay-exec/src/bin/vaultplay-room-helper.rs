@@ -82,6 +82,7 @@ fn reflect() -> std::process::ExitCode {
             .and_then(|v| v.as_array())
             .map(|rows| {
                 rows.iter()
+                    .take(64)
                     .filter_map(|row| {
                         let room: Ipv4Addr = row.get("room")?.as_str()?.parse().ok()?;
                         let control: SocketAddrV4 = row.get("control")?.as_str()?.parse().ok()?;
@@ -97,6 +98,7 @@ fn reflect() -> std::process::ExitCode {
         .and_then(|v| v.as_array())
         .map(|rows| {
             rows.iter()
+                .take(64)
                 .filter_map(|row| row.as_u64())
                 .filter_map(|port| u16::try_from(port).ok())
                 .collect()

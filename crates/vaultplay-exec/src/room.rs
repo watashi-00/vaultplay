@@ -213,7 +213,11 @@ pub fn ensure_easytier(base: &Path, progress: &mut dyn FnMut(&str)) -> Result<Ea
     let parent = base.join("easytier");
     std::fs::create_dir_all(&parent)
         .map_err(|e| crate::io_error("cannot create EasyTier directory", &parent, &e))?;
-    let staging = parent.join(format!(".install-{}", std::process::id()));
+    let staging = parent.join(format!(
+        ".install-{}-{}",
+        std::process::id(),
+        new_session_id()
+    ));
     if staging.exists() {
         std::fs::remove_dir_all(&staging)
             .map_err(|e| crate::io_error("cannot clear EasyTier staging", &staging, &e))?;
@@ -423,6 +427,37 @@ pub struct RoomConfig {
     /// Reflector control address of the host peer, when it is not
     /// the invite host address + control port (same-machine tests).
     pub peer_control: Option<SocketAddrV4>,
+    /// Cancellation for async startup: closing the room while
+    /// provisioning/spawning is in flight cancels this token, and
+    /// `start_room` then stops anything it already spawned instead
+    /// of resurrecting sidecars after the close.
+    pub cancel: RoomCancelToken,
+}
+
+/// Cloneable cancellation token for room startup (generation
+/// guard lives in the caller; this is the cross-thread signal).
+#[derive(Clone, Debug, Default)]
+pub struct RoomCancelToken {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl RoomCancelToken {
+    pub fn new() -> RoomCancelToken {
+        RoomCancelToken::default()
+    }
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+    fn check(&self) -> Result<()> {
+        if self.is_cancelled() {
+            err("room startup cancelled")
+        } else {
+            Ok(())
+        }
+    }
 }
 
 impl RoomConfig {
@@ -439,6 +474,7 @@ impl RoomConfig {
             control_port: REFLECTOR_PORT,
             capture_bind_fallback: false,
             peer_control: None,
+            cancel: RoomCancelToken::new(),
         }
     }
 }
@@ -507,6 +543,7 @@ struct SessionInner {
 
 pub struct RoomSession {
     config: RoomConfig,
+    session_id: String,
     own_ipv4: Ipv4Addr,
     transport: RoomTransport,
     inner: Arc<Mutex<SessionInner>>,
@@ -546,6 +583,51 @@ fn random_guest_slot() -> u8 {
     ROOM_GUEST_MIN + (byte[0] % (ROOM_GUEST_MAX - ROOM_GUEST_MIN + 1))
 }
 
+/// Environment markers identifying a managed sidecar's owner and
+/// session. Preflight only ever kills a sidecar carrying these
+/// markers whose owner process is provably dead; anything else
+/// (another active VaultPlay, another user, a legacy sidecar with
+/// no marker) is left untouched.
+const SESSION_ENV: &str = "VAULTPLAY_ROOM_SESSION";
+const OWNER_PID_ENV: &str = "VAULTPLAY_ROOM_OWNER_PID";
+const OWNER_START_ENV: &str = "VAULTPLAY_ROOM_OWNER_START";
+
+fn new_session_id() -> String {
+    let mut bytes = [0u8; 16];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .is_err()
+    {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        bytes[..8].copy_from_slice(&(std::process::id() as u64).to_le_bytes());
+        bytes[8..].copy_from_slice(&(nanos as u64).to_le_bytes());
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Process start time from `/proc/<pid>/stat` (field 22). Together
+/// with the pid it identifies one process incarnation: a reused
+/// pid has a different start time.
+fn proc_start_time(pid: i32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // comm may contain spaces/parens; fields after the last ')'
+    // start at field 3 (state), so starttime (22) is index 19.
+    let rest = stat.rsplit_once(')')?.1;
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+fn owner_alive(owner_pid: i32, owner_start: Option<u64>) -> bool {
+    match (proc_start_time(owner_pid), owner_start) {
+        (Some(actual), Some(expected)) => actual == expected,
+        // Owner identity unverifiable: treat as alive (fail safe,
+        // never kill on a guess).
+        _ => Path::new(&format!("/proc/{owner_pid}")).exists(),
+    }
+}
+
 /// Die with the parent: a crashed/closed VaultPlay must not leave
 /// easytier-core holding vaultplay0 (the next room then exits 1 on
 /// the TUN/address collision) or a reflector holding sockets.
@@ -566,14 +648,150 @@ fn die_with_parent(command: &mut Command) {
     }
 }
 
-/// Kill stale managed sidecars from a previous VaultPlay instance
-/// before starting a room. Only exact managed binaries count:
-/// easytier-core with `--dev-name vaultplay0`, and helper `reflect`.
-/// Anything else on the machine is never touched.
-fn preflight_stale_sidecars(core: &Path, helper: Option<&Path>, progress: &mut dyn FnMut(&str)) {
+/// One process as seen in /proc, for preflight classification and
+/// PID-identity revalidation before any signal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProcSnapshot {
+    pid: i32,
+    start_time: Option<u64>,
+    exe: PathBuf,
+    cmdline: Vec<String>,
+    uid: Option<u32>,
+    session: Option<String>,
+    owner_pid: Option<i32>,
+    owner_start: Option<u64>,
+}
+
+fn read_snapshot(pid: i32) -> Option<ProcSnapshot> {
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    let exe = std::fs::read_link(proc_dir.join("exe")).unwrap_or_default();
+    let cmdline = std::fs::read(proc_dir.join("cmdline")).unwrap_or_default();
+    let cmdline: Vec<String> = cmdline
+        .split(|b| *b == 0)
+        .filter(|a| !a.is_empty())
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    // environ is readable only for our own processes; a foreign
+    // user's sidecar yields no markers and is never touched.
+    let environ = std::fs::read(proc_dir.join("environ")).unwrap_or_default();
+    let env_value = |key: &str| -> Option<String> {
+        environ
+            .split(|b| *b == 0)
+            .filter_map(|entry| {
+                let entry = String::from_utf8_lossy(entry);
+                entry
+                    .strip_prefix(key)
+                    .and_then(|rest| rest.strip_prefix('='))
+                    .map(str::to_string)
+            })
+            .next()
+    };
+    let uid = std::fs::read_to_string(proc_dir.join("status"))
+        .ok()
+        .and_then(|status| {
+            status.lines().find_map(|line| {
+                line.strip_prefix("Uid:")
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|uid| uid.parse().ok())
+            })
+        });
+    Some(ProcSnapshot {
+        pid,
+        start_time: proc_start_time(pid),
+        exe,
+        cmdline,
+        uid,
+        session: env_value(SESSION_ENV).filter(|s| !s.is_empty()),
+        owner_pid: env_value(OWNER_PID_ENV).and_then(|v| v.parse().ok()),
+        owner_start: env_value(OWNER_START_ENV).and_then(|v| v.parse().ok()),
+    })
+}
+
+fn is_managed_sidecar(snap: &ProcSnapshot, core_canon: &Path, helper_canon: Option<&Path>) -> bool {
+    let is_easytier = snap.exe == core_canon
+        && snap
+            .cmdline
+            .windows(2)
+            .any(|w| w[0] == "--dev-name" && w[1] == ROOM_DEV_NAME);
+    let is_reflector = helper_canon == Some(snap.exe.as_path())
+        && snap.cmdline.get(1).map(String::as_str) == Some("reflect");
+    is_easytier || is_reflector
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidecarDecision {
+    /// Marked sidecar whose owner is provably dead: safe to close.
+    Stale,
+    /// Another active session (or another user): never touch.
+    ForeignActive,
+    /// No owner/session marker (legacy or unreadable): never touch.
+    Unknown,
+}
+
+fn classify_sidecar(
+    snap: &ProcSnapshot,
+    self_pid: i32,
+    self_uid: u32,
+    owner_is_alive: impl Fn(i32, Option<u64>) -> bool,
+) -> SidecarDecision {
+    if snap.pid == self_pid {
+        return SidecarDecision::ForeignActive;
+    }
+    if snap.uid != Some(self_uid) {
+        return SidecarDecision::ForeignActive;
+    }
+    let (Some(_session), Some(owner_pid), Some(owner_start)) =
+        (&snap.session, snap.owner_pid, snap.owner_start)
+    else {
+        return SidecarDecision::Unknown;
+    };
+    if owner_pid <= 0 || owner_start == 0 {
+        // Marker present but owner identity unverifiable.
+        return SidecarDecision::Unknown;
+    }
+    if owner_pid == self_pid || owner_is_alive(owner_pid, snap.owner_start) {
+        return SidecarDecision::ForeignActive;
+    }
+    SidecarDecision::Stale
+}
+
+/// Same process incarnation as captured earlier? PID reuse, an
+/// exec, or a different session all fail this, so a signal is
+/// never delivered to whatever now holds the pid.
+fn identity_matches(captured: &ProcSnapshot, current: Option<&ProcSnapshot>) -> bool {
+    match current {
+        Some(current) => {
+            current.pid == captured.pid
+                && current.start_time.is_some()
+                && current.start_time == captured.start_time
+                && current.exe == captured.exe
+                && current.cmdline == captured.cmdline
+                && current.session == captured.session
+                && current.owner_pid == captured.owner_pid
+        }
+        None => false,
+    }
+}
+
+/// Close stale managed sidecars from a previous VaultPlay
+/// instance before starting a room. Only a sidecar carrying our
+/// owner/session markers whose owner process is provably dead is
+/// signalled, and its PID identity is revalidated immediately
+/// before SIGTERM and again before SIGKILL. Another active
+/// session's sidecars, another user's, and unmarked legacy
+/// sidecars are reported and left alone.
+fn preflight_stale_sidecars(
+    core: &Path,
+    helper: Option<&Path>,
+    cancel: &RoomCancelToken,
+    progress: &mut dyn FnMut(&str),
+) {
     let core_canon = std::fs::canonicalize(core).unwrap_or_else(|_| core.to_path_buf());
     let helper_canon = helper.map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
-    let mut stale: Vec<i32> = Vec::new();
+    let self_pid = std::process::id() as i32;
+    let self_uid = unsafe { libc::geteuid() };
+    let mut stale: Vec<ProcSnapshot> = Vec::new();
+    let mut skipped = 0usize;
     if let Ok(entries) = std::fs::read_dir("/proc") {
         for entry in entries.flatten() {
             let Some(pid) = entry
@@ -583,52 +801,59 @@ fn preflight_stale_sidecars(core: &Path, helper: Option<&Path>, progress: &mut d
             else {
                 continue;
             };
-            if pid == std::process::id() as i32 {
+            if pid == self_pid {
                 continue;
             }
-            let exe = std::fs::read_link(entry.path().join("exe")).unwrap_or_default();
-            let cmdline = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
-            let args: Vec<String> = cmdline
-                .split(|b| *b == 0)
-                .filter(|a| !a.is_empty())
-                .map(|a| String::from_utf8_lossy(a).into_owned())
-                .collect();
-            let is_easytier = exe == core_canon
-                && args
-                    .windows(2)
-                    .any(|w| w[0] == "--dev-name" && w[1] == ROOM_DEV_NAME);
-            let is_reflector = helper_canon.as_deref() == Some(exe.as_path())
-                && args.get(1).map(String::as_str) == Some("reflect");
-            if is_easytier || is_reflector {
-                stale.push(pid);
+            let Some(snap) = read_snapshot(pid) else {
+                continue;
+            };
+            if !is_managed_sidecar(&snap, &core_canon, helper_canon.as_deref()) {
+                continue;
+            }
+            match classify_sidecar(&snap, self_pid, self_uid, owner_alive) {
+                SidecarDecision::Stale => stale.push(snap),
+                SidecarDecision::ForeignActive | SidecarDecision::Unknown => skipped += 1,
             }
         }
     }
-    if stale.is_empty() {
+    if skipped > 0 {
+        progress(&format!(
+            "Leaving {skipped} room sidecar(s) from another/unknown session untouched."
+        ));
+    }
+    if stale.is_empty() || cancel.is_cancelled() {
         return;
     }
+    let pids: Vec<i32> = stale.iter().map(|snap| snap.pid).collect();
     progress(&format!(
-        "Closing stale room sidecar(s) from a previous session: {stale:?}…"
+        "Closing stale room sidecar(s) from a previous session: {pids:?}…"
     ));
-    for pid in &stale {
-        unsafe { libc::kill(*pid, libc::SIGTERM) };
+    for snap in &stale {
+        if identity_matches(snap, read_snapshot(snap.pid).as_ref()) {
+            unsafe { libc::kill(snap.pid, libc::SIGTERM) };
+        }
     }
     let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
+    while Instant::now() < deadline && !cancel.is_cancelled() {
         if stale
             .iter()
-            .all(|pid| !Path::new(&format!("/proc/{pid}")).exists())
+            .all(|snap| !identity_matches(snap, read_snapshot(snap.pid).as_ref()))
             && !tun_interface_up()
         {
             return;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    for pid in &stale {
-        unsafe { libc::kill(*pid, libc::SIGKILL) };
+    if cancel.is_cancelled() {
+        return;
+    }
+    for snap in &stale {
+        if identity_matches(snap, read_snapshot(snap.pid).as_ref()) {
+            unsafe { libc::kill(snap.pid, libc::SIGKILL) };
+        }
     }
     let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline && tun_interface_up() {
+    while Instant::now() < deadline && tun_interface_up() && !cancel.is_cancelled() {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -642,9 +867,15 @@ fn tun_interface_up() -> bool {
 /// threads. Returns once processes are spawned; readiness and
 /// peer state arrive through `snapshot()`.
 pub fn start_room(config: RoomConfig, progress: &mut dyn FnMut(&str)) -> Result<Arc<RoomSession>> {
+    // Cancellation checkpoints across the whole async startup:
+    // a close during provisioning, preflight or spawning must not
+    // resurrect sidecars afterwards.
+    config.cancel.check()?;
     let binaries = ensure_easytier(&config.base, progress)?;
+    config.cancel.check()?;
     let helper = find_room_helper();
-    preflight_stale_sidecars(&binaries.core, helper.as_deref(), progress);
+    preflight_stale_sidecars(&binaries.core, helper.as_deref(), &config.cancel, progress);
+    config.cancel.check()?;
     let prerequisites = room_prerequisites(&config.base);
     let (transport, degraded_reason) = if !config.prefer_tun {
         (RoomTransport::NoTun, Some("no-TUN requested".to_string()))
@@ -715,10 +946,25 @@ pub fn start_room(config: RoomConfig, progress: &mut dyn FnMut(&str)) -> Result<
     ] {
         command.env_remove(key);
     }
+    // Owner/session markers for preflight (see classify_sidecar).
+    let session_id = new_session_id();
+    command.env(SESSION_ENV, &session_id);
+    command.env(OWNER_PID_ENV, std::process::id().to_string());
+    command.env(
+        OWNER_START_ENV,
+        proc_start_time(std::process::id() as i32)
+            .unwrap_or(0)
+            .to_string(),
+    );
     die_with_parent(&mut command);
+    config.cancel.check()?;
     let mut child = command
         .spawn()
         .map_err(|e| ExecError::Message(format!("cannot start easytier-core {}: {e}", argv[0])))?;
+    if config.cancel.is_cancelled() {
+        terminate(&mut child);
+        return err("room startup cancelled");
+    }
     let inner = Arc::new(Mutex::new(SessionInner {
         state: RoomState::Starting,
         peers: Vec::new(),
@@ -759,6 +1005,7 @@ pub fn start_room(config: RoomConfig, progress: &mut dyn FnMut(&str)) -> Result<
         helper_child: Mutex::new(None),
         helper_stdin: Mutex::new(None),
         threads: Mutex::new(Vec::new()),
+        session_id,
         config,
     });
     push_log(
@@ -799,6 +1046,11 @@ pub fn start_room(config: RoomConfig, progress: &mut dyn FnMut(&str)) -> Result<
         }
     }
 
+    if session.config.cancel.is_cancelled() {
+        session.stop();
+        return err("room startup cancelled");
+    }
+
     // Supervisor: peer polling, TUN verification, guest slot
     // collision re-roll is handled by reporting; see snapshot.
     {
@@ -810,6 +1062,10 @@ pub fn start_room(config: RoomConfig, progress: &mut dyn FnMut(&str)) -> Result<
     }
     if let Ok(mut slot) = session.threads.lock() {
         slot.extend(threads);
+    }
+    if session.config.cancel.is_cancelled() {
+        session.stop();
+        return err("room startup cancelled");
     }
     Ok(session)
 }
@@ -857,6 +1113,14 @@ impl RoomSession {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        command.env(SESSION_ENV, &self.session_id);
+        command.env(OWNER_PID_ENV, std::process::id().to_string());
+        command.env(
+            OWNER_START_ENV,
+            proc_start_time(std::process::id() as i32)
+                .unwrap_or(0)
+                .to_string(),
+        );
         die_with_parent(&mut command);
         let mut child = command.spawn().map_err(|e| {
             ExecError::Message(format!(
@@ -1189,5 +1453,181 @@ mod tests {
             let slot = random_guest_slot();
             assert!((ROOM_GUEST_MIN..=ROOM_GUEST_MAX).contains(&slot));
         }
+    }
+    fn snap(pid: i32, uid: Option<u32>, session: Option<&str>, owner: Option<i32>) -> ProcSnapshot {
+        ProcSnapshot {
+            pid,
+            start_time: Some(12345),
+            exe: PathBuf::from("/opt/easytier-core"),
+            cmdline: vec![
+                "/opt/easytier-core".into(),
+                "--dev-name".into(),
+                ROOM_DEV_NAME.into(),
+            ],
+            uid,
+            session: session.map(str::to_string),
+            owner_pid: owner,
+            owner_start: owner.map(|_| 999),
+        }
+    }
+
+    #[test]
+    fn preflight_classification_never_touches_foreign_or_unknown() {
+        let alive = |_: i32, _: Option<u64>| true;
+        let dead = |_: i32, _: Option<u64>| false;
+        // Marked, owner dead: stale.
+        assert_eq!(
+            classify_sidecar(
+                &snap(4242, Some(1000), Some("s1"), Some(111)),
+                222,
+                1000,
+                dead
+            ),
+            SidecarDecision::Stale
+        );
+        // Marked, owner alive: another active session.
+        assert_eq!(
+            classify_sidecar(
+                &snap(4242, Some(1000), Some("s1"), Some(111)),
+                222,
+                1000,
+                alive
+            ),
+            SidecarDecision::ForeignActive
+        );
+        // Owner is this process: an active room here.
+        assert_eq!(
+            classify_sidecar(
+                &snap(4242, Some(1000), Some("s1"), Some(222)),
+                222,
+                1000,
+                dead
+            ),
+            SidecarDecision::ForeignActive
+        );
+        // Another user, even with markers and a dead owner.
+        assert_eq!(
+            classify_sidecar(
+                &snap(4242, Some(1001), Some("s1"), Some(111)),
+                222,
+                1000,
+                dead
+            ),
+            SidecarDecision::ForeignActive
+        );
+        // Legacy/unmarked: unknown, untouched.
+        assert_eq!(
+            classify_sidecar(&snap(4242, Some(1000), None, None), 222, 1000, dead),
+            SidecarDecision::Unknown
+        );
+        assert_eq!(
+            classify_sidecar(&snap(4242, None, Some("s1"), Some(111)), 222, 1000, dead),
+            SidecarDecision::ForeignActive
+        );
+    }
+
+    #[test]
+    fn pid_identity_revalidation_catches_reuse() {
+        let captured = snap(4242, Some(1000), Some("s1"), Some(111));
+        assert!(identity_matches(&captured, Some(&captured.clone())));
+        let mut reused = captured.clone();
+        reused.start_time = Some(54321);
+        assert!(!identity_matches(&captured, Some(&reused)));
+        let mut execed = captured.clone();
+        execed.exe = PathBuf::from("/usr/bin/sleep");
+        assert!(!identity_matches(&captured, Some(&execed)));
+        let mut other_session = captured.clone();
+        other_session.session = Some("s2".into());
+        assert!(!identity_matches(&captured, Some(&other_session)));
+        assert!(!identity_matches(&captured, None));
+    }
+
+    #[test]
+    fn cancelled_startup_spawns_nothing() {
+        let base =
+            std::env::temp_dir().join(format!("vaultplay-room-cancel-{}", std::process::id()));
+        let invite = RoomInvite::mint("Game", &[3u8; 16]);
+        let config = RoomConfig::new(base, invite, RoomRole::Host);
+        config.cancel.cancel();
+        let mut progress = |_: &str| {};
+        let error = match start_room(config, &mut progress) {
+            Ok(_) => panic!("cancelled startup must fail"),
+            Err(e) => e.to_string(),
+        };
+        assert!(error.contains("cancelled"), "{error}");
+    }
+
+    #[test]
+    fn preflight_leaves_foreign_session_and_closes_stale() {
+        // Fake easytier-core: a python copy that sleeps, invoked
+        // with the managed cmdline shape and owner markers.
+        let python = std::env::var("PATH")
+            .unwrap_or_default()
+            .split(':')
+            .map(|dir| Path::new(dir).join("python3"))
+            .find(|candidate| executable(candidate));
+        let Some(python) = python else {
+            eprintln!("skip: python3 not found");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "vaultplay-preflight-{}-{}",
+            std::process::id(),
+            new_session_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = dir.join("easytier-core");
+        std::fs::copy(&python, &core).unwrap();
+        let spawn_fake = |owner_pid: i32, owner_start: u64| {
+            Command::new(&core)
+                .args([
+                    "-c",
+                    "import time; time.sleep(30)",
+                    "--dev-name",
+                    ROOM_DEV_NAME,
+                ])
+                .env(SESSION_ENV, new_session_id())
+                .env(OWNER_PID_ENV, owner_pid.to_string())
+                .env(OWNER_START_ENV, owner_start.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        // Foreign active: owner is this (alive) test process.
+        let self_pid = std::process::id() as i32;
+        let mut foreign = spawn_fake(self_pid, proc_start_time(self_pid).unwrap_or(0));
+        // Stale: owner already exited.
+        let mut short = Command::new(&core)
+            .args(["-c", "pass"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let dead_pid = short.id() as i32;
+        let dead_start = proc_start_time(dead_pid).unwrap_or(0);
+        short.wait().unwrap();
+        let mut stale = spawn_fake(dead_pid, dead_start);
+        std::thread::sleep(Duration::from_millis(200));
+        let cancel = RoomCancelToken::new();
+        let mut progress = |_: &str| {};
+        preflight_stale_sidecars(&core, None, &cancel, &mut progress);
+        assert!(
+            foreign.try_wait().unwrap().is_none(),
+            "foreign active sidecar must be untouched"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while stale.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            stale.try_wait().unwrap().is_some(),
+            "stale sidecar must be closed"
+        );
+        let _ = foreign.kill();
+        let _ = foreign.wait();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

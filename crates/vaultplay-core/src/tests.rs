@@ -208,18 +208,20 @@ fn direct_game_playable_and_net_toggle() {
     assert_eq!(direct.kind, "game");
     assert!(lib.playable(&direct));
     assert_eq!(lib.status(&direct), "Ready");
-    // New games default to LAN so local multiplayer works.
+    // New games default to network off everywhere: entry, request
+    // and settings agree.
+    assert!(!direct.net);
+    assert_eq!(direct.network_mode, "off");
+    assert!(!lib.settings.net);
+    assert_eq!(lib.settings.network_mode, "off");
     let request = lib.play_request(&direct).unwrap();
-    assert!(request.net);
-    assert_eq!(request.network_mode, "lan");
+    assert!(!request.net);
+    assert_eq!(request.network_mode, "off");
     assert_eq!(request.cwd.as_deref(), Some(GAME_BIND_DST));
-    lib.update_entry(&direct.id, |e| {
-        e.net = false;
-        e.network_mode = "off".to_string();
-    })
-    .unwrap();
+    lib.update_entry(&direct.id, |e| e.set_network_mode("lan"))
+        .unwrap();
     let entry = lib.get(&direct.id).unwrap().clone();
-    assert!(!lib.play_request(&entry).unwrap().net);
+    assert!(lib.play_request(&entry).unwrap().net);
     // Extra instances get their own profile/prefix.
     let second = lib.play_request_instance(&entry, 2).unwrap();
     assert_eq!(second.profile, format!("{}-2", entry.profile));
@@ -958,6 +960,10 @@ fn flock_held_lock_survives_backdated_mtime_and_drop_keeps_file() {
 
 #[test]
 fn quarantine_preservation_failure_blocks_save_and_keeps_original() {
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skip: root bypasses the read-only directory this test relies on");
+        return;
+    }
     let td = TempDir::new();
     std::fs::create_dir_all(td.base()).unwrap();
     let data = serde_json::json!({
@@ -1897,4 +1903,89 @@ fn legacy_preset_and_per_game_proton_override_persist() {
     assert_eq!(discrete_only.gpu_preference, GPU_AUTO);
     assert!(validate_proton_dir(Some("relative/Proton")).is_err());
     assert_eq!(validate_proton_dir(Some("  ")).unwrap(), None);
+}
+
+#[test]
+fn network_off_survives_save_reload_and_contradictions_rejected() {
+    // Settings off (explicitly chosen after being on) round-trips:
+    // the old parse dropped network_mode into `extra`, resurrecting
+    // the LAN default on reload.
+    let td = TempDir::new();
+    let mut lib = open(&td);
+    lib.settings.set_network_default("lan");
+    lib.save().unwrap();
+    let mut lib = open(&td);
+    assert!(lib.settings.net);
+    assert_eq!(lib.settings.network_mode, "lan");
+    lib.settings.set_network_default("off");
+    let game = add(&mut lib, &td.exe("Off Game/game.exe", 5000));
+    assert_eq!(game.network_mode, "off");
+    lib.save().unwrap();
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(td.base().join("library.json")).unwrap()).unwrap();
+    assert_eq!(saved["settings"]["net"], false);
+    assert_eq!(saved["settings"]["network_mode"], "off");
+    assert_eq!(saved["entries"][0]["net"], false);
+    assert_eq!(saved["entries"][0]["network_mode"], "off");
+    let lib = open(&td);
+    assert!(!lib.settings.net);
+    assert_eq!(lib.settings.network_mode, "off");
+    let entry = lib.get(&game.id).unwrap();
+    assert!(!entry.net);
+    assert_eq!(entry.network_mode, "off");
+    assert!(!lib.play_request(entry).unwrap().net);
+
+    // Contradictory entry pair: quarantined, not guessed.
+    // Contradictory settings pair: reset to off with a notice.
+    // Unknown mode: quarantined. Legacy net-only still derives.
+    let td = TempDir::new();
+    std::fs::create_dir_all(td.base()).unwrap();
+    let data = serde_json::json!({
+        "schema_version": 2,
+        "entries": [
+            {"id": "contra", "name": "Contra", "profile": "contra",
+             "source_exe": "/g/contra/game.exe", "kind": "game",
+             "net": true, "network_mode": "off"},
+            {"id": "contra2", "name": "Contra2", "profile": "contra2",
+             "source_exe": "/g/contra2/game.exe", "kind": "game",
+             "net": false, "network_mode": "room"},
+            {"id": "bogus", "name": "Bogus", "profile": "bogus",
+             "source_exe": "/g/bogus/game.exe", "kind": "game",
+             "net": true, "network_mode": "banana"},
+            {"id": "legacy", "name": "Legacy", "profile": "legacy",
+             "source_exe": "/g/legacy/game.exe", "kind": "game",
+             "net": true},
+            {"id": "mode-only", "name": "ModeOnly", "profile": "mode-only",
+             "source_exe": "/g/mode/game.exe", "kind": "game",
+             "network_mode": "off"}
+        ],
+        "profiles": [{"id": "default", "name": "Default"}],
+        "active_profile": "default",
+        "settings": {"net": true, "network_mode": "off"}
+    });
+    std::fs::write(
+        td.base().join("library.json"),
+        serde_json::to_vec(&data).unwrap(),
+    )
+    .unwrap();
+    let lib = open(&td);
+    let ids: Vec<&str> = lib.entries.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, ["legacy", "mode-only"], "notices: {:?}", lib.notices);
+    assert_eq!(lib.get("legacy").unwrap().network_mode, "lan");
+    assert!(lib.get("legacy").unwrap().net);
+    assert!(!lib.get("mode-only").unwrap().net);
+    assert!(!lib.settings.net);
+    assert_eq!(lib.settings.network_mode, "off");
+    assert!(
+        lib.notices.iter().any(|n| n.contains("contradictory")),
+        "{:?}",
+        lib.notices
+    );
+
+    // In-memory contradiction cannot be saved either.
+    let td = TempDir::new();
+    let mut lib = open(&td);
+    let game = add(&mut lib, &td.exe("Save Game/game.exe", 5000));
+    lib.get_mut(&game.id).unwrap().net = true; // mode stays "off"
+    assert!(lib.save().is_err());
 }

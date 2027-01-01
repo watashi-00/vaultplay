@@ -338,6 +338,19 @@ fn validate_request(
         Some(_) => {}
         None => return err(format!("--mem expects a size like 4G, got {mem:?}")),
     }
+    // net and network_mode are two spellings of one decision; a
+    // contradictory pair (net=true, mode="off" above all) must
+    // never reach namespace assembly, where `net` alone decides.
+    if req.network_mode.is_empty()
+        || !valid_network_mode(&req.network_mode)
+        || req.net != (req.network_mode != NETWORK_OFF)
+    {
+        return err(format!(
+            "contradictory network settings: net={} with network_mode={:?} \
+             (expected off, lan or room, agreeing with net)",
+            req.net, req.network_mode
+        ));
+    }
     if !(8..=65536).contains(&req.pids) {
         return err(format!(
             "--pids must be between 8 and 65536, got {}",

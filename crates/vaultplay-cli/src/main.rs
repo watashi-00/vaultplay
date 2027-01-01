@@ -1112,6 +1112,16 @@ fn cmd_room(args: &[String]) -> i32 {
                 config.control_port = port;
             }
             config.peer_control = peer_control;
+            // Ctrl-C during startup cancels it instead of letting
+            // sidecars spawn after the user asked to close.
+            let stop = install_stop_signal_handler();
+            let cancel = config.cancel.clone();
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                cancel.cancel();
+            });
             let mut progress = |message: &str| println!("{message}");
             let session = match start_room(config, &mut progress) {
                 Ok(session) => session,
@@ -1125,7 +1135,6 @@ fn cmd_room(args: &[String]) -> i32 {
                 snapshot.own_ipv4,
                 snapshot.host_ipv4
             );
-            let stop = install_stop_signal_handler();
             let mut printed_logs = 0usize;
             let mut last_state = String::new();
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {

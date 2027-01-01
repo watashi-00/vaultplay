@@ -1385,6 +1385,10 @@ pub fn timer_tick(ui: &AppWindow, state: &mut AppState) {
 pub fn request_close(ui: &AppWindow, state: &mut AppState) -> bool {
     // Returns true when the window may close now.
     if state.running.is_none() || state.close_confirmed {
+        state.room_generation = state.room_generation.wrapping_add(1);
+        if let Some(cancel) = state.room_cancel.take() {
+            cancel.cancel();
+        }
         if let Some(session) = state.room_session.take() {
             session.stop();
         }
