@@ -4,6 +4,7 @@
 //! search/sort. No UI and no process spawning: the executor contract is
 //! the typed [`RunRequest`].
 
+mod backup;
 mod covers;
 mod dll_catalog;
 mod features;
@@ -13,6 +14,7 @@ mod pe;
 mod room;
 pub mod sha256;
 
+pub use backup::*;
 pub use covers::{fetch_url_capped, find_steam_cover, COVER_CAP, STEAM_RESPONSE_CAP};
 pub use dll_catalog::*;
 pub use features::*;

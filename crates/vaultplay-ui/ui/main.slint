@@ -1240,6 +1240,7 @@ export component AppWindow inherits Window {
     in property <bool> d-primary-install: false;
     in property <string> d-hint: "";
     in property <bool> d-can-clear: false;
+    in property <bool> d-can-reinstall: false;
     in property <bool> d-running: false;
     in property <bool> d-is-setup: false;
     in property <bool> d-removing: false;
@@ -1388,6 +1389,10 @@ export component AppWindow inherits Window {
     callback browse-exe();
     callback clear-installed();
     callback remove-game();
+    callback export-backup();
+    callback import-backup();
+    callback export-game-backup();
+    callback reinstall-game();
     callback sb-profile-changed(int);
     callback sb-category-changed(int);
     callback sb-net-toggled(bool);
@@ -2255,6 +2260,22 @@ export component AppWindow inherits Window {
                                         btn-enabled: !root.busy && !root.d-removing;
                                         width: 170px;
                                         clicked => { root.clear-installed(); }
+                                    }
+                                    Btn {
+                                        text: "Export saves";
+                                        has-icon: true;
+                                        icon: @image-url("../assets/download.svg");
+                                        btn-enabled: !root.busy && !root.d-removing;
+                                        width: 170px;
+                                        clicked => { root.export-game-backup(); }
+                                    }
+                                    if root.d-can-reinstall: Btn {
+                                        text: "Reinstall";
+                                        has-icon: true;
+                                        icon: @image-url("../assets/download.svg");
+                                        btn-enabled: !root.busy && !root.d-removing;
+                                        width: 150px;
+                                        clicked => { root.reinstall-game(); }
                                     }
                                     Rectangle { horizontal-stretch: 1; }
                                     Btn {
@@ -3457,6 +3478,38 @@ export component AppWindow inherits Window {
                                             width: 200px;
                                             btn-enabled: !root.import-loading;
                                             clicked => { root.import-steam(); }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                border-radius: 10px;
+                                VerticalLayout {
+                                    padding: 18px;
+                                    spacing: 12px;
+                                    SectionTitle { text: "Backup"; }
+                                    Text {
+                                        text: "Export the library, covers and per-game saves/settings to a backup folder. The installed game itself is not copied; it reinstalls from its source. Import merges a backup back in and never overwrites games already in the library.";
+                                        color: Theme.muted;
+                                        font-size: 13px;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Btn {
+                                            text: "Export backup…";
+                                            width: 200px;
+                                            clicked => { root.export-backup(); }
+                                        }
+                                        Btn {
+                                            text: "Import backup…";
+                                            width: 200px;
+                                            clicked => { root.import-backup(); }
                                         }
                                         Rectangle { horizontal-stretch: 1; }
                                     }

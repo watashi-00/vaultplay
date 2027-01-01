@@ -684,3 +684,141 @@ pub fn sb_category_changed(ui: &AppWindow, state: &mut AppState, index: i32) {
     refresh_library(ui, state);
     refresh_detail(ui, state, false);
 }
+
+// --------------------------------------------------------------------
+// Backup/export, restore and reinstall (issue #3)
+// --------------------------------------------------------------------
+
+fn backup_stamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn export_backup_clicked(ui: &AppWindow, state: &mut AppState) {
+    export_backup_flow(ui, state, None);
+}
+
+pub fn export_game_backup_clicked(ui: &AppWindow, state: &mut AppState) {
+    let Some(entry_id) = state.detail_id.clone() else {
+        return;
+    };
+    export_backup_flow(ui, state, Some(entry_id));
+}
+
+fn export_backup_flow(ui: &AppWindow, state: &mut AppState, only: Option<String>) {
+    if state.running.is_some() {
+        show_error(
+            ui,
+            state,
+            "stop the running game before exporting a backup, so saves are not copied mid-write",
+        );
+        return;
+    }
+    if !persist(ui, state) {
+        return;
+    }
+    let base = state.base.clone();
+    std::thread::spawn(move || {
+        let picked = rfd::FileDialog::new()
+            .set_title("Choose where to create the backup folder")
+            .pick_folder();
+        let Some(folder) = picked else {
+            return;
+        };
+        let name = match &only {
+            Some(id) => format!("vaultplay-{id}-backup-{}", backup_stamp()),
+            None => format!("vaultplay-backup-{}", backup_stamp()),
+        };
+        let dest = folder.join(name);
+        let result = Library::open(base)
+            .and_then(|lib| lib.export_backup(&dest, only.as_deref()))
+            .map_err(|e| format!("{e}"));
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(move |ui, state| {
+                match result {
+                Ok(report) => show_info(
+                    ui,
+                    state,
+                    &format!(
+                        "Backup exported to {} ({} game(s), {} file(s)). The installed game itself is not copied; it reinstalls from its source.",
+                        report.path.display(),
+                        report.entries,
+                        report.files
+                    ),
+                ),
+                Err(e) => show_error(ui, state, &format!("could not export backup: {e}")),
+            }
+            });
+        });
+    });
+}
+
+pub fn import_backup_clicked(ui: &AppWindow, state: &mut AppState) {
+    if state.running.is_some() {
+        show_error(ui, state, "stop the running game before importing a backup");
+        return;
+    }
+    if !persist(ui, state) {
+        return;
+    }
+    let base = state.base.clone();
+    std::thread::spawn(move || {
+        let picked = rfd::FileDialog::new()
+            .set_title("Choose a VaultPlay backup folder")
+            .pick_folder();
+        let Some(folder) = picked else {
+            return;
+        };
+        let result = Library::open(base)
+            .and_then(|mut lib| lib.import_backup(&folder))
+            .map_err(|e| format!("{e}"));
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(move |ui, state| match result {
+                Ok(report) => {
+                    let _ = state.lib.reload();
+                    refresh_all(ui, state);
+                    show_info(
+                        ui,
+                        state,
+                        &format!(
+                            "Backup imported: {} game(s) added, {} already in the library and left untouched.",
+                            report.entries, report.skipped_entries
+                        ),
+                    );
+                }
+                Err(e) => show_error(ui, state, &format!("could not import backup: {e}")),
+            });
+        });
+    });
+}
+
+/// Reinstall from the setup executable over the existing isolated
+/// profile: saves, settings and the Wine prefix stay; only the
+/// installed-executable pointer is cleared before Install runs.
+pub fn reinstall_game_clicked(ui: &AppWindow, state: &mut AppState) {
+    let Some(entry_id) = state.detail_id.clone() else {
+        return;
+    };
+    if state.running.is_some() || state.removing_id.as_deref() == Some(entry_id.as_str()) {
+        show_error(ui, state, "stop the game before reinstalling it");
+        return;
+    }
+    match state.lib.prepare_reinstall(&entry_id) {
+        Ok(entry) => {
+            persist(ui, state);
+            show_info(
+                ui,
+                state,
+                &format!(
+                    "Reinstalling {} over its existing profile; saves and settings are kept.",
+                    entry.name
+                ),
+            );
+            refresh_all(ui, state);
+            crate::runner::start_run(ui, state, &entry_id, RunKind::Install);
+        }
+        Err(e) => show_error(ui, state, &format!("{e}")),
+    }
+}

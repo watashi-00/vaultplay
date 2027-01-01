@@ -10,7 +10,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 
-use vaultplay_core::{Bind, RunRequest};
+use vaultplay_core::{Bind, Library, RunRequest};
 use vaultplay_exec::{
     base_dir, build_command, doctor, doctor_exit_code, ensure_profile, list_profiles, lock_profile,
     profile_dir, provision_host_dlls, remove_profile, running_scopes, validate_spawn_paths,
@@ -36,6 +36,8 @@ Usage:
   sandbox list
   sandbox rm <name> [--yes]
   sandbox doctor
+  sandbox backup export DEST [--game ID]
+  sandbox backup import SRC
   sandbox dlls <game.exe> [--name PROFILE] [--install --yes]
   sandbox dlls --package ID [--name PROFILE] --install --yes
   sandbox room <status|provision|grant|host|join> (see sandbox room --help)
@@ -1176,6 +1178,71 @@ fn cmd_room(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_backup(args: &[String]) -> i32 {
+    let usage = "usage: sandbox backup export DEST [--game ID] | sandbox backup import SRC";
+    let Some((action, rest)) = args.split_first() else {
+        die(usage);
+    };
+    match action.as_str() {
+        "export" => {
+            let mut dest: Option<PathBuf> = None;
+            let mut game: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--game" => {
+                        i += 1;
+                        game = Some(rest.get(i).cloned().unwrap_or_else(|| die(usage)));
+                    }
+                    other if other.starts_with("--game=") => {
+                        game = Some(other["--game=".len()..].to_string());
+                    }
+                    other if !other.starts_with('-') && dest.is_none() => {
+                        dest = Some(expand_user(other));
+                    }
+                    _ => die(usage),
+                }
+                i += 1;
+            }
+            let dest = dest.unwrap_or_else(|| die(usage));
+            let lib = Library::open(base_dir()).unwrap_or_else(|e| die(&e.to_string()));
+            match lib.export_backup(&dest, game.as_deref()) {
+                Ok(report) => {
+                    println!(
+                        "backup exported to {} ({} game(s), {} file(s), {} byte(s))",
+                        report.path.display(),
+                        report.entries,
+                        report.files,
+                        report.bytes
+                    );
+                    0
+                }
+                Err(e) => die(&e.to_string()),
+            }
+        }
+        "import" => {
+            let [src] = rest else { die(usage) };
+            let mut lib = Library::open(base_dir()).unwrap_or_else(|e| die(&e.to_string()));
+            match lib.import_backup(&expand_user(src)) {
+                Ok(report) => {
+                    println!(
+                        "backup imported: {} game(s) added, {} already in the library and left untouched",
+                        report.entries, report.skipped_entries
+                    );
+                    0
+                }
+                Err(e) => die(&e.to_string()),
+            }
+        }
+        "--help" | "-h" | "help" => {
+            println!("{usage}");
+            println!("Export copies the library, covers and per-game saves/settings; the installed game itself is not copied. Import merges and never overwrites existing games.");
+            0
+        }
+        _ => die(usage),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (action, rest) = match args.split_first() {
@@ -1201,6 +1268,7 @@ fn main() {
         "rm" => cmd_rm(rest),
         "room" => cmd_room(rest),
         "dlls" => cmd_dlls(rest),
+        "backup" => cmd_backup(rest),
         "doctor" => {
             if rest.iter().any(|a| a == "--help" || a == "-h") {
                 println!("usage: sandbox doctor");

@@ -205,6 +205,24 @@ system, home, runtime or Proton paths, validated by path components.
 A profile cannot be removed while its sandbox scope is running, and
 removal fails closed if that cannot be verified.
 
+## Backup, restore and reinstall
+
+Settings → **Backup** exports the library, covers and per-game
+saves/settings (the Windows user profile inside the prefix, the
+Wine registry and portable data in `/work`) to a plain backup
+folder; a game's page can export just that game's saves. The
+installed game itself is not copied, since it reinstalls from its
+source executable. Importing a backup merges it into the current
+library: games already present are left untouched, never
+overwritten. The CLI mirrors this with
+`sandbox backup export DEST [--game ID]` and
+`sandbox backup import SRC`.
+
+A game added from a setup executable also has **Reinstall** on its
+page: the setup runs again over the existing isolated profile, so
+saves and settings survive. Removing a game is still the only
+action that deletes its profile.
+
 ## Native Windows DLLs
 
 Before launch VaultPlay scans the game's PE imports, and after a

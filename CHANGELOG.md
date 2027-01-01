@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Add **backup/export and restore** (Settings → Backup, per-game
+  Export saves, `sandbox backup export|import`): a backup folder
+  holds the library snapshot, covers and per-game saves/settings
+  (Windows user profile, Wine registry, portable /work data), but
+  not the installed game itself, which reinstalls from its source.
+  Import merges into the current library and never overwrites a
+  game already present. Games added from a setup executable gain a
+  **Reinstall** action that re-runs the setup over the existing
+  isolated profile, keeping saves and settings.
+
 - Add an opt-in, per-game **limited Steam bridge**: importing from
   Steam captures the app id, and enabling the bridge bind-mounts only
   the host `steamclient.so` libraries (read-only) plus the Steam IPC

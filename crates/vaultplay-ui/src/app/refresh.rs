@@ -337,6 +337,7 @@ pub fn refresh_detail(ui: &AppWindow, state: &mut AppState, force_fields: bool) 
         .into(),
     );
     ui.set_d_can_clear(entry.installed_exe.is_some());
+    ui.set_d_can_reinstall(entry.kind == "setup" && entry.installed_exe.is_some());
 
     let running_this = state
         .running

@@ -419,6 +419,10 @@ fn wire_callbacks(ui: &AppWindow) {
     ui.on_browse_exe(|| app::with_app(app::browse_exe));
     ui.on_clear_installed(|| app::with_app(app::clear_installed));
     ui.on_remove_game(|| app::with_app(app::remove_game_clicked));
+    ui.on_export_backup(|| app::with_app(app::export_backup_clicked));
+    ui.on_import_backup(|| app::with_app(app::import_backup_clicked));
+    ui.on_export_game_backup(|| app::with_app(app::export_game_backup_clicked));
+    ui.on_reinstall_game(|| app::with_app(app::reinstall_game_clicked));
     ui.on_sb_profile_changed(|index| {
         app::with_app(move |ui, st| app::sb_profile_changed(ui, st, index));
     });
